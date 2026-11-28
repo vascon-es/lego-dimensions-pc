@@ -248,7 +248,7 @@ struct State {
     // Fase 75: tempo de GPU de cada quadro (timestamp no comeco e no fim do command buffer do frame). A espera
     // "frame anterior" do [QUADRO-LENTO] dominava os quadros lentos de um jogador (RX 9070 XT, 5 h): este numero
     // diz se a GPU demorou mesmo naquele quadro. LD_GPU_TIME=0 desliga.
-    bool native_boot_raster = true; // as telas de licenca usam coordenadas 2D do PS4
+    std::atomic<bool> native_boot_raster{true}; // as telas de licenca usam coordenadas 2D do PS4
     VkQueryPool timestamps = VK_NULL_HANDLE;
     VkQueryPool depth_samples = VK_NULL_HANDLE;
     bool precise_depth_samples = false;
@@ -2793,7 +2793,8 @@ State::RenderTarget* GetTarget(const GameDraw::Target& wanted, bool depth) {
     if (!wanted.address || !wanted.width || !wanted.height || wanted.width > 8192 || wanted.height > 8192 || format == VK_FORMAT_UNDEFINED) {
         return nullptr;
     }
-    const bool scaled = !g.native_boot_raster && (g_target_scale_x != 1.0f || g_target_scale_y != 1.0f) &&
+    const bool scaled = !g.native_boot_raster.load(std::memory_order_relaxed) &&
+                        (g_target_scale_x != 1.0f || g_target_scale_y != 1.0f) &&
                         ScreenFamilyTarget(wanted.width, wanted.height);
     const u64 key = wanted.address ^ (static_cast<u64>(wanted.width) << 44) ^ (static_cast<u64>(wanted.height) << 30) ^
                     (static_cast<u64>(format) << 52) ^ (depth ? 1ull << 63 : 0) ^ (scaled ? 1ull << 62 : 0);
@@ -5077,7 +5078,7 @@ void UpdateFrameTemporal() {
         TransitionTarget(found->second, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
     g_depth_snap.valid = false;
-    if (g.native_boot_raster && g_frame_temporal.depth && camera.draws >= 24) {
+    if (g.native_boot_raster.load(std::memory_order_relaxed) && g_frame_temporal.depth && camera.draws >= 24) {
         // As logos tambem usam uma camera, mas tem poucos desenhos. A cena 3D tem profundidade e varios objetos.
         g.native_boot_raster = false;
     }
@@ -5768,7 +5769,8 @@ bool FfxPass(State::RenderTarget* shown, u32 out_w, u32 out_h, VkImageView* out_
 }
 
 std::atomic<u64> g_upscale_target{0};
-std::atomic<u32> g_render_actual_w{1920}, g_render_actual_h{1080};
+std::atomic<u64> g_presented_render_size{0};
+std::atomic<u64> g_configured_render_size{(1920ull << 32) | 1080u};
 
 struct XessRuntime {
     xess_context_handle_t context = nullptr;
@@ -6333,6 +6335,7 @@ void DestroyPostPipelines() {
     g_spatial_present_set = VK_NULL_HANDLE;
     g_active_upscaler = 0;
     g_active_aa = 0;
+    g_presented_render_size = 0;
     if (g_grade.pipeline) vk.vkDestroyPipeline(g.device, g_grade.pipeline, nullptr);
     if (g_grade.layout) vk.vkDestroyPipelineLayout(g.device, g_grade.layout, nullptr);
     if (g_grade.fs) vk.vkDestroyShaderModule(g.device, g_grade.fs, nullptr);
@@ -7091,6 +7094,12 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     }
     VkPipeline present_pipeline = VK_NULL_HANDLE;
     if (shown) {
+        const u64 size = (static_cast<u64>(shown->width) << 32) | shown->height;
+        if (g_presented_render_size.load(std::memory_order_relaxed) != size) {
+            g_presented_render_size.store(size, std::memory_order_relaxed);
+            std::printf("[RENDER] game frame: %ux%u | swapchain: %ux%u\n",
+                        shown->width, shown->height, g.extent.width, g.extent.height);
+        }
         g.tail.shown_w = shown->width;
         g.tail.shown_h = shown->height;
         g.tail.shown_format = static_cast<u32>(shown->format);
@@ -7179,7 +7188,12 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     // imagem maior que a area na janela (resolucao acima do monitor): reducao com filtro de area em vez do bilinear
     const u32 present_w = ffx ? g_ffx.output.width : xess ? g_xess.output.width : spatial_output ? upscale_w : shown ? shown->width : 0;
     const u32 present_h = ffx ? g_ffx.output.height : xess ? g_xess.output.height : spatial_output ? upscale_h : shown ? shown->height : 0;
-    const bool down = !fsr && present_pipeline && (present_w > out_w * 1.01f || present_h > out_h * 1.01f) && EnsureDown();
+    // Com escala exata de 2:1, uma amostra bilinear central calcula a media dos quatro texels.
+    // O filtro de area mais largo so e necessario para outras proporcoes.
+    const bool exact_box = (present_w == out_w || present_w == 2 * out_w) &&
+                           (present_h == out_h || present_h == 2 * out_h);
+    const bool down = !fsr && present_pipeline && !exact_box &&
+                      (present_w > out_w * 1.01f || present_h > out_h * 1.01f) && EnsureDown();
     const ImageColorSettings grade_cfg = GetImageColorSettings();
     VkImageView grade_view = present_view;
     u32 grade_src_w = present_w ? present_w : (shown ? shown->width : 1);
@@ -8965,9 +8979,20 @@ void VulkanRenderer::GetTargetUpscaleResolution(u32* width, u32* height) const {
     if (height) *height = static_cast<u32>(target);
 }
 
-void VulkanRenderer::GetCurrentRenderResolution(u32* width, u32* height) const {
-    if (width) *width = g_render_actual_w.load(std::memory_order_relaxed);
-    if (height) *height = g_render_actual_h.load(std::memory_order_relaxed);
+void VulkanRenderer::GetConfiguredRenderResolution(u32* width, u32* height) const {
+    const u64 size = g_configured_render_size.load(std::memory_order_relaxed);
+    if (width) *width = static_cast<u32>(size >> 32);
+    if (height) *height = static_cast<u32>(size);
+}
+
+void VulkanRenderer::GetPresentedRenderResolution(u32* width, u32* height) const {
+    const u64 size = g_presented_render_size.load(std::memory_order_relaxed);
+    if (!size) {
+        GetConfiguredRenderResolution(width, height);
+        return;
+    }
+    if (width) *width = static_cast<u32>(size >> 32);
+    if (height) *height = static_cast<u32>(size);
 }
 
 int VulkanRenderer::SpatialUpscaler() const {
@@ -9036,11 +9061,18 @@ void VulkanRenderer::SetRenderResolution(u32 width, u32 height) {
     }
     g_target_scale_x = std::clamp(static_cast<float>(w) / 1920.0f, 0.25f, 4.0f);
     g_target_scale_y = std::clamp(static_cast<float>(h) / 1080.0f, 0.25f, 4.0f);
-    g_render_actual_w = static_cast<u32>(std::lround(1920.0f * g_target_scale_x));
-    g_render_actual_h = static_cast<u32>(std::lround(1080.0f * g_target_scale_y));
-    std::printf("[RENDER] game drawn at %ux%u (scale %.3f x %.3f of 1920x1080, camera x %.3f y %.3f)\n",
-                static_cast<u32>(1920 * g_target_scale_x + 0.5f), static_cast<u32>(1080 * g_target_scale_y + 0.5f), g_target_scale_x,
-                g_target_scale_y, g_camera_scale_x, g_camera_scale_y);
+    const u32 render_w = static_cast<u32>(std::lround(1920.0f * g_target_scale_x));
+    const u32 render_h = static_cast<u32>(std::lround(1080.0f * g_target_scale_y));
+    g_configured_render_size.store((static_cast<u64>(render_w) << 32) | render_h, std::memory_order_relaxed);
+    std::printf("[RENDER] configured %ux%u (scale %.3f x %.3f of 1920x1080, camera x %.3f y %.3f)\n", render_w,
+                render_h, g_target_scale_x, g_target_scale_y, g_camera_scale_x, g_camera_scale_y);
+}
+
+bool NeedsSceneCamera() {
+    return (g.native_boot_raster.load(std::memory_order_relaxed) &&
+            (g_target_scale_x != 1.0f || g_target_scale_y != 1.0f)) ||
+           g_aa_mode.load(std::memory_order_relaxed) == 1 || g_ffx_wanted.load(std::memory_order_relaxed) ||
+           g_xess_wanted.load(std::memory_order_relaxed);
 }
 
 void NoteSceneCamera(const float matrix[16], u64 depth_address) {

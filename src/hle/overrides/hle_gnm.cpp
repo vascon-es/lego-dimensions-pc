@@ -5018,7 +5018,8 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
     const bool projection_patch = (aspect_sx != 1.0f || aspect_sy != 1.0f || jitter_x != 0.0f || jitter_y != 0.0f) &&
                                   render::IsScreenTarget(draw.color_count ? draw.colors[0].width : draw.depth.width,
                                                          draw.color_count ? draw.colors[0].height : draw.depth.height);
-    const bool camera_only = !projection_patch && draw.depth.address && runtime::multiplayer::Enabled() && // 4.0
+    const bool camera_only = !projection_patch && draw.depth.address &&
+                             (render::NeedsSceneCamera() || runtime::multiplayer::Enabled()) &&
                              render::IsScreenTarget(draw.color_count ? draw.colors[0].width : draw.depth.width,
                                                     draw.color_count ? draw.colors[0].height : draw.depth.height);
     for (const auto& r : info->resources) {

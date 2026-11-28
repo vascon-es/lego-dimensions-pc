@@ -871,7 +871,7 @@ static void ApplyAndSaveVideoSettings() {
     const u32 target_w = tr ? kTargetW[tr] : g_window_width.load();
     const u32 target_h = tr ? kTargetH[tr] : g_window_height.load();
     u32 render_w = 0, render_h = 0;
-    renderer.GetCurrentRenderResolution(&render_w, &render_h);
+    renderer.GetConfiguredRenderResolution(&render_w, &render_h);
     if (up && up != g_graphics_saved[kMenuUpscaler] && rs == 4 && rs == g_graphics_saved[kMenuRenderScale] &&
         target_w <= render_w && target_h <= render_h) {
         rs = 1;
@@ -2974,10 +2974,9 @@ HLE_IMPL(int, sceVideoOutRegisterBuffers, int handle, int start_index, void* con
     // tamanho dela). E o que identifica tela cortada / 2D em escala errada quando a janela e maior que 1080p.
     if (result == 0 && attribute) {
         u32 rw = 0, rh = 0;
-        render::VulkanRenderer::Instance().GetCurrentRenderResolution(&rw, &rh);
-        std::printf("[RENDER] guest buffers %ux%u | game drawn at %ux%u | window %ux%u | draw size %s\n",
-                    attribute->width, attribute->height, rw, rh, g_window_width.load(), g_window_height.load(),
-                    std::getenv("LD_RENDER_NATIVE") ? "window (LD_RENDER_NATIVE)" : "capped at 1080p");
+        render::VulkanRenderer::Instance().GetConfiguredRenderResolution(&rw, &rh);
+        std::printf("[RENDER] guest buffers %ux%u | configured render %ux%u | requested window %ux%u\n",
+                    attribute->width, attribute->height, rw, rh, g_window_width.load(), g_window_height.load());
         std::fflush(stdout);
     }
     HLE_TRACE("handle=%d start=%d buffers=%d %ux%u first=%p -> %d", handle, start_index, buffer_count,
@@ -4083,7 +4082,7 @@ bool DrawNativeGraphicsPage(OverlayCanvas& canvas) {
     text(pt ? "Gráficos" : "Graphics", cx, cy - 353 * scale, 58 * scale, yellow, 1);
     const char* const upscalers[]{pt ? "Sem ampliação" : "No upscaling", "FSR 1", "FSR 2", "FSR 3", "FSR 4", "XeSS"};
     u32 render_w = 0, render_h = 0;
-    renderer.GetCurrentRenderResolution(&render_w, &render_h);
+    renderer.GetPresentedRenderResolution(&render_w, &render_h);
     const char* const aa[]{pt ? "AA desligado" : "AA off", "TAA", "FSR 3 AA", "FSR 4 AA", "XeSS AA",
                           pt ? "AA espacial" : "Spatial AA"};
     const auto status = std::string(pt ? "Em jogo  " : "In game  ") + std::to_string(render_w) + " x " + std::to_string(render_h) + "  |  " +
@@ -4365,11 +4364,11 @@ void QueueStatsOverlay() {
         c.Write(title, box_x0 + (box_w - TextWidth(title, font_title)) / 2.0f, box_y0 + 44.0f * scale_ui, font_title, kTitleYellow);
 
         u32 rw = 0, rh = 0, tw = 0, th = 0;
-        render::VulkanRenderer::Instance().GetCurrentRenderResolution(&rw, &rh);
+        render::VulkanRenderer::Instance().GetPresentedRenderResolution(&rw, &rh);
         render::VulkanRenderer::Instance().GetTargetUpscaleResolution(&tw, &th);
         const std::string tgt_txt = (tw && th) ? (std::to_string(tw) + "X" + std::to_string(th))
                                                : (std::to_string(client.right) + "X" + std::to_string(client.bottom));
-        const char* const upscalers[]{"BILINEAR", "FSR 1", "FSR 2", "FSR 3", "FSR 4", "XESS"};
+        const char* const upscalers[]{lang::Pt() ? "SEM UPSCALE" : "NO UPSCALING", "FSR 1", "FSR 2", "FSR 3", "FSR 4", "XESS"};
         const int active = std::clamp(render::VulkanRenderer::Instance().ActiveUpscaler(), 0, 5);
         const std::string res_info = std::to_string(rw) + "X" + std::to_string(rh) +
                                      (lang::Pt() ? "  ->  ALVO " : "  ->  TARGET ") + tgt_txt + "  |  " + upscalers[active];
