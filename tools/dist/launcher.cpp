@@ -1713,11 +1713,15 @@ bool CreateShortcut(const fs::path& link, const fs::path& target, const fs::path
     shell_link->SetPath(target.c_str());
     shell_link->SetWorkingDirectory(dir.c_str());
     shell_link->SetDescription(desc);
+    const fs::path icon = dir / L"tools" / L"launcher.ico";
+    std::error_code ec;
+    shell_link->SetIconLocation(fs::is_regular_file(icon, ec) ? icon.c_str() : target.c_str(), 0);
     IPersistFile* file = nullptr;
     bool ok = false;
     if (SUCCEEDED(shell_link->QueryInterface(IID_PPV_ARGS(&file)))) {
         ok = SUCCEEDED(file->Save(link.c_str(), TRUE));
         file->Release();
+        if (ok) SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, link.c_str(), nullptr);
     }
     shell_link->Release();
     return ok;

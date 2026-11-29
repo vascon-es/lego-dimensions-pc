@@ -81,7 +81,7 @@ void Step(const std::wstring& text, int pct) {
     PostMessageW(g_main, WM_APP_STEP, pct, reinterpret_cast<LPARAM>(new std::wstring(text)));
 }
 
-bool Shortcut(const fs::path& link, const fs::path& target, const fs::path& dir) {
+bool Shortcut(const fs::path& link, const fs::path& target, const fs::path& dir, const fs::path& icon = {}) {
     IShellLinkW* shell_link = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&shell_link)))) {
         return false;
@@ -89,6 +89,8 @@ bool Shortcut(const fs::path& link, const fs::path& target, const fs::path& dir)
     shell_link->SetPath(target.c_str());
     shell_link->SetWorkingDirectory(dir.c_str());
     shell_link->SetDescription(kAppName);
+    std::error_code ec;
+    if (!icon.empty()) shell_link->SetIconLocation(fs::is_regular_file(icon, ec) ? icon.c_str() : target.c_str(), 0);
     IPersistFile* file = nullptr;
     bool ok = false;
     if (SUCCEEDED(shell_link->QueryInterface(IID_PPV_ARGS(&file)))) {
@@ -194,11 +196,12 @@ void Install(fs::path dest, bool desktop) {
     }
     const fs::path menu = KnownFolder(FOLDERID_Programs) / kAppName;
     fs::create_directories(menu, ec);
-    Shortcut(menu / L"LEGO Dimensions PC.lnk", launcher, dest);
+    const fs::path launcher_icon = dest / L"tools" / L"launcher.ico";
+    Shortcut(menu / L"LEGO Dimensions PC.lnk", launcher, dest, launcher_icon);
     Shortcut(menu / L"LD PC Transfer.lnk", dest / L"LD_PC_Transfer.exe", dest); // Fase 63
     Shortcut(menu / ui::T(L"Desinstalar LEGO Dimensions PC.lnk", L"Uninstall LEGO Dimensions PC.lnk"), dest / L"Desinstalar.exe", dest);
     if (desktop) {
-        Shortcut(KnownFolder(FOLDERID_Desktop) / L"LEGO Dimensions PC.lnk", launcher, dest);
+        Shortcut(KnownFolder(FOLDERID_Desktop) / L"LEGO Dimensions PC.lnk", launcher, dest, launcher_icon);
     }
     HKEY key;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kUninstallKey, 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr) == ERROR_SUCCESS) {

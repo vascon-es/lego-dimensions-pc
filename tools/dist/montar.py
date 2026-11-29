@@ -68,6 +68,7 @@ def stage():
     R = lambda *p: os.path.join(ROOT, *p)  # noqa: E731
     # programas
     copy(R('tools', 'dist', 'build', 'LegoDimensionsLauncher.exe'), S('LegoDimensionsLauncher.exe'))
+    copy(R('tools', 'dist', 'launcher.ico'), S('tools', 'launcher.ico'))
     copy(R('tools', 'dist', 'build', 'LegoToypadCatalog.exe'), S('tools', 'LegoToypadCatalog.exe'))
     copy(R('tools', 'dist', 'LICENSE-LegoToypad.txt'), S('tools', 'LICENSE-LegoToypad.txt'))
     copy(R('tools', 'dist', 'build', 'LD_PC_Transfer.exe'), S('LD_PC_Transfer.exe'))  # Fase 63: conversor de saves
