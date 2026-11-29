@@ -1566,7 +1566,7 @@ void RunGame() {
         g_step.clear();
         UpdateStatus();
     }
-    if (g_opt_toypad) {
+    if (g_opt_toypad && !g_toypad_catalog) {
         LaunchLegoToypad();
         g_toypad_opened_for_game = true;
     } else {
@@ -2816,8 +2816,8 @@ std::vector<Row> Rows() {
     rows.push_back({kTabGame, RowKind::kChoice, ui::T(L"Pular cutscenes", L"Skip cutscenes"),
                     ui::T(L"Qualquer cutscene pode ser pulada, mesmo sem 100%.", L"Any cutscene can be skipped, even without 100%."), OnOff(g_opt_skip),
                     toggle(g_opt_skip)});
-    rows.push_back({kTabGame, RowKind::kChoice, ui::T(L"Abrir o LegoToypad com o jogo", L"Start LegoToypad with the game"),
-                    ui::T(L"Abre a interface escolhida abaixo.", L"Starts the interface selected below."), OnOff(g_opt_toypad), toggle(g_opt_toypad)});
+    rows.push_back({kTabGame, RowKind::kChoice, ui::T(L"Abrir o Toy Pad clássico com o jogo", L"Start classic Toy Pad with the game"),
+                    ui::T(L"O catálogo inicia em segundo plano com o jogo.", L"The catalog starts with the game in the background."), OnOff(g_opt_toypad), toggle(g_opt_toypad)});
     rows.push_back({kTabGame, RowKind::kChoice, ui::T(L"Interface do Toy Pad", L"Toy Pad interface"),
                     ui::T(L"No catálogo, Select ou Ctrl+L nas partidas.", L"In catalog mode, press Back or Ctrl+L in game."),
                     g_toypad_catalog ? ui::T(L"Catálogo", L"Catalog") : ui::T(L"Clássica", L"Classic"), [](int) {

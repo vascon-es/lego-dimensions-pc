@@ -151,6 +151,7 @@ struct Catalog {
     bool vehicles = false, loaded = false, extraction_error = false, browsing = false, command_in_flight = false;
     bool appearance = false, choosing_image = false;
     bool nonactivating = false;
+    bool back_released = false;
     bool text_backdrop = false;
     int appearance_item = 0, theme = 0, transparency = kMaxTransparency;
     std::wstring background_path;
@@ -690,6 +691,7 @@ void ShowPanel() {
     SetInputOwnership(true);
     StartRise();
     g.panel_opened = GetTickCount64();
+    g.back_released = false;
     if (g.nonactivating || (g.game_window && (GetWindowLongPtrW(g.game_window, GWL_EXSTYLE) & WS_EX_TOPMOST)))
         SetWindowPos(g.window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     RenderWindow();
@@ -1493,7 +1495,10 @@ void Poll() {
         if (redraw) InvalidateRect(g.window, nullptr, FALSE);
     }
     if (g.choosing_image || (foreground != g.window && (!g.game_window || foreground != g.game_window))) return;
-    if ((pressed & XINPUT_GAMEPAD_BACK) && now - g.panel_opened >= 250) { HidePanel(); return; }
+    // O toque que abriu o painel tambem chega pelo controle lido neste processo.
+    // So arma o fechamento depois de observar o botao solto.
+    if (!g.back_released && !((buttons | pressed) & XINPUT_GAMEPAD_BACK) && now - g.panel_opened >= 250) g.back_released = true;
+    if (g.back_released && (pressed & XINPUT_GAMEPAD_BACK)) { HidePanel(); return; }
     if (pressed & XINPUT_GAMEPAD_B) { Back(); InvalidateRect(g.window, nullptr, FALSE); return; }
     if (pressed & XINPUT_GAMEPAD_Y) {
         if (g.appearance) Back(); else OpenAppearance();

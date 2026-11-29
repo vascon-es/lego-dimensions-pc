@@ -1736,7 +1736,7 @@ int main(int argc, char** argv) {
         hle::StartPortalWatcher(portal_file);
         std::printf("portal     : %s  (reread every 500 ms)\n", hle::fs::PathText(portal_file).c_str());
         hle::StartToypadListener(toypad_port);
-        hle::videoout::ConfigureToypadCatalog(root, toypad_port);
+        if (window && !prewarm_only) hle::videoout::ConfigureToypadCatalog(root, toypad_port);
     }
     hle::videoout::SetWindowEnabled(window && !selftest);
     hle::SetStubLogger(&hle::log::StubLogger);

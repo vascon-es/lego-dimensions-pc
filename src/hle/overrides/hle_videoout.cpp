@@ -2341,34 +2341,58 @@ void HandleAchievementsMenuController(u32 pressed) {
 
 namespace {
 
-bool SendCatalogOpen(HWND game) {
-    const HWND panel = FindWindowW(toypad_catalog::kWindowClass, nullptr);
-    if (!panel) return false;
-    if (IsWindowVisible(panel)) return true;
+bool StartCatalogInBackground() {
+    static constexpr wchar_t exe_name[] = L"LegoToypadCatalog.exe";
+    if (FindWindowW(toypad_catalog::kWindowClass, nullptr) || toypad_proc::IsExeRunning(exe_name)) return true;
+    const bool classic_running = toypad_proc::AnyProcessMatches([](const wchar_t* name) {
+        return toypad_proc::IsToypadExeName(name) && _wcsicmp(name, exe_name) != 0;
+    });
+    if (classic_running) {
+        log::Tagged("TOYPAD-CATALOG", "classic Toy Pad is already running");
+        return false;
+    }
+    std::wstring command = L"\"" + g_toypad_catalog_path.wstring() + L"\" --background --port " +
+                           std::to_wstring(g_toypad_catalog_port);
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(g_toypad_catalog_path.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+                        nullptr, nullptr, &startup, &process)) {
+        log::Tagged("TOYPAD-CATALOG", "could not start catalog (Windows error %lu)", GetLastError());
+        return false;
+    }
+    log::Tagged("TOYPAD-CATALOG", "catalog started in background (PID %lu, port %d)", process.dwProcessId, g_toypad_catalog_port);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return true;
+}
+
+// So considera o pedido atendido depois que o painel aparece e assume a entrada.
+bool CatalogOpened(HWND game, HWND panel) {
+    if (!panel || !IsWindowVisible(panel) || GetPropW(panel, toypad_catalog::kInputOwnerProperty) != game) return false;
+    g_toypad_input_window.store(panel, std::memory_order_relaxed);
+    return true;
+}
+
+void SendCatalogOpen(HWND game, HWND panel) {
+    if (!panel || GetForegroundWindow() != game) return;
     DWORD pid = 0;
     GetWindowThreadProcessId(panel, &pid);
     if (pid && !g_fullscreen) AllowSetForegroundWindow(pid);
     g_toypad_input_window.store(panel, std::memory_order_relaxed);
-    return PostMessageW(panel, toypad_catalog::kControllerOpen, reinterpret_cast<WPARAM>(game), g_fullscreen ? 1 : 0) != FALSE;
+    PostMessageW(panel, toypad_catalog::kControllerOpen, reinterpret_cast<WPARAM>(game), g_fullscreen ? 1 : 0);
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     static ULONGLONG catalog_open_until = 0;
     switch (msg) {
     case toypad_catalog::kControllerOpen: {
-        if (GetForegroundWindow() == hwnd && !SendCatalogOpen(hwnd)) {
-            std::wstring command = L"\"" + g_toypad_catalog_path.wstring() + L"\" --background --port " +
-                                   std::to_wstring(g_toypad_catalog_port);
-            STARTUPINFOW startup{sizeof(startup)};
-            PROCESS_INFORMATION process{};
-            if (CreateProcessW(g_toypad_catalog_path.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
-                               nullptr, nullptr, &startup, &process)) {
-                CloseHandle(process.hThread);
-                CloseHandle(process.hProcess);
-                // O launcher pode ter iniciado o mesmo processo antes de a janela do catalogo existir.
-                // Mantem o pedido do primeiro Select ate a janela ficar pronta.
+        const HWND foreground = GetForegroundWindow();
+        if ((!foreground || foreground == hwnd) && !g_toypad_catalog_path.empty() && StartCatalogInBackground()) {
+            const HWND panel = FindWindowW(toypad_catalog::kWindowClass, nullptr);
+            if (!CatalogOpened(hwnd, panel)) {
+                SendCatalogOpen(hwnd, panel);
                 catalog_open_until = GetTickCount64() + 15000;
-                if (SetTimer(hwnd, kToypadOpenTimer, 40, nullptr)) return 0;
+                if (SetTimer(hwnd, kToypadOpenTimer, 75, nullptr)) return 0;
             }
         }
         g_toypad_open_queued = false;
@@ -2387,9 +2411,16 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     }
     case WM_TIMER: {
         if (wparam == kToypadOpenTimer) {
-            if (GetForegroundWindow() != hwnd || GetTickCount64() >= catalog_open_until || SendCatalogOpen(hwnd)) {
+            const HWND panel = FindWindowW(toypad_catalog::kWindowClass, nullptr);
+            const HWND foreground = GetForegroundWindow();
+            const bool opened = CatalogOpened(hwnd, panel);
+            if (opened || (foreground && foreground != hwnd && foreground != panel) || GetTickCount64() >= catalog_open_until) {
                 KillTimer(hwnd, kToypadOpenTimer);
                 g_toypad_open_queued = false;
+                if (opened) log::Tagged("TOYPAD-CATALOG", "catalog opened from game");
+                else log::Tagged("TOYPAD-CATALOG", "catalog request ended before showing the panel");
+            } else {
+                SendCatalogOpen(hwnd, panel);
             }
             return 0;
         }
@@ -5362,15 +5393,21 @@ void ConfigureToypadCatalog(const std::filesystem::path& root, int port) {
     if (port > 0 && std::wcscmp(mode, L"catalogo") == 0) {
         g_toypad_catalog_path = root / L"tools" / L"LegoToypadCatalog.exe";
         g_toypad_catalog_port = port;
+        StartCatalogInBackground();
     }
 }
 
 bool RequestToypadCatalog() {
     const HWND game = g_hwnd.load();
-    if (!game || GetForegroundWindow() != game || g_toypad_catalog_path.empty()) return false;
-    if (const HWND panel = FindWindowW(toypad_catalog::kWindowClass, nullptr); panel && IsWindowVisible(panel)) return false;
+    if (!game || g_toypad_catalog_path.empty()) return false;
+    const HWND foreground = GetForegroundWindow();
+    if (foreground && foreground != game) return false;
+    if (CatalogOpened(game, FindWindowW(toypad_catalog::kWindowClass, nullptr))) return false;
     if (g_toypad_open_queued.exchange(true)) return true;
-    if (PostMessageW(game, toypad_catalog::kControllerOpen, 0, 0)) return true;
+    if (PostMessageW(game, toypad_catalog::kControllerOpen, 0, 0)) {
+        log::Tagged("TOYPAD-CATALOG", "open requested from game");
+        return true;
+    }
     g_toypad_open_queued = false;
     return false;
 }
