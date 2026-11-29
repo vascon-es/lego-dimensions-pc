@@ -196,7 +196,7 @@ void Install(fs::path dest, bool desktop) {
     }
     const fs::path menu = KnownFolder(FOLDERID_Programs) / kAppName;
     fs::create_directories(menu, ec);
-    const fs::path launcher_icon = dest / L"tools" / L"launcher.ico";
+    const fs::path launcher_icon = dest / L"tools" / L"launcher-portal.ico";
     Shortcut(menu / L"LEGO Dimensions PC.lnk", launcher, dest, launcher_icon);
     Shortcut(menu / L"LD PC Transfer.lnk", dest / L"LD_PC_Transfer.exe", dest); // Fase 63
     Shortcut(menu / ui::T(L"Desinstalar LEGO Dimensions PC.lnk", L"Uninstall LEGO Dimensions PC.lnk"), dest / L"Desinstalar.exe", dest);
