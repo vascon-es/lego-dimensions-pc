@@ -1505,7 +1505,7 @@ void OpenNamesDialog() {
     SetFocus(g_name_edits[0]);
 }
 
-void LaunchLegoToypad(bool notify_if_running = false);
+bool LaunchLegoToypad(bool notify_if_running = false);
 bool g_saw_game_running = false;
 bool g_toypad_opened_for_game = false;
 
@@ -1543,6 +1543,9 @@ void RunGame() {
         }
         std::ofstream(g_root / L"assets" / L"preparado.txt", std::ios::app) << "aviso_pacote=" << kPackVersion << "\n";
     }
+    // Comeca a preparar a interface enquanto o launcher ainda carrega o jogo.
+    const bool launch_game = !GetEnvironmentVariableW(L"LD_LAUNCHER_SEM_JOGO", nullptr, 0);
+    g_toypad_opened_for_game = launch_game && g_toypad_catalog && LaunchLegoToypad();
     std::error_code icons_ec;
     if (!fs::is_regular_file(g_root / L"assets" / L"buttons" / L"ps4_dxt5.hash", icons_ec) ||
         !fs::is_regular_file(g_root / L"assets" / L"buttons" / L"keyboard.rgba", icons_ec)) { // 2.0.2: teclas
@@ -1567,10 +1570,7 @@ void RunGame() {
         UpdateStatus();
     }
     if (g_opt_toypad && !g_toypad_catalog) {
-        LaunchLegoToypad();
-        g_toypad_opened_for_game = true;
-    } else {
-        g_toypad_opened_for_game = false;
+        g_toypad_opened_for_game = LaunchLegoToypad();
     }
     PrepareMods(); // Fase 64
     PrepareCameras(); // 1.9.1
@@ -1648,7 +1648,7 @@ void RunGame() {
         command += L" --saves-dir " + g_saves_value; // outra pasta de saves (ex. o save 100%); a dos seus fica intocada
     }
     command += L" --hitch-log";
-    if (GetEnvironmentVariableW(L"LD_LAUNCHER_SEM_JOGO", nullptr, 0)) { // teste do launcher: faz tudo menos abrir o jogo
+    if (!launch_game) { // teste do launcher: faz tudo menos abrir o jogo
         AppendLog(L"[teste] " + command);
         return;
     }
@@ -1782,17 +1782,17 @@ fs::path FindLegoToypadExe() {
     return {};
 }
 
-void LaunchLegoToypad(bool notify_if_running) {
+bool LaunchLegoToypad(bool notify_if_running) {
     if (g_toypad_catalog) {
         if (HWND panel = FindWindowW(toypad_catalog::kWindowClass, nullptr)) {
             if (notify_if_running) PostMessageW(panel, toypad_catalog::kShowMessage, 0, 0);
-            return;
+            return false;
         }
         if (toypad_proc::IsRunning()) {
             if (notify_if_running) MessageBoxW(g_main,
                 ui::T(L"Feche o Toy Pad clássico antes de abrir o catálogo.", L"Close the classic Toy Pad before opening the catalog."),
                 L"Toy Pad", MB_ICONINFORMATION);
-            return;
+            return false;
         }
         const fs::path catalog = g_root / L"tools" / L"LegoToypadCatalog.exe";
         std::wstring command = Quote(catalog.wstring());
@@ -1803,16 +1803,16 @@ void LaunchLegoToypad(bool notify_if_running) {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
             AppendLog(ui::T(L"Catálogo do Toy Pad disponível em Select ou Ctrl+L.", L"Toy Pad catalog available on Back or Ctrl+L."));
-        } else {
-            AppendLog(ui::T(L"Não foi possível abrir o catálogo do Toy Pad.", L"Could not open the Toy Pad catalog."));
+            return true;
         }
-        return;
+        AppendLog(ui::T(L"Não foi possível abrir o catálogo do Toy Pad.", L"Could not open the Toy Pad catalog."));
+        return false;
     }
     if (toypad_proc::IsRunning()) {
         if (notify_if_running) {
             MessageBoxW(g_main, ui::T(L"O LegoToypad já está em execução.", L"LegoToypad is already running."), L"LEGO Dimensions PC", MB_ICONINFORMATION);
         }
-        return;
+        return false;
     }
     const fs::path exe = FindLegoToypadExe();
     if (exe.empty()) {
@@ -1822,7 +1822,7 @@ void LaunchLegoToypad(bool notify_if_running) {
                         L"LEGO Dimensions PC", MB_YESNO | MB_ICONQUESTION) == IDYES) {
             ShellExecuteW(nullptr, L"open", L"https://github.com/harrysof/LegoToypad/releases/tag/v1.9_web_app_extended", nullptr, nullptr, SW_SHOWNORMAL);
         }
-        return;
+        return false;
     }
     // Define Select (Back, mascara 32) quando o jogador ainda nao configurou um atalho.
     const fs::path ini = exe.parent_path() / L"LegoToypad.ini";
@@ -1840,7 +1840,9 @@ void LaunchLegoToypad(bool notify_if_running) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         AppendLog(ui::T(L"LegoToypad v1.9 iniciado em segundo plano.", L"LegoToypad started in background."));
+        return true;
     }
+    return false;
 }
 
 // 4.0: o servidor gratis do Render dorme depois de 15 min sem jogadores e leva ate ~1 min para acordar. Com o
@@ -3276,7 +3278,7 @@ void RunPrepare(bool pipelines_only = false);
 bool GameRunning();
 void RunGame();
 void CreateDesktopShortcut();
-void LaunchLegoToypad(bool notify_if_running);
+bool LaunchLegoToypad(bool notify_if_running);
 
 void AskPrepare() {
     if (!Prepared() || MessageBoxW(g_main, ui::T(L"Ja esta preparado. Preparar de novo (refaz os shaders AOT)?", L"Already prepared. Prepare again (rebuilds the AOT shaders)?"),

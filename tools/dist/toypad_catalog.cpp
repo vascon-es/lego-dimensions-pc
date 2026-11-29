@@ -152,6 +152,7 @@ struct Catalog {
     bool appearance = false, choosing_image = false;
     bool nonactivating = false;
     bool back_released = false;
+    bool hidden_map_ready = false;
     bool text_backdrop = false;
     int appearance_item = 0, theme = 0, transparency = kMaxTransparency;
     std::wstring background_path;
@@ -641,7 +642,35 @@ void Confirm() {
     NavSound();
 }
 
-void RenderWindow();
+void PaintSurface();
+void PresentSurface();
+
+bool PreparePanelLayout(HWND reference, bool fullscreen) {
+    g.placement = g.desktop;
+    const float previous_scale = ui::g_scale;
+    ui::g_scale = g.desktop_scale;
+    MONITORINFO monitor{sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromWindow(reference, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        const auto& area = fullscreen ? monitor.rcMonitor : monitor.rcWork;
+        const UINT dpi = GetDpiForWindow(reference ? reference : g.window);
+        RECT frame{};
+        AdjustWindowRectExForDpi(&frame, kWindowStyle, FALSE, 0, dpi ? dpi : 96);
+        const auto inset_w = frame.right - frame.left, inset_h = frame.bottom - frame.top;
+        const auto available_w = area.right - area.left, available_h = area.bottom - area.top;
+        ui::g_scale = std::min({dpi ? dpi / 96.0f : g.desktop_scale, static_cast<float>(available_w - inset_w) / kWidth,
+                              static_cast<float>(available_h - inset_h) / kHeight});
+        const auto outer_w = ui::S(kWidth) + inset_w, outer_h = ui::S(kHeight) + inset_h;
+        g.placement = {area.left + (available_w - outer_w) / 2, area.top + (available_h - outer_h) / 2, outer_w, outer_h};
+    }
+    const int width = ui::S(kWidth), height = ui::S(kHeight);
+    if (!g.surface.pixels || width != g.surface.width || height != g.surface.height) {
+        g.hidden_map_ready = false;
+        g.surface.Reset();
+        if (!g.surface.Init(width, height)) return false;
+    }
+    if (ui::g_scale != previous_scale) g.hidden_map_ready = false;
+    return true;
+}
 
 void ShowPanel() {
     g.open_after = 0;
@@ -663,25 +692,9 @@ void ShowPanel() {
     }
 
     g.previous_window = g.game_window ? g.game_window : GetForegroundWindow();
-    g.placement = g.desktop;
-    ui::g_scale = g.desktop_scale;
-    MONITORINFO monitor{sizeof(monitor)};
-    if (GetMonitorInfoW(MonitorFromWindow(g.previous_window, MONITOR_DEFAULTTONEAREST), &monitor)) {
-        const auto& area = g.nonactivating ? monitor.rcMonitor : monitor.rcWork;
-        const UINT dpi = GetDpiForWindow(g.previous_window ? g.previous_window : g.window);
-        RECT frame{};
-        AdjustWindowRectExForDpi(&frame, kWindowStyle, FALSE, 0, dpi ? dpi : 96);
-        const auto inset_w = frame.right - frame.left, inset_h = frame.bottom - frame.top;
-        const auto available_w = area.right - area.left, available_h = area.bottom - area.top;
-        ui::g_scale = std::min({dpi ? dpi / 96.0f : g.desktop_scale, static_cast<float>(available_w - inset_w) / kWidth,
-                              static_cast<float>(available_h - inset_h) / kHeight});
-        const auto outer_w = ui::S(kWidth) + inset_w, outer_h = ui::S(kHeight) + inset_h;
-        g.placement = {area.left + (available_w - outer_w) / 2, area.top + (available_h - outer_h) / 2, outer_w, outer_h};
-    }
-    const int width = ui::S(kWidth), height = ui::S(kHeight);
-    if (!g.surface.pixels || width != g.surface.width || height != g.surface.height) {
-        g.surface.Reset();
-        if (!g.surface.Init(width, height)) { SetInputOwnership(false); return; }
+    if (!PreparePanelLayout(g.previous_window, g.nonactivating)) {
+        SetInputOwnership(false);
+        return;
     }
 
     g.browsing = false;
@@ -689,13 +702,15 @@ void ShowPanel() {
     g.move_from = -1;
     g.next_query = 0;
     SetInputOwnership(true);
-    StartRise();
-    g.panel_opened = GetTickCount64();
     g.back_released = false;
     if (g.nonactivating || (g.game_window && (GetWindowLongPtrW(g.game_window, GWL_EXSTYLE) & WS_EX_TOPMOST)))
         SetWindowPos(g.window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    RenderWindow();
+    if (!g.hidden_map_ready) PaintSurface();
+    g.hidden_map_ready = false;
+    StartRise();
+    PresentSurface();
     ShowWindow(g.window, g.nonactivating ? SW_SHOWNOACTIVATE : SW_SHOW);
+    g.panel_opened = GetTickCount64();
     if (!g.nonactivating) ActivateWindow(g.window);
 }
 
@@ -1386,19 +1401,26 @@ void Paint(Graphics& paint) {
     paint.Restore(content);
 }
 
-void RenderWindow() {
-    auto& surface = g.surface;
+void PaintSurface() {
+    const auto& surface = g.surface;
     if (!surface.pixels) return;
-    {
-        Gdiplus::Bitmap bitmap(surface.width, surface.height, surface.width * 4,
-                               PixelFormat32bppPARGB, surface.pixels);
-        Graphics paint(&bitmap);
-        Paint(paint);
-    }
+    Gdiplus::Bitmap bitmap(surface.width, surface.height, surface.width * 4, PixelFormat32bppPARGB, surface.pixels);
+    Graphics paint(&bitmap);
+    Paint(paint);
+}
+
+void PresentSurface() {
+    const auto& surface = g.surface;
+    if (!surface.pixels) return;
     SIZE size{surface.width, surface.height};
     POINT origin{};
     BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     UpdateLayeredWindow(g.window, nullptr, nullptr, &size, surface.dc, &origin, 0, &blend, ULW_ALPHA);
+}
+
+void RenderWindow() {
+    PaintSurface();
+    PresentSurface();
 }
 
 void Poll() {
@@ -1406,10 +1428,12 @@ void Poll() {
     const auto now = GetTickCount64();
     const auto animation_now = AnimationNow();
     if (g.open_after && now >= g.open_after) ShowPanel();
+    const bool visible = IsWindowVisible(g.window) && !IsIconic(g.window);
     if (g.art_loading.valid() && g.art_loading.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         g.art = g.art_loading.get();
         g.grid_rows = {};
-        InvalidateRect(g.window, nullptr, FALSE);
+        g.hidden_map_ready = false;
+        if (visible) InvalidateRect(g.window, nullptr, FALSE);
     }
     if (g.extraction && WaitForSingleObject(g.extraction, 0) == WAIT_OBJECT_0) {
         DWORD code = 1;
@@ -1419,7 +1443,8 @@ void Poll() {
         g.loaded = code == 0 && ReadCatalog();
         g.extraction_error = !g.loaded;
         if (code == 0) ReadOriginalSkin();
-        InvalidateRect(g.window, nullptr, FALSE);
+        g.hidden_map_ready = false;
+        if (visible) InvalidateRect(g.window, nullptr, FALSE);
     }
     if (g.request.valid() && g.request.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         const auto previous = g.portal;
@@ -1427,15 +1452,18 @@ void Poll() {
         if (previous.connected != g.portal.connected || previous.slots != g.portal.slots || g.command_in_flight) {
             MapSlots();
             if (g.move_from >= 0 && !SlotPad(g.move_from)) g.move_from = -1;
-            InvalidateRect(g.window, nullptr, FALSE);
+            g.hidden_map_ready = false;
+            if (visible) InvalidateRect(g.window, nullptr, FALSE);
         }
         g.command_in_flight = false;
     }
-    if ((g.action || (IsWindowVisible(g.window) && now >= g.next_query)) && !g.request.valid()) {
-        g.command_in_flight = g.action.has_value();
-        g.request = std::async(std::launch::async, Exchange, g.action.value_or(Bytes{}), g.port);
-        g.action.reset();
+    if (!g.request.valid() && (g.action || now >= g.next_query)) {
         g.next_query = now + 750;
+        if (g.action || visible || FindWindowW(wire::kGameWindowClass, nullptr)) {
+            g.command_in_flight = g.action.has_value();
+            g.request = std::async(std::launch::async, Exchange, g.action.value_or(Bytes{}), g.port);
+            g.action.reset();
+        }
     }
     XINPUT_GAMEPAD pad = g_sony_pad.load(std::memory_order_relaxed);
     bool back_tapped = g_sony_back.exchange(false, std::memory_order_relaxed);
@@ -1466,9 +1494,20 @@ void Poll() {
     if (back_tapped) pressed |= XINPUT_GAMEPAD_BACK;
     g.previous = buttons;
     const HWND foreground = GetForegroundWindow();
-    if (!IsWindowVisible(g.window) || IsIconic(g.window)) {
-        if ((pressed & XINPUT_GAMEPAD_BACK) && !g.open_after && IsGameWindow(foreground)) RequestPanel();
-        else if (!g.open_after) WarmGridRow();
+    if (!visible) {
+        if ((pressed & XINPUT_GAMEPAD_BACK) && !g.open_after && IsGameWindow(foreground)) {
+            OpenForGame(foreground);
+        } else if (!g.open_after) {
+            // A primeira imagem fica pronta enquanto o painel ainda esta oculto.
+            if (!g.hidden_map_ready && PreparePanelLayout(foreground, GameCoversMonitor(foreground))) {
+                g.browsing = false;
+                g.appearance = false;
+                g.move_from = -1;
+                PaintSurface();
+                g.hidden_map_ready = true;
+            }
+            WarmGridRow();
+        }
         return;
     }
     if (g.started) {
