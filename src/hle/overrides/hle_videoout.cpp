@@ -125,6 +125,7 @@ FlipStatus g_status{};
 std::atomic<u64> g_flip_count{0};
 std::atomic<HWND> g_hwnd{nullptr};
 std::atomic<HWND> g_toypad_input_window{nullptr};
+std::atomic<bool> g_toypad_open_queued{false};
 std::filesystem::path g_toypad_catalog_path;
 int g_toypad_catalog_port = toypad_catalog::kPort;
 const auto g_epoch = std::chrono::steady_clock::now();
@@ -134,7 +135,7 @@ u64 NowMicros() {
 }
 
 // ------------------------------- janela -------------------------------------
-constexpr UINT_PTR kTitleTimer = 1;
+constexpr UINT_PTR kTitleTimer = 1, kToypadOpenTimer = 2;
 
 // Fase 60: tela cheia sem bordas (janela WS_POPUP do tamanho do monitor). O swapchain acompanha o novo
 // tamanho como num redimensionamento comum. F11 alterna; --fullscreen abre assim.
@@ -2340,33 +2341,37 @@ void HandleAchievementsMenuController(u32 pressed) {
 
 namespace {
 
+bool SendCatalogOpen(HWND game) {
+    const HWND panel = FindWindowW(toypad_catalog::kWindowClass, nullptr);
+    if (!panel) return false;
+    if (IsWindowVisible(panel)) return true;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(panel, &pid);
+    if (pid && !g_fullscreen) AllowSetForegroundWindow(pid);
+    g_toypad_input_window.store(panel, std::memory_order_relaxed);
+    return PostMessageW(panel, toypad_catalog::kControllerOpen, reinterpret_cast<WPARAM>(game), g_fullscreen ? 1 : 0) != FALSE;
+}
+
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    static ULONGLONG catalog_open_until = 0;
     switch (msg) {
     case toypad_catalog::kControllerOpen: {
-        if (GetForegroundWindow() != hwnd) return 0;
-        if (const HWND panel = FindWindowW(toypad_catalog::kWindowClass, nullptr)) {
-            DWORD pid = 0;
-            GetWindowThreadProcessId(panel, &pid);
-            if (pid && !g_fullscreen) AllowSetForegroundWindow(pid);
-            g_toypad_input_window.store(panel, std::memory_order_relaxed);
-            PostMessageW(panel, toypad_catalog::kControllerOpen, reinterpret_cast<WPARAM>(hwnd), g_fullscreen ? 1 : 0);
-        } else if (!g_toypad_catalog_path.empty()) {
-            static ULONGLONG retry_at = 0;
-            const auto now = GetTickCount64();
-            if (now < retry_at) return 0;
-            std::wstring command = L"\"" + g_toypad_catalog_path.wstring() + L"\" --open-for-game " +
-                                   std::to_wstring(reinterpret_cast<std::uintptr_t>(hwnd)) +
-                                   L" --port " + std::to_wstring(g_toypad_catalog_port);
+        if (GetForegroundWindow() == hwnd && !SendCatalogOpen(hwnd)) {
+            std::wstring command = L"\"" + g_toypad_catalog_path.wstring() + L"\" --background --port " +
+                                   std::to_wstring(g_toypad_catalog_port);
             STARTUPINFOW startup{sizeof(startup)};
             PROCESS_INFORMATION process{};
             if (CreateProcessW(g_toypad_catalog_path.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
                                nullptr, nullptr, &startup, &process)) {
-                retry_at = now + 1500;
-                if (!g_fullscreen) AllowSetForegroundWindow(process.dwProcessId);
                 CloseHandle(process.hThread);
                 CloseHandle(process.hProcess);
+                // O launcher pode ter iniciado o mesmo processo antes de a janela do catalogo existir.
+                // Mantem o pedido do primeiro Select ate a janela ficar pronta.
+                catalog_open_until = GetTickCount64() + 15000;
+                if (SetTimer(hwnd, kToypadOpenTimer, 40, nullptr)) return 0;
             }
         }
+        g_toypad_open_queued = false;
         return 0;
     }
     case toypad_catalog::kOpenRequest: {
@@ -2381,6 +2386,13 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         return 0;
     }
     case WM_TIMER: {
+        if (wparam == kToypadOpenTimer) {
+            if (GetForegroundWindow() != hwnd || GetTickCount64() >= catalog_open_until || SendCatalogOpen(hwnd)) {
+                KillTimer(hwnd, kToypadOpenTimer);
+                g_toypad_open_queued = false;
+            }
+            return 0;
+        }
         char title[224], warm[64];
         gnm::WarmupStatus(warm, sizeof(warm)); // Fase 36: "Compilando shaders: X / Y" enquanto aquece
         std::snprintf(title, sizeof(title),
@@ -5355,10 +5367,12 @@ void ConfigureToypadCatalog(const std::filesystem::path& root, int port) {
 
 bool RequestToypadCatalog() {
     const HWND game = g_hwnd.load();
-    if (!game || GetForegroundWindow() != game) return false;
-    const HWND panel = FindWindowW(toypad_catalog::kWindowClass, nullptr);
-    if (panel ? IsWindowVisible(panel) : g_toypad_catalog_path.empty()) return false;
-    return PostMessageW(game, toypad_catalog::kControllerOpen, 0, 0) != FALSE;
+    if (!game || GetForegroundWindow() != game || g_toypad_catalog_path.empty()) return false;
+    if (const HWND panel = FindWindowW(toypad_catalog::kWindowClass, nullptr); panel && IsWindowVisible(panel)) return false;
+    if (g_toypad_open_queued.exchange(true)) return true;
+    if (PostMessageW(game, toypad_catalog::kControllerOpen, 0, 0)) return true;
+    g_toypad_open_queued = false;
+    return false;
 }
 
 } // namespace hle::videoout

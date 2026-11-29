@@ -161,7 +161,6 @@ const IconChoice& CurrentIcons() {
     return kIconChoices[0];
 }
 std::unique_ptr<Gdiplus::Bitmap> g_art;
-HICON g_icon;
 HFONT g_font, g_small, g_label, g_button; // a janelinha dos apelidos (controles do Windows)
 HBRUSH g_field_brush, g_bg_brush;
 fs::path g_root;
@@ -233,17 +232,6 @@ void ResetBackdrop();
 // ---- arte do jogo: PNG do proprio dump ----
 void LoadArt(const fs::path& game) {
     g_art.reset();
-    const fs::path icon_file=game/L"sce_sys"/L"icon0.png";
-    std::error_code icon_error;
-    if(!game.empty() && fs::is_regular_file(icon_file,icon_error)) {
-        Gdiplus::Bitmap bitmap(icon_file.c_str()); HICON icon=nullptr;
-        if(bitmap.GetLastStatus()==Gdiplus::Ok && bitmap.GetHICON(&icon)==Gdiplus::Ok) {
-            HICON previous=g_icon;g_icon=icon;
-            SendMessageW(g_main,WM_SETICON,ICON_BIG,reinterpret_cast<LPARAM>(icon));
-            SendMessageW(g_main,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(icon));
-            if(previous)DestroyIcon(previous);
-        }
-    }
     for (const wchar_t* name : {L"pic1.png", L"pic0.png", L"icon0.png"}) {
         std::error_code ec;
         const fs::path file = game / L"sce_sys" / name;

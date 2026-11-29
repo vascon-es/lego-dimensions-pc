@@ -4,6 +4,7 @@
 // botoes pela posicao fisica (SOUTH = cruz). Aqui roda numa thread propria: o SDL e iniciado so
 // com o subsistema de gamepad, sem janela, e o estado e lido a cada 4 ms.
 #include "hle/overrides/hle_pad_sdl.h"
+#include "hle/overrides/hle_videoout.h"
 
 #include <atomic>
 #include <chrono>
@@ -156,6 +157,10 @@ void Thread() {
                                 name ? name : "?", SDL_GetGamepadStringForType(SDL_GetGamepadType(slot.pad)),
                                 SDL_GetNumGamepadTouchpads(slot.pad));
                 }
+            } else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && g_slots[0].pad && event.gbutton.which == g_slots[0].id &&
+                       (event.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || event.gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD)) {
+                // Preserva toques curtos mesmo entre duas leituras de controle do jogo.
+                videoout::RequestToypadCatalog();
             } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
                 for (int i = 0; i < kSlots; ++i) {
                     Slot& slot = g_slots[i];

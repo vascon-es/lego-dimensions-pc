@@ -694,12 +694,13 @@ HLE_IMPL(int, scePadReadState, int handle, PadData* data, u64 guest_rbp) {
     if (pad_allowed && g_keyboard_player.load() == 0) {
         ReadKeyboard(in);
     }
-    static std::atomic<bool> catalog_button_held{false};
-    const bool catalog_button = (in.buttons & kTouchPad) != 0;
-    if (!catalog_button_held.exchange(catalog_button) && catalog_button && videoout::RequestToypadCatalog()) {
-        in.buttons &= ~kTouchPad;
-    }
     ReadScript(in);
+    static std::atomic<bool> catalog_button_held{false}, catalog_button_consumed{false};
+    const bool catalog_button = (in.buttons & kTouchPad) != 0;
+    if (!catalog_button_held.exchange(catalog_button)) {
+        catalog_button_consumed = catalog_button && videoout::RequestToypadCatalog();
+    }
+    if (catalog_button_consumed.load()) in.buttons &= ~kTouchPad;
 
     // Menu de Configuracoes de Video / Imagem (L3 + R3 no controle)
     static bool s_menu_combo_held = false;

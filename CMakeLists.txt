@@ -47,7 +47,7 @@ include(src/hle/generated/sources.cmake)
 
 # Optional artwork supplied by the owner, outside the source tree.
 set(LD_APP_ICON "" CACHE FILEPATH "Owner-supplied application .ico file")
-set(LD_ICON_RESOURCE tools/dist/app.rc)
+set(LD_ICON_RESOURCE tools/dist/game.rc)
 if(LD_APP_ICON)
     if(NOT EXISTS "${LD_APP_ICON}")
         message(FATAL_ERROR "Application icon does not exist: ${LD_APP_ICON}")
