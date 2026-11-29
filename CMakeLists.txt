@@ -101,7 +101,8 @@ add_executable(lego_dimensions
     src/render/vulkan_backend.cpp
     ${HLE_GENERATED_SOURCES}
 )
-target_include_directories(lego_dimensions PRIVATE src src/hle/generated)
+target_sources(lego_dimensions PRIVATE tools/pkg_extractor/miniz/miniz_tinfl.c)
+target_include_directories(lego_dimensions PRIVATE src src/hle/generated tools/pkg_extractor/miniz)
 # 1.9.1: AMD FSR 2 / 3 / 4 (FFX API do SDK FSR 2.4.0): so os headers aqui; as DLLs assinadas vao ao lado do exe
 target_include_directories(lego_dimensions PRIVATE externals/fidelityfx-sdk/include externals/xess-sdk/include)
 add_custom_command(TARGET lego_dimensions POST_BUILD

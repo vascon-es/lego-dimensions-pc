@@ -94,8 +94,7 @@ def stage():
             copy(os.path.join(REDIST, dll), os.path.join(d, dll))
     if os.path.isfile(R('tools', 'LegoToypad.exe')):
         copy(R('tools', 'LegoToypad.exe'), S('tools', 'LegoToypad.exe'))
-    if os.path.isfile(R('tools', 'LegoToypad.ini')):
-        copy(R('tools', 'LegoToypad.ini'), S('tools', 'LegoToypad.ini'))
+    # Os INIs do Toy Pad sao criados no computador do jogador.
     # ferramentas de preparacao
     for f in ('nu2_shader_extractor.py', 'gcn.py', 'nu2dat.py', 'nu2toc.py', 'winpack.py', 'nu2mat.py', 'pssl_reflect.py'):  # Fase 60: nu2toc le a tabela do .DAT; Fase 78: nu2mat os materiais; 1.9.1: pssl_reflect a camera
         copy(R('tools', 'nu2_shader_extractor', f), S('tools', 'nu2_shader_extractor', f))
@@ -103,6 +102,8 @@ def stage():
     copy(R('tools', 'game_regions.py'), S('tools', 'game_regions.py'))
     copy(R('tools', 'setup', 'preparar.py'), S('tools', 'setup', 'preparar.py'))
     copy(R('tools', 'setup', 'atualizar.py'), S('tools', 'setup', 'atualizar.py'))  # Fase 61: botao Atualizar do launcher
+    for f in ('cacert.pem', 'cacert-LICENSE.txt'):  # Raizes publicas da Mozilla (https://curl.se/docs/caextract.html).
+        copy(R('tools', 'setup', f), S('tools', 'setup', f))
     copy(R('tools', 'setup', 'botoes.py'), S('tools', 'setup', 'botoes.py'))  # Fase 62: icones dos botoes de outras plataformas
     copy(R('tools', 'setup', 'teclado.py'), S('tools', 'setup', 'teclado.py'))  # 2.0.2: icones de teclado (fonte do jogo)
     copy(R('tools', 'setup', 'ld_transfer.py'), S('tools', 'setup', 'ld_transfer.py'))  # Fase 63: LD PC Transfer
@@ -154,7 +155,7 @@ def stage():
         # 3.0: os icones (Icons) e os textos (Xml) sao do jogo: o port e o launcher tiram os icones do trophy00.trp do proprio
         # jogador. A pasta sounds leva so o LEIA-ME (os sons que alguem pos ali sao dele).
         copy_tree(R('assets', 'trophy'), S('assets', 'trophy'), skip_dirs=('Icons', 'Xml', 'sounds'),
-                  skip_files=('trophies.dat', '.retro_done'))
+                  skip_files=('trophies.dat', '.retro_done', 'NPWR07423_00.xml'))
         copy(R('tools', 'dist', 'sons_LEIA-ME.txt'), S('assets', 'trophy', 'sounds', 'LEIA-ME.txt'))
         if os.path.isfile(S('assets', 'trophy', 'trophies.dat')):
             os.remove(S('assets', 'trophy', 'trophies.dat'))

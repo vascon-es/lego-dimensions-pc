@@ -3,3 +3,4 @@
 *.lib binary
 *.ico binary
 *.png binary
+tools/setup/cacert.pem text eol=lf

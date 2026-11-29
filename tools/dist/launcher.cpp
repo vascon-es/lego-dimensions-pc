@@ -577,11 +577,22 @@ bool RunCommand(std::wstring command, Task task, const wchar_t* fail_pt, const w
     g_busy = true;
     g_task = task;
     g_pct = 1;
-    std::thread([read_pipe, pi] {
+    const fs::path prepare_log = task == Task::kPrepare ? g_root / L"build" / L"logs" / L"preparar.log" : fs::path{};
+    std::thread([read_pipe, pi, prepare_log] {
+        std::ofstream log;
+        if (!prepare_log.empty()) {
+            std::error_code ec;
+            fs::create_directories(prepare_log.parent_path(), ec);
+            log.open(prepare_log, std::ios::binary | std::ios::trunc);
+        }
         std::string pending;
         char buffer[4096];
         DWORD got = 0;
         while (ReadFile(read_pipe, buffer, sizeof(buffer), &got, nullptr) && got) {
+            if (log.is_open()) {
+                log.write(buffer, got);
+                log.flush();
+            }
             pending.append(buffer, got);
             for (size_t nl; (nl = pending.find('\n')) != std::string::npos;) {
                 std::string line = pending.substr(0, nl);
@@ -598,6 +609,10 @@ bool RunCommand(std::wstring command, Task task, const wchar_t* fail_pt, const w
         WaitForSingleObject(pi.hProcess, INFINITE);
         DWORD code = 1;
         GetExitCodeProcess(pi.hProcess, &code);
+        if (log.is_open()) {
+            log << "\r\nExit code: " << code << "\r\n";
+            log.close();
+        }
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
         CloseHandle(read_pipe);
@@ -1817,11 +1832,11 @@ void LaunchLegoToypad(bool notify_if_running) {
         }
         return;
     }
-    // Garante que o atalho padrao do controle venha como SELECT (Back, mascara 32)
+    // Define Select (Back, mascara 32) quando o jogador ainda nao configurou um atalho.
     const fs::path ini = exe.parent_path() / L"LegoToypad.ini";
     wchar_t shortcut_type[64]{};
     GetPrivateProfileStringW(L"Shortcut", L"Type", L"", shortcut_type, 64, ini.c_str());
-    if (shortcut_type[0] == L'\0' || _wcsicmp(shortcut_type, L"Keyboard") == 0) {
+    if (shortcut_type[0] == L'\0') {
         WritePrivateProfileStringW(L"Shortcut", L"Type", L"Controller", ini.c_str());
         WritePrivateProfileStringW(L"Shortcut", L"ControllerMask", L"32", ini.c_str());
     }
@@ -4059,7 +4074,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_step = ui::T(L"Pronto! Escolha JOGAR.", L"Done! Choose PLAY.");
             AppendLog(ui::T(L"Preparacao concluida.", L"Preparation finished."));
         } else {
-            AppendLog(ui::T(L"A preparacao terminou com erro (veja acima).", L"The preparation failed (see above)."));
+            AppendLog(ui::T(L"A preparacao terminou com erro. Detalhes em build\\logs\\preparar.log.",
+                            L"Preparation failed. Details are in build\\logs\\preparar.log."));
         }
         UpdateStatus();
         return 0;

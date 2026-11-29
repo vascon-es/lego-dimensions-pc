@@ -13,8 +13,8 @@ Formato de cada arquivo (descoberto no eboot do PS4, gravacao em 0x54c2d0 e leit
     pedacos [tag][tamanho][dados][tag], sentinela 0x075bcd15, zeros ate o tamanho fixo da plataforma
   Da versao 27 para a 28 so entrou o pedaco 0x5081eb33 no GAME; da 20 para a 21 so o 0x10ca236c no DLC
   (os dois logo depois do 0xd02558b0). O PS4 nao aceita GAME v27 (comeca historia nova): o pedaco entra zerado.
-  Os arquivos de opcoes (OPTS, OPTSC, FEOPTS) sao estruturas cruas diferentes por console: nao sao
-  convertidos (o jogo cria os padroes).
+  Os arquivos de opcoes sao estruturas cruas diferentes por console. Entre saves de PS4,
+  FEOPTS e copiado para preservar o estado do menu principal.
 
 Uso: ld_transfer.py --detectar PASTA
      ld_transfer.py --origem PASTA --destino PASTA --formato ps4|x360|wiiu|ps3 [--backup PASTA] [--lingua en]
@@ -326,6 +326,7 @@ def reorder(chunks, src_endian, dst_endian):
 
 
 def convert(origin, dest, target_key, backup_root=None):
+    origin = find_slot(origin)
     if os.path.normcase(os.path.abspath(origin)) == os.path.normcase(os.path.abspath(dest)):
         fail('same_dir')
     key, (version, chunks), dlcs = detect(origin)
@@ -346,6 +347,18 @@ def convert(origin, dest, target_key, backup_root=None):
         dlc_version, dlc_chunks = adapt(dlc_version, dlc_chunks, fmt.dlc_block, NEW_DLC_CHUNK, 0, False, name)
         payload = build_payload(fmt, dlc_version, dlc_chunks, fmt.dlc_size, 8, name)
         outputs.append((name, header(fmt, fnv(payload), len(payload)) + payload))
+    if key == target_key == 'ps4':
+        for name in sorted(os.listdir(origin)):
+            path = os.path.join(origin, name)
+            if not re.fullmatch(r'FEOPTS\d+', name, re.IGNORECASE) or not os.path.isfile(path):
+                continue
+            endian, version, stored, payload = read_file(path)
+            if endian != fmt.endian or version != fmt.header_version:
+                fail('bad_header', name)
+            if fnv(payload) != stored:
+                fail('bad_hash', name)
+            with open(path, 'rb') as f:
+                outputs.append((name.upper(), f.read()))
     os.makedirs(dest, exist_ok=True)
     backup = backup_existing(dest, backup_root)
     for name, data in outputs:

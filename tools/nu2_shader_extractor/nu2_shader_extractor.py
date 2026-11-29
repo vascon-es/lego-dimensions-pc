@@ -801,22 +801,45 @@ def cmd_plan(args):
 def run_tool(snap, out_dir):
     os.makedirs(out_dir, exist_ok=True)
     r = subprocess.run([TOOL, BIN, out_dir, '--pairs-only', snap], cwd=ROOT, capture_output=True, text=True,
-                       creationflags=0x00004000)  # BELOW_NORMAL_PRIORITY_CLASS
+                       encoding='utf-8', errors='replace', creationflags=0x00004000)  # BELOW_NORMAL_PRIORITY_CLASS
+    if r.returncode:
+        detail = (r.stderr.strip() or r.stdout.strip())[-2000:]
+        raise RuntimeError(f'{os.path.basename(TOOL)}: {os.path.basename(snap)} (exit code {r.returncode}) {detail}')
     last = [l for l in r.stdout.splitlines() if l.startswith('PARES')]
     failures = [l.strip() for l in r.stdout.splitlines() if l.strip().startswith('par ')]
     return (last[-1] if last else 'sem resumo (codigo %d)' % r.returncode), failures
 
 
 class PackWriter:
-    """aot_pairs.pak: blocos XPRESS deduplicados; aot_pairs.idx: texto
+    """aot_pairs.pak: blocos deduplicados (XPRESS ou zlib); aot_pairs.idx: texto
          blob <id> <offset> <empacotado> <tamanho>
          pair <vs> <ps> <variante> <blob do .txt> <blob do .vs.spv> <blob do .ps.spv>"""
 
     def __init__(self, path, append=False, replace=False):
         import hashlib
-        import winpack
+        import zlib
+
+        # O formato existente tem prioridade no append: um pacote usa um so codec.
+        version = None
+        if append:
+            with open(path + '.idx', encoding='ascii') as f:
+                header = f.readline().strip()
+            if header not in ('aot_pairs 1', 'aot_pairs 2'):
+                raise ValueError(f'indice AOT desconhecido: {header!r}')
+            version = int(header[-1])
+        if version != 2:
+            try:
+                import winpack
+                self.compress = winpack.Packer().pack
+                version = 1
+            except (AttributeError, OSError) as e:
+                if version == 1:
+                    raise RuntimeError('XPRESS indisponivel: refaca a preparacao sem --append') from e
+        if version != 1:
+            # O cabinet.dll de algumas versoes do Wine nao oferece a API XPRESS.
+            self.compress = lambda data: zlib.compress(data, 1)
+            version = 2
         self.hashlib = hashlib
-        self.packer = winpack.Packer()
         self.blobs = {}
         self.first_id = 0
         self.offset = 0
@@ -835,7 +858,7 @@ class PackWriter:
         else:
             self.pak = open(path + '.pak', 'wb')
             self.idx = open(path + '.idx', 'w', newline='\n')
-            self.idx.write('aot_pairs 1\n')
+            self.idx.write(f'aot_pairs {version}\n')
         self.raw_bytes = 0
         self.pairs = 0
         self.lock = threading.Lock()
@@ -844,7 +867,7 @@ class PackWriter:
         key = self.hashlib.sha1(data).digest()
         if key in self.blobs:
             return self.blobs[key]
-        packed = self.packer.pack(data)
+        packed = self.compress(data)
         blob_id = self.first_id + len(self.blobs)
         self.pak.write(packed)
         self.idx.write('blob %d %d %d %d\n' % (blob_id, self.offset, len(packed), len(data)))
@@ -896,25 +919,27 @@ def cmd_compile(args):
     failures = collections.Counter()
 
     import tempfile
-    temp_root = os.path.join(tempfile.gettempdir(), 'ldpc_aot_compile')  # Fase 52: saida temporaria fora do HD
+    # Cada preparacao usa sua propria pasta temporaria, inclusive em instalacoes simultaneas.
+    try:
+        with tempfile.TemporaryDirectory(prefix='ldpc_aot_') as temp_root:
+            def job(snap):
+                out_dir = os.path.join(temp_root, os.path.basename(snap)[:-4] + '_out')
+                try:
+                    summary, fails = run_tool(snap, out_dir)
+                    added = writer.add_dir(os.path.join(out_dir, 'pairs'))
+                finally:
+                    shutil.rmtree(out_dir, ignore_errors=True)
+                with writer.lock:
+                    done[0] += 1
+                    for line in fails:
+                        failures[re.sub(r'par pair_\w+: ', '', line)[:120]] += 1
+                    print('  batch %d/%d: %d pairs packed | %s | %.0f s' %
+                          (done[0], len(snaps), added, summary.split('->')[0].strip(), time.time() - t0), flush=True)
 
-    def job(snap):
-        # Fase 52: os 4500 arquivos temporarios de cada lote iam para a pasta de trabalho (no HD): com 10
-        # tradutores gravando ao mesmo tempo, um lote de 10 s levava 5 min e alguns travavam.
-        out_dir = os.path.join(temp_root, os.path.basename(snap)[:-4] + '_out')
-        summary, fails = run_tool(snap, out_dir)
-        added = writer.add_dir(os.path.join(out_dir, 'pairs'))
-        shutil.rmtree(out_dir, ignore_errors=True)
-        with writer.lock:
-            done[0] += 1
-            for line in fails:
-                failures[re.sub(r'par pair_\w+: ', '', line)[:120]] += 1
-            print('  batch %d/%d: %d pairs packed | %s | %.0f s' % (done[0], len(snaps), added, summary.split('->')[0].strip(),
-                                                                        time.time() - t0), flush=True)
-
-    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        list(pool.map(job, snaps))
-    writer.close()
+            with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+                list(pool.map(job, snaps))
+    finally:
+        writer.close()
     for ext in () if args.append else ('.pak', '.idx'):
         final = os.path.join(AOT, 'aot_pairs' + ext)
         if os.path.exists(final):

@@ -6,7 +6,7 @@
   atualizar.py --apply            baixa o zip portatil da ultima release e aplica por cima desta pasta
 
 So entram os arquivos do port (os mesmos do zip). Ficam como estao: o que a preparacao gerou (eboot,
-shaders AOT, pares), os saves, launcher.ini e assets/portal.json. Os arquivos que o port aprende jogando
+shaders AOT, pares), os saves, as configuracoes do launcher/Toy Pad e os trofeus. Os arquivos que o port aprende jogando
 (pipeline_states.txt e pair_warm.tsv) ganham as linhas novas sem perder as que ja tinham. Um arquivo em
 uso (o proprio launcher, a DLL do Python) e renomeado para <nome>.antigo e o launcher apaga na proxima vez.
 
@@ -29,8 +29,10 @@ import hashlib
 import json
 import os
 import re
+import ssl
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -38,7 +40,17 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 REPO = os.environ.get('LD_REPO', 'vascon-es/lego-dimensions-pc')
 API = 'https://api.github.com/repos/%s/releases/latest' % REPO
 ASSET_SUFFIX = '_Portable.zip'  # 4.0: nome em ingles (ate a 3.1: _portatil.zip, ainda aceito abaixo)
-KEEP_IF_PRESENT = {'assets/portal.json'}
+KEEP_IF_PRESENT = {
+    'launcher.ini',
+    'tools/legotoypad.ini',
+    'tools/legotoypadcatalog.ini',
+    'assets/portal.json',
+    'assets/trophy/npwr07423_00.xml',
+    'assets/trophy/trophies.dat',
+    'assets/trophy/.retro_done',
+    'assets/savedata0/trophies.dat',
+}
+CA_BUNDLE = os.path.join(os.path.dirname(__file__), 'cacert.pem')
 MERGE_LINES = {'assets/shaders_spv/pipeline_states.txt', 'assets/shaders_spv/pair_warm.tsv'}
 REQUIRED = {'LegoDimensionsLauncher.exe', 'build/lego_dimensions.exe'}
 
@@ -84,9 +96,22 @@ def request(url):
     return urllib.request.Request(url, headers={'User-Agent': 'LegoDimensionsPC-updater', 'Accept': 'application/vnd.github+json'})
 
 
+def open_url(url, timeout):
+    req = request(url)
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.URLError as e:
+        if not isinstance(e.reason, ssl.SSLCertVerificationError) or not os.path.isfile(CA_BUNDLE):
+            raise
+        # Em algumas instalacoes do Windows/Wine, o Python portatil nao encontra as raizes do sistema.
+        # A copia publica de raizes da Mozilla tambem exige certificado e nome de servidor validos.
+        context = ssl.create_default_context(cafile=CA_BUNDLE)
+        return urllib.request.urlopen(req, timeout=timeout, context=context)
+
+
 def latest_release():
     try:
-        with urllib.request.urlopen(request(API), timeout=30) as r:
+        with open_url(API, timeout=30) as r:
             release = json.load(r)
     except Exception as e:
         fail(T('nao consegui falar com o GitHub (%s). Confira a internet e tente de novo.' % e,
@@ -119,7 +144,7 @@ def download(asset, target):
     total = asset.get('size') or 0
     digest = hashlib.sha256()
     got = 0
-    with urllib.request.urlopen(request(asset['browser_download_url']), timeout=60) as r, open(target, 'wb') as out:
+    with open_url(asset['browser_download_url'], timeout=60) as r, open(target, 'wb') as out:
         while True:
             block = r.read(1 << 20)
             if not block:
@@ -200,7 +225,7 @@ def apply(zip_path, root):
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 continue
             exists = os.path.isfile(path)
-            if exists and rel in KEEP_IF_PRESENT:
+            if exists and rel.casefold() in KEEP_IF_PRESENT:
                 kept += 1
                 continue
             data = z.read(info)
@@ -250,7 +275,10 @@ def main():
     folder = tempfile.mkdtemp(prefix='ldpc_update_')
     zip_path = os.path.join(folder, asset['name'])
     try:
-        download(asset, zip_path)
+        try:
+            download(asset, zip_path)
+        except OSError as e:
+            fail(T('nao consegui baixar a atualizacao (%s).', 'could not download the update (%s).') % e)
         apply(zip_path, args.root)
         write_file(os.path.join(args.root, 'version.txt'), (latest + '\n').encode())  # mesmo se o zip nao trouxer
     finally:

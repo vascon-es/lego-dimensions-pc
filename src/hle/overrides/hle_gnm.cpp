@@ -50,6 +50,7 @@
 #include "render/vulkan_backend.h"
 #include "runtime/crash_handler.h"
 #include "runtime/lang.h"
+#include "miniz.h"
 
 namespace hle::gnm {
 
@@ -2594,8 +2595,8 @@ constexpr const char* kPairNotCompiled = "pair not recompiled (no .txt)";
 
 // ---- Fase 37: pacote AOT (assets/shaders_aot/aot_pairs.pak + .idx) ----
 // Gerado por tools/nu2_shader_extractor a partir dos .ps4_shaders dos .DAT: ~120 mil variantes de
-// par, com os blocos (.txt, .vs.spv, .ps.spv) deduplicados e compactados em XPRESS pela API de
-// compressao do Windows. So e consultado quando o par nao existe em shaders_spv/pairs (os pares
+// par, com blocos (.txt, .vs.spv e .ps.spv) deduplicados. O indice v1 usa XPRESS e o v2 usa zlib.
+// So e consultado quando o par nao existe em shaders_spv/pairs (os pares
 // compilados com o retrato real do jogo tem prioridade).
 struct AotKey {
     u64 vs, ps, signature;
@@ -2619,6 +2620,7 @@ struct AotStore {
     std::unordered_map<AotKey, std::array<u32, 3>, AotKeyHash> pairs; // blocos do .txt, .vs.spv e .ps.spv
     std::unordered_set<AotKey, AotKeyHash> rejected; // previsao de textura errada: nao usar de novo nesta execucao
     std::FILE* pak = nullptr;
+    bool deflate = false;
     void* decompressor = nullptr;
     BOOL(WINAPI* decompress)(void*, const void*, SIZE_T, void*, SIZE_T, SIZE_T*) = nullptr;
     BOOL(WINAPI* create_decompressor)(DWORD, void*, void**) = nullptr; // Fase 43: um por thread
@@ -2655,7 +2657,18 @@ void AotLoadIndex() {
         log::Tagged("AOT", "pack not found at %s (run tools/nu2_shader_extractor)", dir.string().c_str());
         return;
     }
-    if (HMODULE cabinet = LoadLibraryW(L"cabinet.dll")) {
+    char line[256];
+    unsigned version = 0;
+    if (!std::fgets(line, sizeof(line), idx) || std::sscanf(line, "aot_pairs %u", &version) != 1 ||
+        (version != 1 && version != 2)) {
+        std::fclose(idx);
+        std::fclose(g_aot.pak);
+        g_aot.pak = nullptr;
+        log::Tagged("AOT", "unsupported pack version: %u", version);
+        return;
+    }
+    g_aot.deflate = version == 2;
+    if (HMODULE cabinet = g_aot.deflate ? nullptr : LoadLibraryW(L"cabinet.dll")) {
         using Create = BOOL(WINAPI*)(DWORD, void*, void**);
         const auto create = reinterpret_cast<Create>(GetProcAddress(cabinet, "CreateDecompressor"));
         g_aot.decompress = reinterpret_cast<decltype(g_aot.decompress)>(GetProcAddress(cabinet, "Decompress"));
@@ -2665,7 +2678,6 @@ void AotLoadIndex() {
         }
         g_aot.create_decompressor = create;
     }
-    char line[256];
     while (std::fgets(line, sizeof(line), idx)) {
         unsigned long long a = 0, b = 0, c = 0;
         u32 id = 0, x = 0, y = 0, z = 0;
@@ -2681,7 +2693,7 @@ void AotLoadIndex() {
     std::fclose(idx);
     g_aot.load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     log::Tagged("AOT", "%zu pair variants in pack (%zu blocks), index read in %.0f ms%s", g_aot.pairs.size(), g_aot.blobs.size(),
-                g_aot.load_ms, g_aot.decompressor ? "" : " | NO decompressor (cabinet.dll): pack ignored");
+                g_aot.load_ms, g_aot.deflate ? " | zlib" : g_aot.decompressor ? "" : " | NO decompressor (cabinet.dll): pack ignored");
 }
 
 // Fase 48: durante a carga completa na abertura o pacote fica inteiro na memoria (lido uma vez, em
@@ -2692,45 +2704,43 @@ std::vector<u8> g_aot_pak_memory;
 
 // Sem lock: arquivo e descompactador da propria thread (Fase 43).
 bool AotReadBlob(u32 id, std::vector<u8>* out) {
-    if (id >= g_aot.blobs.size() || !g_aot.decompressor || !g_aot.create_decompressor) {
+    if (id >= g_aot.blobs.size()) {
         return false;
     }
-    if (!t_aot_io.decompressor) {
+    if (!g_aot.deflate && !t_aot_io.decompressor) {
         constexpr DWORD kXpressHuff = 4, kRaw = 1u << 29; // COMPRESS_ALGORITHM_XPRESS_HUFF | COMPRESS_RAW
-        if (!g_aot.create_decompressor(kXpressHuff | kRaw, nullptr, &t_aot_io.decompressor)) {
-            t_aot_io.decompressor = nullptr;
+        if (!g_aot.decompressor || !g_aot.create_decompressor(kXpressHuff | kRaw, nullptr, &t_aot_io.decompressor)) {
             return false;
         }
     }
+    const AotBlob& blob = g_aot.blobs[id];
+    const auto decode = [&](const u8* data) {
+        out->resize(blob.size);
+        if (g_aot.deflate) {
+            return tinfl_decompress_mem_to_mem(out->data(), blob.size, data, blob.packed, TINFL_FLAG_PARSE_ZLIB_HEADER) == blob.size;
+        }
+        SIZE_T got = 0;
+        return g_aot.decompress(t_aot_io.decompressor, data, blob.packed, out->data(), blob.size, &got) && got == blob.size;
+    };
     {
         std::shared_lock lock(g_aot_pak_memory_mutex);
-        const AotBlob& blob = g_aot.blobs[id];
         if (!g_aot_pak_memory.empty() && blob.offset + blob.packed <= g_aot_pak_memory.size()) {
-            out->resize(blob.size);
-            SIZE_T got = 0;
-            return g_aot.decompress(t_aot_io.decompressor, g_aot_pak_memory.data() + blob.offset, blob.packed, out->data(), blob.size, &got) &&
-                   got == blob.size;
+            return decode(g_aot_pak_memory.data() + blob.offset);
         }
     }
     if (!t_aot_io.pak) {
         t_aot_io.pak = _wfopen((AotDirectory() / "aot_pairs.pak").c_str(), L"rb");
-        constexpr DWORD kXpressHuff = 4, kRaw = 1u << 29; // COMPRESS_ALGORITHM_XPRESS_HUFF | COMPRESS_RAW
-        (void)kXpressHuff;
-        (void)kRaw;
+        if (!t_aot_io.pak) {
+            return false;
+        }
     }
-    if (!t_aot_io.pak || !t_aot_io.decompressor) {
-        return false;
-    }
-    const AotBlob& blob = g_aot.blobs[id];
     static thread_local std::vector<u8> packed;
     packed.resize(blob.packed);
     if (_fseeki64(t_aot_io.pak, static_cast<long long>(blob.offset), SEEK_SET) ||
         std::fread(packed.data(), 1, blob.packed, t_aot_io.pak) != blob.packed) {
         return false;
     }
-    out->resize(blob.size);
-    SIZE_T got = 0;
-    return g_aot.decompress(t_aot_io.decompressor, packed.data(), blob.packed, out->data(), blob.size, &got) && got == blob.size;
+    return decode(packed.data());
 }
 
 // O VS do pacote foi compilado com swizzle identidade (XYZW). O swizzle real do V# tem de caber
