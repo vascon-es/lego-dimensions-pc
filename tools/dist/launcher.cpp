@@ -1713,7 +1713,7 @@ bool CreateShortcut(const fs::path& link, const fs::path& target, const fs::path
     shell_link->SetPath(target.c_str());
     shell_link->SetWorkingDirectory(dir.c_str());
     shell_link->SetDescription(desc);
-    const fs::path icon = dir / L"tools" / L"launcher-portal.ico";
+    const fs::path icon = dir / L"tools" / L"launcher-portal-ring.ico";
     std::error_code ec;
     shell_link->SetIconLocation(fs::is_regular_file(icon, ec) ? icon.c_str() : target.c_str(), 0);
     IPersistFile* file = nullptr;
