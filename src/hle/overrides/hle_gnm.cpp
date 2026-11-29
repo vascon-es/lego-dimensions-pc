@@ -5066,6 +5066,18 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                 }
             } else if (have && address >= 0x10000 && bytes && bytes <= 262144 && used + bytes <= arena.size() &&
                 SafeCopy(arena.data() + used, address, bytes)) {
+                if (r.stage == 0 && r.binding == 8 && bytes == 20 * sizeof(u32) && info->vs_hash == 0xc8a9fccb9a67d5d5ull) {
+                    // O rastro da Unigata recebe 0xfffffffe no RGB da luz ambiente quando a sonda nao tem valor.
+                    // Use contribuicao zero nesses canais para preservar a cor da particula e as luzes diretas.
+                    for (const size_t channel : {8u, 9u, 10u, 12u, 13u, 14u, 16u, 17u, 18u}) {
+                        u8* const value = arena.data() + used + channel * sizeof(u32);
+                        u32 bits;
+                        std::memcpy(&bits, value, sizeof(bits));
+                        if (bits == 0xfffffffeu) {
+                            std::memset(value, 0, sizeof(bits));
+                        }
+                    }
+                }
                 buffer.data = arena.data() + used;
                 buffer.bytes = static_cast<u32>(bytes);
                 used += (bytes + 15) & ~15ull;
