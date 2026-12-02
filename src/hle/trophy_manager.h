@@ -6,6 +6,7 @@
 #include <deque>
 #include <mutex>
 #include <filesystem>
+#include <set>
 #include "trophy_defs.h"
 
 namespace hle::trophy {
@@ -28,7 +29,7 @@ public:
     void Init(const std::filesystem::path& root_path, const std::filesystem::path& saves_dir);
 
     // Called from sceNpTrophyUnlockTrophy
-    bool UnlockTrophy(int trophy_id, int* platinum_id, bool notify = true);
+    bool UnlockTrophy(int trophy_id, int* platinum_id);
 
     // Called from sceNpTrophyGetTrophyUnlockState
     void GetUnlockState(uint32_t* flags, uint32_t* count);
@@ -49,10 +50,9 @@ public:
 
     void ResetTrophies();
 
-    void CheckRetroactiveSaves();
+    void CheckRetroactiveSave(const std::filesystem::path& main_file);
 
     // Toast notifications
-    void QueueToast(int trophy_id);
     void Update(float delta_sec);
     bool HasActiveToast() const;
     ToastState GetActiveToast() const;
@@ -66,6 +66,7 @@ private:
 
     void LoadTrophyXml();
     void SaveTrophyXml();
+    bool RecordUnlock(int trophy_id, int* platinum_id);
 
     mutable std::recursive_mutex m_mutex;
     std::filesystem::path m_root_path;
@@ -81,7 +82,8 @@ private:
     ToastState m_active_toast;
     float m_toast_cooldown = 0.0f;
     bool m_initialized = false;
-    bool m_retroactive_done = false;
+    bool m_retroactive_disabled = false;
+    std::set<std::filesystem::path> m_checked_saves;
 };
 
 } // namespace hle::trophy

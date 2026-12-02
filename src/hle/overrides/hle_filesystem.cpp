@@ -1,6 +1,7 @@
 // VFS do Orbis (/app0, /temp0, /savedata0) + I/O de arquivo do libkernel.
 #include "hle/overrides/hle_radar.h"
 #include "hle/overrides/hle_filesystem.h"
+#include "hle/trophy_manager.h"
 #include "runtime/lang.h"
 
 #include <algorithm>
@@ -488,6 +489,16 @@ std::shared_ptr<File> Open(const char* api, const char* guest_path, OpenMode mod
                       file->Size());
     }
     LogAccess(api, guest_path, r, err, extra);
+    if (file && !wants_write && std::string_view(guest_path).starts_with("/savedata")) {
+        const auto name = r.host.filename();
+        const auto slot = r.host.parent_path();
+        std::error_code ec;
+        // GAME01 normalmente é só a prévia do slot. O jogo abre V2GAME01 ao carregar seu progresso.
+        if (_wcsicmp(name.c_str(), L"V2GAME01") == 0 ||
+            (_wcsicmp(name.c_str(), L"GAME01") == 0 && !std::filesystem::exists(slot / "V2GAME01", ec) && !ec)) {
+            trophy::TrophyManager::Instance().CheckRetroactiveSave(r.host);
+        }
+    }
     if (error) {
         *error = err;
     }

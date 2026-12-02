@@ -96,6 +96,7 @@ add_executable(lego_dimensions
     src/hle/overrides/hle_savedata.cpp
     src/hle/overrides/hle_offline.cpp
     src/hle/trophy_manager.cpp
+    src/hle/trophy_save.cpp
     src/hle/trophy_popup.cpp
     src/hle/overrides/hle_avplayer.cpp
     src/render/vulkan_backend.cpp
@@ -166,6 +167,9 @@ if(BUILD_TESTING)
     add_executable(region_patch_test tools/region_patch_test.cpp)
     target_include_directories(region_patch_test PRIVATE src)
     add_test(NAME region_patch_test COMMAND region_patch_test)
+    add_executable(trophy_save_test tools/trophy_save_test.cpp src/hle/trophy_save.cpp)
+    target_include_directories(trophy_save_test PRIVATE src)
+    add_test(NAME trophy_save_test COMMAND trophy_save_test)
     add_executable(pkg_io_test tools/pkg_extractor/io_test.cpp)
     target_compile_definitions(pkg_io_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
     add_test(NAME pkg_io_test COMMAND pkg_io_test)

@@ -2,6 +2,7 @@
 #include "trophy_sounds.h"
 #include "trophy_trp.h"
 #include "trophy_popup.h"
+#include "trophy_save.h"
 #include "hle/overrides/hle_filesystem.h"
 #include "common/trophy_sound_player.h"
 #include "runtime/lang.h"
@@ -41,6 +42,9 @@ void TrophyManager::Init(const std::filesystem::path& root_path, const std::file
 
         m_initialized = true;
         LoadTrophyXml();
+        std::string marker;
+        std::ifstream(dir / ".retro_done") >> marker;
+        m_retroactive_disabled = marker == "reset";
         // 3.0: os icones vem do trophy00.trp do jogo do jogador (atualizacao primeiro: traz os das DLCs)
         const auto icons = dir / "NPWR07423_00" / "Icons";
         if (trophy_trp::EnsureIcons(icons, {hle::fs::App0Patch(), hle::fs::App0()})) {
@@ -49,7 +53,6 @@ void TrophyManager::Init(const std::filesystem::path& root_path, const std::file
             log::Tagged("TROPHY", "trophy icons not found (no sce_sys\\trophy\\trophy00.trp in the game folder)");
         }
     }
-    CheckRetroactiveSaves();
 }
 
 const TrophyDef* TrophyManager::FindDef(int trophy_id) const {
@@ -64,6 +67,7 @@ const TrophyDef* TrophyManager::FindDef(int trophy_id) const {
 }
 
 bool TrophyManager::IsUnlocked(int trophy_id) const {
+    std::lock_guard lock(m_mutex);
     if (trophy_id < 0 || trophy_id >= 128) return false;
     const int word = trophy_id / 32;
     const int bit = trophy_id % 32;
@@ -112,8 +116,14 @@ void TrophyManager::GetUnlockState(uint32_t* flags, uint32_t* count) {
     *count = 128;
 }
 
-bool TrophyManager::UnlockTrophy(int trophy_id, int* platinum_id, bool notify) {
+bool TrophyManager::UnlockTrophy(int trophy_id, int* platinum_id) {
     std::lock_guard lock(m_mutex);
+    if (!RecordUnlock(trophy_id, platinum_id)) return false;
+    SaveTrophyXml();
+    return true;
+}
+
+bool TrophyManager::RecordUnlock(int trophy_id, int* platinum_id) {
     if (trophy_id < 0 || trophy_id >= 128) return false;
 
     if (platinum_id) {
@@ -145,9 +155,7 @@ bool TrophyManager::UnlockTrophy(int trophy_id, int* platinum_id, bool notify) {
         }
     }
 
-    if (notify) {
-        QueueToast(trophy_id); // 3.0: o som toca quando o pop-up aparece (Update), junto com a animacao
-    }
+    m_toast_queue.push_back(trophy_id); // O som toca junto com o pop-up em Update().
 
     if (all_base && !(m_flags[0] & 1u)) {
         m_flags[0] |= 1u;
@@ -155,20 +163,11 @@ bool TrophyManager::UnlockTrophy(int trophy_id, int* platinum_id, bool notify) {
         if (platinum_id) {
             *platinum_id = 0;
         }
-        if (notify) {
-            QueueToast(0);
-        }
+        m_toast_queue.push_back(0);
         log::Tagged("TROPHY", "PLATINUM UNLOCKED!");
     }
 
-    if (notify) {
-        SaveTrophyXml();
-    }
     return true;
-}
-
-void TrophyManager::QueueToast(int trophy_id) {
-    m_toast_queue.push_back(trophy_id);
 }
 
 namespace {
@@ -353,8 +352,8 @@ void TrophyManager::ResetTrophies() {
     m_toast_queue.clear();
     m_active_toast.active = false;
 
-    // Ensure marker exists so retroactive scan will not re-grant reset trophies
-    std::error_code ec;
+    // Respeita a redefinição explícita, mesmo se o jogador abrir o mesmo save.
+    m_retroactive_disabled = true;
     auto marker = m_root_path / "assets" / "trophy" / ".retro_done";
     std::ofstream m(marker, std::ios::trunc);
     if (m) m << "reset\n";
@@ -485,58 +484,24 @@ void TrophyManager::SaveTrophyXml() {
     }
 }
 
-void TrophyManager::CheckRetroactiveSaves() {
-    std::error_code ec;
-    auto marker = m_root_path / "assets" / "trophy" / ".retro_done";
-    if (std::filesystem::exists(marker, ec)) {
-        std::ifstream mf(marker);
-        std::string content;
-        if (mf && std::getline(mf, content)) {
-            if (content == "reset" || content == "v3") {
-                return; // Already checked v3 or user explicitly reset
-            }
-        }
+void TrophyManager::CheckRetroactiveSave(const std::filesystem::path& main_file) {
+    {
+        std::lock_guard lock(m_mutex);
+        if (!m_initialized || m_retroactive_disabled || !m_checked_saves.insert(main_file).second) return;
     }
 
-    log::Tagged("TROPHY", "Initial setup: checking save files for retroactive milestone progress...");
+    const auto progress = ReadSaveTrophies(main_file);
+    if (!progress) return;
 
-    std::vector<std::filesystem::path> check_dirs = {
-        m_saves_dir / "Slot00",
-        m_root_path / "assets" / "savedata0" / "Slot00",
-        m_saves_dir / "Slot01",
-        m_root_path / "assets" / "savedata0" / "Slot01"
-    };
-
-    bool has_save = false;
-    for (const auto& slot_dir : check_dirs) {
-        auto v2game = slot_dir / "V2GAME01";
-        auto game = slot_dir / "GAME01";
-
-        if (std::filesystem::exists(v2game, ec) || std::filesystem::exists(game, ec)) {
-            auto target = std::filesystem::exists(v2game, ec) ? v2game : game;
-            if (std::filesystem::file_size(target, ec) > 1024) {
-                has_save = true;
-                break;
-            }
-        }
+    std::lock_guard lock(m_mutex);
+    if (m_retroactive_disabled) return;
+    int unlocked = 0;
+    for (size_t id = 1; id < progress->size(); ++id) {
+        if (progress->test(id) && RecordUnlock(static_cast<int>(id), nullptr)) ++unlocked;
     }
-
-    if (has_save) {
-        // Player has an existing save with prologue completed:
-        // 1. Follow the LEGO Brick Road (prologue complete) -> Trophy 1
-        // 2. Rebuild the LEGO Gateway (happens in Vorton immediately after prologue) -> Trophy 15
-        // 3. Visit any Hub World for the First Time (Vorton is a hub world) -> Trophy 21
-        int plat = -1;
-        UnlockTrophy(1, &plat, false);
-        UnlockTrophy(15, &plat, false);
-        UnlockTrophy(21, &plat, false);
-        log::Tagged("TROPHY", "Retroactive save check: unlocked Trophies 1, 15, and 21.");
-    }
-
-    SaveTrophyXml();
-
-    std::ofstream m(marker, std::ios::trunc);
-    if (m) m << "v3\n";
+    if (unlocked) SaveTrophyXml();
+    log::Tagged("TROPHY", "Save check: %s, %d new trophy(s)",
+                hle::fs::PathText(main_file.parent_path().filename()).c_str(), unlocked);
 }
 
 } // namespace hle::trophy

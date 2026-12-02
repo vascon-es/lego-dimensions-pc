@@ -39,6 +39,9 @@ namespace {
 using namespace Gdiplus;
 enum { kPs5, kPs4, kPs3, kXboxOne, kXbox360, kWiiU, kSteam, kSwitch };
 
+// Peças do PS5: a categoria e a arte dividem o mesmo espaço no cartão.
+enum { k5Card, k5Tier, k5Artwork };
+
 // pecas do Xbox 360
 enum { k3Pill, k3Text, k3Ring, k3Arc0, k3Sphere = k3Arc0 + 6, k3Cup, k3Disc };
 // pecas do Xbox One
@@ -452,7 +455,7 @@ bool Render(const Request& request, Image* out) {
     out->style = style, out->type = type, out->u = u;
 
     switch (style) {
-    case kPs5: { // cartao 655x113 a 80 do canto direito e 60 do topo; taca do grau, nome e "Trophy earned!"
+    case kPs5: { // cartão 655x113, com a taça do grau seguida pela arte da conquista
         auto f1 = MakeFont(L"Segoe UI", 31 * u), f2 = MakeFont(L"Segoe UI", 25 * u);
         const float W = 655 * u, H = 113 * u;
         out->pill_w = W, out->pill_h = H;
@@ -462,10 +465,17 @@ bool Render(const Request& request, Image* out) {
             REAL at[] = {0.0f, 0.6f, 1.0f};
             back.SetInterpolationColors(stops, at, 3); // (sem isto o GDI+ repete o degrade depois do ponto final)
             FillRound(g, back, 0, 0, W, H, 16 * u);
-            TierTrophy(g, 37 * u, (H - 70 * u) * 0.5f, 46 * u, 70 * u, type, true);
             TextMid(g, title, *f1, Color(255, 246, 244, 246), 107 * u, 40 * u, W - 107 * u - 24 * u);
             TextMid(g, pt ? L"Troféu conquistado!" : L"Trophy earned!", *f2, Color(255, 150, 144, 152), 108 * u, 81 * u, W - 108 * u - 24 * u);
         });
+        b.Add(46 * u, 70 * u, [&](Graphics& g, float, float) {
+            TierTrophy(g, 0, 0, 46 * u, 70 * u, type, true);
+        });
+        if (icon) {
+            b.Add(78 * u, 78 * u, [&](Graphics& g, float, float) {
+                Icon(g, icon.get(), 0, 0, 78 * u, 8 * u, type);
+            });
+        }
         break;
     }
     case kPs4: { // faixa escura com borda fina: icone, taca + nome, "You have earned a trophy!"
@@ -924,7 +934,13 @@ void Layout(const Image& image, float cw, float ch, float in, float out, std::ve
     switch (image.style) {
     case kPs5: { // desliza 38 px da direita com fade em 0,2 s; sai igual em 0,25 s
         const float a = std::min(EaseOut(in / 0.2f), EaseOut(out / 0.25f));
-        o.Put(0, std::round(ax + aw - 80 * u - W) + (1.0f - a) * 38 * u, std::round(60 * u), W, H, a);
+        const float x = std::round(ax + aw - 80 * u - W) + (1.0f - a) * 38 * u;
+        const float y = std::round(60 * u);
+        const float cx = x + 60 * u, cy = y + H * 0.5f;
+        const float reveal = image.parts.size() > k5Artwork ? EaseInOut(Ramp(in, 0.8f, 1.25f)) : 0.0f;
+        o.Put(k5Card, x, y, W, H, a);
+        o.Center(k5Tier, cx, cy, Lerp(1.0f, 0.88f, reveal), a * (1.0f - reveal));
+        o.Center(k5Artwork, cx, cy, Lerp(0.88f, 1.0f, reveal), a * reveal);
         break;
     }
     case kPs4: { // canto de cima a esquerda: entra deslizando da esquerda com fade
