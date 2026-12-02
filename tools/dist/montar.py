@@ -103,6 +103,7 @@ def stage():
     copy(R('tools', 'game_regions.py'), S('tools', 'game_regions.py'))
     copy(R('tools', 'setup', 'preparar.py'), S('tools', 'setup', 'preparar.py'))
     copy(R('tools', 'setup', 'atualizar.py'), S('tools', 'setup', 'atualizar.py'))  # Fase 61: botao Atualizar do launcher
+    copy(R('tools', 'setup', 'dublagem.py'), S('tools', 'setup', 'dublagem.py'))
     for f in ('cacert.pem', 'cacert-LICENSE.txt'):  # Raizes publicas da Mozilla (https://curl.se/docs/caextract.html).
         copy(R('tools', 'setup', f), S('tools', 'setup', f))
     copy(R('tools', 'setup', 'botoes.py'), S('tools', 'setup', 'botoes.py'))  # Fase 62: icones dos botoes de outras plataformas

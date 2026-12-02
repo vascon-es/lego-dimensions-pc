@@ -76,7 +76,7 @@ std::wstring Utf8ToWide(const std::string& text);
 void Redraw();
 
 // Fase 61: o que o processo em segundo plano esta fazendo (preparar, procurar atualizacao, atualizar; Fase 68: extrair PKGs)
-enum class Task { kPrepare, kCheck, kUpdate, kPkg } g_task = Task::kPrepare;
+enum class Task { kPrepare, kCheck, kUpdate, kPkg, kDub } g_task = Task::kPrepare;
 std::wstring g_version, g_new_version, g_notes;
 
 // Fase 61: tamanhos da janela do jogo (o jogo desenha em 1920x1080 e a imagem e escalada para a janela)
@@ -640,12 +640,13 @@ void RunPrepare(bool pipelines_only) {
 }
 
 // ---- Fase 61: atualizacao pelas releases do GitHub (tools\setup\atualizar.py) ----
-bool GameRunning() {
+bool GameRunning(bool include_emulator = false) {
     bool running = false;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     PROCESSENTRY32W entry{sizeof(entry)};
     for (BOOL ok = Process32FirstW(snap, &entry); ok && !running; ok = Process32NextW(snap, &entry)) {
-        running = _wcsicmp(entry.szExeFile, L"lego_dimensions.exe") == 0;
+        running = _wcsicmp(entry.szExeFile, L"lego_dimensions.exe") == 0 ||
+                  (include_emulator && _wcsnicmp(entry.szExeFile, L"shadps4", 7) == 0);
     }
     CloseHandle(snap);
     return running;
@@ -922,14 +923,13 @@ void WriteDisabledMods(const std::vector<std::wstring>& off) {
     }
 }
 
-// .rar e .7z sao extraidos pelo tar.exe do Windows (libarchive) dentro do mods.py.
-std::wstring BrowseModArchive() {
+std::wstring BrowseFile(const wchar_t* filter_name, const wchar_t* pattern, const wchar_t* title) {
     std::wstring result;
     IFileOpenDialog* dialog = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
-        const COMDLG_FILTERSPEC filter[] = {{L"Mod (.zip, .rar, .7z)", L"*.zip;*.rar;*.7z"}};
+        const COMDLG_FILTERSPEC filter[] = {{filter_name, pattern}};
         dialog->SetFileTypes(1, filter);
-        dialog->SetTitle(ui::T(L"Mod para instalar (.zip, .rar ou .7z)", L"Mod to install (.zip, .rar or .7z)"));
+        dialog->SetTitle(title);
         if (SUCCEEDED(dialog->Show(g_main))) {
             IShellItem* item = nullptr;
             if (SUCCEEDED(dialog->GetResult(&item))) {
@@ -944,6 +944,71 @@ std::wstring BrowseModArchive() {
         dialog->Release();
     }
     return result;
+}
+
+// .rar e .7z sao extraidos pelo tar.exe do Windows (libarchive) dentro do mods.py.
+std::wstring BrowseModArchive() {
+    return BrowseFile(L"Mod (.zip, .rar, .7z)", L"*.zip;*.rar;*.7z",
+                      ui::T(L"Mod para instalar (.zip, .rar ou .7z)", L"Mod to install (.zip, .rar or .7z)"));
+}
+
+enum class DubState { kOff, kOn, kPending };
+
+DubState ReadDubMarker(const fs::path& marker) {
+    std::error_code ec;
+    if (!fs::exists(marker, ec)) return ec ? DubState::kPending : DubState::kOff;
+    std::ifstream in(marker, std::ios::binary);
+    char status[9]{};
+    in.getline(status, sizeof(status));
+    if (std::strcmp(status, "active") == 0) return DubState::kOn;
+    if (std::strcmp(status, "inactive") == 0) return DubState::kOff;
+    return DubState::kPending;
+}
+
+DubState ReadDubState() {
+    if (!g_game_dir.empty()) {
+        const auto state = ReadDubMarker(fs::path(g_game_dir) / L"backup" / L"dublagem_ptbr" / L"dublagem_ptbr.state");
+        if (state != DubState::kOff) return state;
+    }
+    return ReadDubMarker(g_root / L"assets" / L"dublagem_ptbr.state");
+}
+
+fs::path KnownFolder(REFKNOWNFOLDERID id);
+
+void ToggleDub() {
+    if (g_busy) return;
+    if (GameRunning(true)) {
+        MessageBoxW(g_main, ui::T(L"Feche o LEGO Dimensions PC e o shadPS4 antes de alterar a dublagem.",
+                                 L"Close LEGO Dimensions PC and shadPS4 before changing the dub."),
+                    L"LEGO Dimensions PC", MB_ICONINFORMATION);
+        return;
+    }
+    const bool enable = ReadDubState() == DubState::kOff;
+    std::wstring args = enable ? L" --enable" : L" --disable";
+    if (enable) {
+        if (g_game_dir.empty()) {
+            MessageBoxW(g_main, ui::T(L"Escolha a pasta do jogo na aba Arquivos.", L"Choose the game folder on the Files tab."),
+                        L"LEGO Dimensions PC", MB_ICONINFORMATION);
+            return;
+        }
+        const fs::path local = KnownFolder(FOLDERID_LocalAppData);
+        const fs::path cached = local / L"Dublagem PT-BR LEGO Dimensions" / L"launcher" / L"Dublagem PT-BR LEGO Dimensions.exe";
+        std::error_code ec;
+        if (local.empty() || !fs::is_regular_file(cached, ec)) {
+            const std::wstring installer = BrowseFile(L"Dublagem PT-BR LEGO Dimensions (.exe)", L"*.exe",
+                                                       ui::T(L"Selecione o instalador original da dublagem v4",
+                                                             L"Select the original v4 Brazilian Portuguese dub installer"));
+            if (installer.empty()) return;
+            args += L" --installer " + Quote(installer);
+        }
+    }
+    if (!g_game_dir.empty()) args += L" --app0 " + Quote(g_game_dir);
+    if (!g_patch_dir.empty()) args += L" --patch " + Quote(g_patch_dir);
+    if (!g_dlc_dir.empty()) args += L" --addcont " + Quote(g_dlc_dir);
+    if (RunPython(L"dublagem.py", args, Task::kDub)) {
+        g_step = ui::T(L"Alterando a dublagem...", L"Changing the Brazilian Portuguese dub...");
+        UpdateStatus();
+    }
 }
 
 // ---- Fase 68: extrair PKGs do PS4 (build\pkg_extractor.exe, a extracao do shadPS4 0.7.0) ----
@@ -1511,6 +1576,12 @@ bool g_toypad_opened_for_game = false;
 
 // ---- jogar ----
 void RunGame() {
+    if (ReadDubState() == DubState::kPending) {
+        MessageBoxW(g_main, ui::T(L"Restaure a dublagem em Configurações → Jogo antes de jogar.",
+                                 L"Restore the dub in Settings → Game before playing."),
+                    L"LEGO Dimensions PC", MB_ICONINFORMATION);
+        return;
+    }
     SaveSettings();
     if (!Prepared()) {
         MessageBoxW(g_main, ui::T(L"Primeiro clique em Preparar: o port precisa gerar os arquivos a partir do seu jogo.", L"First click Prepare: the port needs to build its files from your game."), L"LEGO Dimensions PC", MB_ICONINFORMATION);
@@ -2808,6 +2879,13 @@ std::vector<Row> Rows() {
                         g_lang_value = Step(kLanguages, g_lang_value, step, [](const Language& l) { return std::wstring(l.code); });
                         SaveSettings();
                     }});
+    const DubState dub = ReadDubState();
+    const std::wstring dub_value = g_busy && g_task == Task::kDub ? ui::T(L"Alterando...", L"Working...") :
+        dub == DubState::kPending ? ui::T(L"Restaurar", L"Restore") : OnOff(dub == DubState::kOn);
+    rows.push_back({kTabGame, RowKind::kChoice, ui::T(L"Dublagem PT-BR", L"Brazilian Portuguese dub"),
+                    ui::T(L"Instala a dublagem v4 em segundo plano. Desligar restaura as vozes originais.",
+                          L"Installs the v4 dub in the background. Switching it off restores the original voices."),
+                    dub_value, [](int) { ToggleDub(); }});
     rows.push_back({kTabGame, RowKind::kChoice, ui::T(L"Ícones dos botões", L"Button icons"),
                     ui::T(L"Automático: pelo controle ligado ou pelo teclado, o que você usou por último.",
                           L"Automatic: from the controller or the keyboard, whichever you used last."), ui::T(CurrentIcons().pt, CurrentIcons().en),
@@ -3275,7 +3353,6 @@ void ExtractPkgs();
 void OpenTransfer();
 void CheckUpdate();
 void RunPrepare(bool pipelines_only = false);
-bool GameRunning();
 void RunGame();
 void CreateDesktopShortcut();
 bool LaunchLegoToypad(bool notify_if_running);
@@ -4014,6 +4091,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_APP_DONE:
         g_busy = false;
+        if (g_task == Task::kDub) {
+            g_pct = 0;
+            g_step.clear();
+            UpdateStatus();
+            return 0;
+        }
         if (g_task == Task::kCheck) { // Fase 61
             g_pct = 0;
             g_step.clear();

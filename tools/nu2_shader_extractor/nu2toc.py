@@ -42,7 +42,7 @@ def cstr(block, at):
     return block[at:block.index(b'\0', at)].decode('latin-1')
 
 
-def link_names(block, crc_at, file_count, names, entries, tree=None, fixed=None):
+def link_names(block, crc_at, file_count, names, entries, tree=None, fixed=None, indices=None):
     """Liga cada nome ("\\pasta\\arquivo") ao arquivo pelo hash; escolhe a variante que mais acerta. tree: nome ->
     indice do arquivo no no da arvore (tabelas .CC4), que vale para os arquivos de hash 0; fixed recebe os nomes em
     que a lista por extenso discordava da arvore."""
@@ -93,11 +93,14 @@ def link_names(block, crc_at, file_count, names, entries, tree=None, fixed=None)
         if index is not None:
             offset, zsize, usize, packed = entries[index]
             out.append((name, usize, zsize, offset, packed))
+            if indices is not None:
+                indices.append(index)
     return out
 
 
 
-def read_new(block, fixed=None):
+def read_new(block, fixed=None, size_fields=None):
+    """Se pedida, a lista size_fields recebe o offset dos dois tamanhos de cada linha."""
     archive_id, version, _, name_count, names_size = struct.unpack_from('>iiIII', block, 12)
     folders = [''] * name_count
     names = []
@@ -124,6 +127,7 @@ def read_new(block, fixed=None):
     file_count = struct.unpack_from('>I', block, p)[0]
     p += 4
     entries = []
+    fields = [] if size_fields is not None else None
     for _ in range(file_count):
         if version >= 2:
             offset = struct.unpack_from('>Q', block, p)[0]
@@ -131,6 +135,8 @@ def read_new(block, fixed=None):
         else:
             offset = struct.unpack_from('>I', block, p)[0]
             p += 4
+        if fields is not None:
+            fields.append(p)
         zsize, usize = struct.unpack_from('>II', block, p)
         p += 8
         packed = 0
@@ -146,10 +152,14 @@ def read_new(block, fixed=None):
             p += 4
             offset = (offset << 8) | low
         entries.append((offset, zsize, usize, packed))
-    return link_names(block, p, file_count, names, entries, tree, fixed)
+    indices = [] if size_fields is not None else None
+    rows = link_names(block, p, file_count, names, entries, tree, fixed, indices)
+    if size_fields is not None:
+        size_fields.extend(fields[index] for index in indices)
+    return rows
 
 
-def read_old(block):
+def read_old(block, size_fields=None):
     archive_id, file_count = struct.unpack_from('<iI', block, 0)
     entries = []
     for i in range(file_count):
@@ -188,8 +198,14 @@ def read_old(block):
         for i, name in enumerate(names):
             offset, zsize, usize, packed = entries[file_count - 1 - i]
             rows.append((name, usize, zsize, offset, packed))
+            if size_fields is not None:
+                size_fields.append(12 + 16 * (file_count - 1 - i))
         return rows
-    return link_names(block, crc_at, file_count, names, entries)
+    indices = [] if size_fields is not None else None
+    rows = link_names(block, crc_at, file_count, names, entries, indices=indices)
+    if size_fields is not None:
+        size_fields.extend(12 + 16 * index for index in indices)
+    return rows
 
 
 def read_toc(path, fixed=None):
