@@ -2373,13 +2373,10 @@ bool CatalogOpened(HWND game, HWND panel) {
     return true;
 }
 
-void SendCatalogOpen(HWND game, HWND panel) {
-    if (!panel || GetForegroundWindow() != game) return;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(panel, &pid);
-    if (pid && !g_fullscreen) AllowSetForegroundWindow(pid);
+bool SendCatalogOpen(HWND game, HWND panel) {
+    if (!panel || GetForegroundWindow() != game) return false;
     g_toypad_input_window.store(panel, std::memory_order_relaxed);
-    PostMessageW(panel, toypad_catalog::kControllerOpen, reinterpret_cast<WPARAM>(game), g_fullscreen ? 1 : 0);
+    return PostMessageW(panel, toypad_catalog::kControllerOpen, reinterpret_cast<WPARAM>(game), 0);
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -2389,10 +2386,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         const HWND foreground = GetForegroundWindow();
         if ((!foreground || foreground == hwnd) && !g_toypad_catalog_path.empty() && StartCatalogInBackground()) {
             const HWND panel = FindWindowW(toypad_catalog::kWindowClass, nullptr);
-            if (!CatalogOpened(hwnd, panel)) {
-                SendCatalogOpen(hwnd, panel);
+            if (!CatalogOpened(hwnd, panel) && !SendCatalogOpen(hwnd, panel)) {
                 catalog_open_until = GetTickCount64() + 15000;
-                if (SetTimer(hwnd, kToypadOpenTimer, 75, nullptr)) return 0;
+                if (SetTimer(hwnd, kToypadOpenTimer, 20, nullptr)) return 0;
             }
         }
         g_toypad_open_queued = false;
@@ -2401,26 +2397,24 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     case toypad_catalog::kOpenRequest: {
         const HWND panel = reinterpret_cast<HWND>(wparam);
         if (panel && panel == FindWindowW(toypad_catalog::kWindowClass, nullptr)) {
-            DWORD pid = 0;
-            GetWindowThreadProcessId(panel, &pid);
-            if (pid && !g_fullscreen && GetForegroundWindow() == hwnd) AllowSetForegroundWindow(pid);
             g_toypad_input_window.store(panel, std::memory_order_relaxed);
-            PostMessageW(panel, toypad_catalog::kShowMessage, reinterpret_cast<WPARAM>(hwnd), g_fullscreen ? 1 : 0);
+            PostMessageW(panel, toypad_catalog::kShowMessage, reinterpret_cast<WPARAM>(hwnd), 0);
         }
         return 0;
     }
+    case toypad_catalog::kPanelShown:
+        if (CatalogOpened(hwnd, reinterpret_cast<HWND>(wparam))) {
+            log::Tagged("TOYPAD-CATALOG", "catalog opened from game");
+        }
+        return 0;
     case WM_TIMER: {
         if (wparam == kToypadOpenTimer) {
             const HWND panel = FindWindowW(toypad_catalog::kWindowClass, nullptr);
             const HWND foreground = GetForegroundWindow();
-            const bool opened = CatalogOpened(hwnd, panel);
-            if (opened || (foreground && foreground != hwnd && foreground != panel) || GetTickCount64() >= catalog_open_until) {
+            if (CatalogOpened(hwnd, panel) || SendCatalogOpen(hwnd, panel) ||
+                (foreground && foreground != hwnd && foreground != panel) || GetTickCount64() >= catalog_open_until) {
                 KillTimer(hwnd, kToypadOpenTimer);
                 g_toypad_open_queued = false;
-                if (opened) log::Tagged("TOYPAD-CATALOG", "catalog opened from game");
-                else log::Tagged("TOYPAD-CATALOG", "catalog request ended before showing the panel");
-            } else {
-                SendCatalogOpen(hwnd, panel);
             }
             return 0;
         }
@@ -2489,7 +2483,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         return 0;
     }
     case WM_CHAR: // Fase 83: texto do chat (painel da rede ou chat direto da tecla C)
-        if (g_fullscreen && ToypadOwnsInput()) return 0;
+        if (ToypadOwnsInput()) return 0;
         if (g_mp_chat_typing && (g_mp_panel_open.load() || runtime::multiplayer::Enabled())) {
             const char c = MpFoldChar(static_cast<unsigned char>(wparam));
             if (g_mp_chat_skip_c && (c == 'c' || c == 'C')) {
@@ -2503,8 +2497,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         break;
     case WM_KEYDOWN:
         if (wparam == VK_TAB && !(lparam & (1LL << 30)) && !ToypadOwnsInput() && RequestToypadCatalog()) return 0;
-        if (g_fullscreen && ToypadOwnsInput()) {
-            // O Toy Pad fica sobre o jogo em tela cheia sem tomar o foco do Windows.
+        if (ToypadOwnsInput()) {
+            // O Toy Pad fica sobre o jogo sem tomar o foco do Windows.
             const HWND panel = g_toypad_input_window.load(std::memory_order_relaxed);
             if (panel) PostMessageW(panel, msg, wparam, lparam);
             return 0;
@@ -5402,12 +5396,15 @@ bool RequestToypadCatalog() {
     if (!game || g_toypad_catalog_path.empty()) return false;
     const HWND foreground = GetForegroundWindow();
     if (foreground && foreground != game) return false;
-    if (CatalogOpened(game, FindWindowW(toypad_catalog::kWindowClass, nullptr))) return false;
+    const HWND panel = FindWindowW(toypad_catalog::kWindowClass, nullptr);
+    if (CatalogOpened(game, panel)) return false;
     if (g_toypad_open_queued.exchange(true)) return true;
-    if (PostMessageW(game, toypad_catalog::kControllerOpen, 0, 0)) {
-        log::Tagged("TOYPAD-CATALOG", "open requested from game");
+    // Com a janela ja pronta, a abertura independe da fila de mensagens do jogo.
+    if (SendCatalogOpen(game, panel)) {
+        g_toypad_open_queued = false;
         return true;
     }
+    if (PostMessageW(game, toypad_catalog::kControllerOpen, 0, 0)) return true;
     g_toypad_open_queued = false;
     return false;
 }

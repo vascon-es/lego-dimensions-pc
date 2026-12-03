@@ -162,7 +162,6 @@ struct Catalog {
     std::unique_ptr<Gdiplus::Bitmap> original_background, original_wordmark, original_credit, original_settings;
     std::array<std::unique_ptr<Gdiplus::Bitmap>, wire::kSlots> original_pads;
     ULONGLONG started = 0, next_query = 0, repeat = 0;
-    ULONGLONG open_after = 0;
     ULONGLONG panel_opened = 0;
     ULONGLONG catalog_opened = 0;
     ULONGLONG tab_started = 0;
@@ -673,7 +672,6 @@ bool PreparePanelLayout(HWND reference, bool fullscreen) {
 }
 
 void ShowPanel() {
-    g.open_after = 0;
     if (GameFocusLost()) { SetInputOwnership(false); return; }
     const bool visible = IsWindowVisible(g.window) && !IsIconic(g.window);
     constexpr LONG_PTR mask = WS_EX_LAYERED | WS_EX_APPWINDOW | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -692,7 +690,7 @@ void ShowPanel() {
     }
 
     g.previous_window = g.game_window ? g.game_window : GetForegroundWindow();
-    if (!PreparePanelLayout(g.previous_window, g.nonactivating)) {
+    if (!PreparePanelLayout(g.previous_window, GameCoversMonitor(g.game_window))) {
         SetInputOwnership(false);
         return;
     }
@@ -711,35 +709,27 @@ void ShowPanel() {
     PresentSurface();
     ShowWindow(g.window, g.nonactivating ? SW_SHOWNOACTIVATE : SW_SHOW);
     g.panel_opened = GetTickCount64();
-    if (!g.nonactivating) ActivateWindow(g.window);
+    if (g.game_window) PostMessageW(g.game_window, wire::kPanelShown, reinterpret_cast<WPARAM>(g.window), 0);
+    else ActivateWindow(g.window);
 }
 
 void RequestPanel(bool from_launcher = false) {
     const HWND foreground = GetForegroundWindow();
     g.game_window = IsGameWindow(foreground) ? foreground : FindWindowW(wire::kGameWindowClass, nullptr);
-    g.nonactivating = GameCoversMonitor(g.game_window);
+    g.nonactivating = g.game_window != nullptr;
     if (from_launcher && GameFocusLost() && g.game_window && !IsIconic(g.game_window)) ActivateWindow(g.game_window);
     if (GameFocusLost()) return;
-    if (g.game_window) {
-        SetInputOwnership(true);
-        if (PostMessageW(g.game_window, wire::kOpenRequest, reinterpret_cast<WPARAM>(g.window), 0)) {
-            g.open_after = GetTickCount64() + 150;
-            return;
-        }
-    }
     ShowPanel();
 }
 
-void OpenForGame(HWND game, bool fullscreen = false) {
+void OpenForGame(HWND game) {
     if (IsWindowVisible(g.window) || !IsGameWindow(game) || GetForegroundWindow() != game) return;
     g.game_window = game;
-    g.nonactivating = fullscreen || GameCoversMonitor(game);
-    PostMessageW(game, wire::kOpenRequest, reinterpret_cast<WPARAM>(g.window), 0);
+    g.nonactivating = true;
     ShowPanel();
 }
 
 void HidePanel(bool restore_focus = true) {
-    g.open_after = 0;
     SetInputOwnership(false);
     if (!restore_focus && g.choosing_image) {
         const HWND dialog = GetLastActivePopup(g.window);
@@ -751,7 +741,7 @@ void HidePanel(bool restore_focus = true) {
 }
 
 void HideOutOfGame() {
-    if ((g.open_after || IsWindowVisible(g.window)) && GameFocusLost()) HidePanel(false);
+    if (IsWindowVisible(g.window) && GameFocusLost()) HidePanel(false);
 }
 
 void CALLBACK ForegroundChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
@@ -1427,7 +1417,6 @@ void Poll() {
     HideOutOfGame();
     const auto now = GetTickCount64();
     const auto animation_now = AnimationNow();
-    if (g.open_after && now >= g.open_after) ShowPanel();
     const bool visible = IsWindowVisible(g.window) && !IsIconic(g.window);
     if (g.art_loading.valid() && g.art_loading.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         g.art = g.art_loading.get();
@@ -1490,14 +1479,13 @@ void Poll() {
         break;
     }
     const WORD buttons = pad.wButtons;
-    WORD pressed = static_cast<WORD>(buttons & ~g.previous);
-    if (back_tapped) pressed |= XINPUT_GAMEPAD_BACK;
+    const WORD pressed = static_cast<WORD>(buttons & ~g.previous);
     g.previous = buttons;
     const HWND foreground = GetForegroundWindow();
     if (!visible) {
-        if ((pressed & XINPUT_GAMEPAD_BACK) && !g.open_after && IsGameWindow(foreground)) {
+        if ((back_tapped || (pressed & XINPUT_GAMEPAD_BACK)) && IsGameWindow(foreground)) {
             OpenForGame(foreground);
-        } else if (!g.open_after) {
+        } else {
             // A primeira imagem fica pronta enquanto o painel ainda esta oculto.
             if (!g.hidden_map_ready && PreparePanelLayout(foreground, GameCoversMonitor(foreground))) {
                 g.browsing = false;
@@ -1534,9 +1522,9 @@ void Poll() {
         if (redraw) InvalidateRect(g.window, nullptr, FALSE);
     }
     if (g.choosing_image || (foreground != g.window && (!g.game_window || foreground != g.game_window))) return;
-    // O toque que abriu o painel tambem chega pelo controle lido neste processo.
-    // So arma o fechamento depois de observar o botao solto.
-    if (!g.back_released && !((buttons | pressed) & XINPUT_GAMEPAD_BACK) && now - g.panel_opened >= 250) g.back_released = true;
+    // As filas de eventos podem entregar o toque de abertura atrasado. Para fechar,
+    // exige uma nova transicao fisica depois de observar o botao solto.
+    if (!g.back_released && !(buttons & XINPUT_GAMEPAD_BACK) && now - g.panel_opened >= 250) g.back_released = true;
     if (g.back_released && (pressed & XINPUT_GAMEPAD_BACK)) { HidePanel(); return; }
     if (pressed & XINPUT_GAMEPAD_B) { Back(); InvalidateRect(g.window, nullptr, FALSE); return; }
     if (pressed & XINPUT_GAMEPAD_Y) {
@@ -1573,14 +1561,11 @@ void Poll() {
 LRESULT CALLBACK Window(HWND hwnd, UINT message, WPARAM wp, LPARAM lp) {
     switch (message) {
     case wire::kControllerOpen:
-        OpenForGame(reinterpret_cast<HWND>(wp), lp != 0);
+        OpenForGame(reinterpret_cast<HWND>(wp));
         return 0;
     case wire::kShowMessage:
         if (!wp) RequestPanel(true);
-        else if (g.open_after && reinterpret_cast<HWND>(wp) == g.game_window) {
-            g.nonactivating = lp != 0 || GameCoversMonitor(g.game_window);
-            ShowPanel();
-        }
+        else OpenForGame(reinterpret_cast<HWND>(wp));
         return 0;
     case WM_MOUSEACTIVATE:
         if (g.nonactivating) return MA_NOACTIVATE;

@@ -14,6 +14,7 @@ constexpr wchar_t kInputOwnerProperty[] = L"LegoDimensionsToypadCatalog.InputTar
 constexpr unsigned kShowMessage = 0x8000 + 73;
 constexpr unsigned kOpenRequest = 0x8000 + 74;
 constexpr unsigned kControllerOpen = 0x8000 + 75;
+constexpr unsigned kPanelShown = 0x8000 + 76;
 
 using Header = std::array<std::uint8_t, 5>;
 using Snapshot = std::array<std::uint8_t, 2 + kSlots * 5>;

@@ -1703,6 +1703,16 @@ int main(int argc, char** argv) {
     if (test_save_ui) {
         return hle::TestSaveUi(); // so a janela da lista de saves, sem carregar o jogo
     }
+    hle::SetVirtualToypadConnected(toypad);
+    // Carrega o catalogo em paralelo com os shaders, mesmo quando o jogo abre sem o launcher.
+    if (toypad && !selftest && real_toypad && hle::UseRealToypad()) {
+        std::printf("portal     : Physical Toy Pad (USB); --no-real-toypad uses virtual portal\n");
+    } else if (toypad && !selftest) {
+        hle::StartPortalWatcher(portal_file);
+        std::printf("portal     : %s  (reread every 500 ms)\n", hle::fs::PathText(portal_file).c_str());
+        hle::StartToypadListener(toypad_port);
+        if (window && !prewarm_only) hle::videoout::ConfigureToypadCatalog(root, toypad_port);
+    }
     if (!selftest) {
         hle::gnm::SetFrameDumpDirectory(frame_dump_dir);
         hle::gnm::SetShaderDumpDirectory(shader_dump_dir);
@@ -1727,16 +1737,6 @@ int main(int argc, char** argv) {
         hle::radar::SetLocalIndexDir(root / "assets" / "dat_index"); // Fase 64: pacotes do jogador e dos mods
         std::printf("radar      : %s  (every file read from .DAT archives)\n",
                     hle::fs::PathText(radar_log).c_str());
-    }
-    hle::SetVirtualToypadConnected(toypad);
-    // Fase 61: com o Toy Pad fisico ligado, e ele que atende o jogo (o virtual, o portal.json e o app ficam de fora)
-    if (toypad && !selftest && real_toypad && hle::UseRealToypad()) {
-        std::printf("portal     : Physical Toy Pad (USB); --no-real-toypad uses virtual portal\n");
-    } else if (toypad && !selftest) {
-        hle::StartPortalWatcher(portal_file);
-        std::printf("portal     : %s  (reread every 500 ms)\n", hle::fs::PathText(portal_file).c_str());
-        hle::StartToypadListener(toypad_port);
-        if (window && !prewarm_only) hle::videoout::ConfigureToypadCatalog(root, toypad_port);
     }
     hle::videoout::SetWindowEnabled(window && !selftest);
     hle::SetStubLogger(&hle::log::StubLogger);
