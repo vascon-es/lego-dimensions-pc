@@ -1804,9 +1804,9 @@ int main(int argc, char** argv) {
                                                                     : "WARNING: different eboot, skip mod not applied");
     }
     if (!selftest) {
-        // 4.5: os remendos no eboot da 4.4.49 (menu de opcoes/pausa do jogo, distancia, profundidade de campo) ficam
-        // desligados: mexiam no codigo do proprio jogo e trouxeram travamentos e menus quebrados. LD_NATIVE_MENU=1 testa.
-        if (const char* native = std::getenv("LD_NATIVE_MENU"); native && native[0] == '1') {
+        // 4.4.49: opcoes graficas no menu do jogo, pausa sem historico do TAA, distancia e profundidade de campo.
+        // LD_NATIVE_MENU=0 deixa o eboot sem esses remendos.
+        if (const char* native = std::getenv("LD_NATIVE_MENU"); !native || native[0] != '0') {
             hle::videoout::InstallNativeGraphicsMenu(elf);
         }
         hle::anomaly::Install(elf.base()); // Fase 67: carregador de mods Anomaly (connorh315), se houver pacotes de mod

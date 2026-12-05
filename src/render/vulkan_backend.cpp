@@ -3930,40 +3930,54 @@ VkPipeline GetGamePipeline(const GameDraw& draw, const State::GamePair& pair, St
 double g_frame_wait_spent_ms = 0; // Fase 45: espera por texturas deste frame (thread de render)
 u64 g_draws_late_texture = 0;
 
-// --pipeline-burst-wait permite esperar mais em diagnósticos de objetos faltando.
-// Fase 55/56 (4.5: restaurado): com pipeline novo pendente o quadro espera ate 16 ms, sem pop-in preto.
-double g_burst_wait_ms = 16.0;
+// Fase 55: frame com muitos pipelines novos ao mesmo tempo (comeco de cutscene ou de area: 90 de uma
+// vez na cutscene do Mestre Chen). Com o teto normal de 50 ms o frame saia sem esses objetos por quase
+// 1 s: a pele das cabecas, que e outro material, sumia e ficava so o rosto. Nesses frames a espera vai
+// ate g_burst_wait_ms: um engasgo curto no corte, no lugar de objetos faltando.
+// Fase 56: limiar 1 e teto 400 ms: o frame nao sai sem objetos (a 1a vez vira um engasgo no corte, sem
+// pop-in). Os pipelines urgentes saem sem otimizacao (Fase 56), o que encurta esse engasgo.
+double g_burst_wait_ms = 16.0; // Teto de 1 frame (16 ms) para compilar sem pop-in preto
+u32 g_burst_threshold = 1;
 
 void WaitFramePipelines(double minimum_budget_ms = 0.0) {
     const auto start = std::chrono::steady_clock::now();
-    double budget = std::max(minimum_budget_ms, std::clamp(g_sync_budget_ms - g_frame_wait_spent_ms, 0.0, 16.0));
+    double budget = std::max(minimum_budget_ms, std::clamp(g_sync_budget_ms - g_frame_wait_spent_ms, 0.0, 16.0)); // ate 1 frame
     g_frame_wait_spent_ms = 0;
-    std::unordered_set<u64> pending;
-    {
-        const TimedLock lock(g.mutex);
-        for (const auto& draw : g.queue_game) {
-            if (!draw.pipeline && draw.pipeline_key && !g.game_pipelines.contains(draw.pipeline_key)) {
-                pending.insert(draw.pipeline_key);
+    if (g_burst_wait_ms > budget) {
+        std::unordered_set<u64> pending;
+        {
+            const TimedLock lock(g.mutex);
+            for (const auto& draw : g.queue_game) {
+                if (!draw.pipeline && draw.pipeline_key && !g.game_pipelines.count(draw.pipeline_key)) {
+                    pending.insert(draw.pipeline_key);
+                }
             }
         }
-        if (!pending.empty() && g_burst_wait_ms > budget) {
+        if (pending.size() >= g_burst_threshold) {
             budget = g_burst_wait_ms;
+            const TimedLock lock(g.mutex);
             ++g_sync_stats.burst_frames;
         }
     }
     const auto deadline = start + std::chrono::microseconds(static_cast<long long>(budget * 1000.0));
     bool waited = false;
-    while (!pending.empty() && std::chrono::steady_clock::now() < deadline) {
-        // Le a geracao antes da busca. A notificacao pode chegar entre a busca e o wait.
-        const u64 seen = g_pipelines_delivered.load();
+    for (;;) {
+        u32 missing = 0;
+        u64 seen = 0;
         {
             const TimedLock lock(g.mutex);
-            // Varios draws compartilham o mesmo pipeline. Reconsulta so os que o frame ainda espera.
-            std::erase_if(pending, [](u64 key) { return g.game_pipelines.contains(key); });
+            for (const auto& draw : g.queue_game) {
+                if (!draw.pipeline && draw.pipeline_key && !g.game_pipelines.count(draw.pipeline_key)) {
+                    ++missing;
+                }
+            }
         }
-        if (pending.empty() || std::chrono::steady_clock::now() >= deadline) break;
+        if (!missing || std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
         waited = true;
         std::unique_lock done_lock(g_pipeline_done_mutex);
+        seen = g_pipelines_delivered.load();
         g_pipeline_done_cv.wait_until(done_lock, deadline, [&] { return g_pipelines_delivered.load() != seen; });
     }
     if (waited) {
