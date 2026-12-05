@@ -85,22 +85,10 @@ __declspec(noinline) bool ReadGuestU32(const void* at, u32* out) {
     }
 }
 
-// Handle que nao e' nosso (ponteiro velho ou lixo): em vez de estourar ou travar o jogo, usa um mutex global. O
-// jogo acha que travou/destravou e segue.
-HostMutex* FallbackMutex() {
-    static HostMutex* m = [] {
-        auto* created = new HostMutex;
-        InitializeCriticalSection(&created->cs);
-        std::strncpy(created->name, "fallback", sizeof(created->name) - 1);
-        return created;
-    }();
-    return m;
-}
-
 void WarnBadHandle(const char* what, const void* value) {
     static std::atomic<int> loud{0};
     if (loud.fetch_add(1) < 8) {
-        std::printf("[SYNC] %s: handle invalido %p (o jogo guardou um ponteiro morto); usando o mutex interno\n", what,
+        std::printf("[SYNC] %s: handle invalido %p (o jogo guardou um ponteiro morto); devolvendo EINVAL\n", what,
                     value);
         std::fflush(stdout);
     }
@@ -128,7 +116,7 @@ HostMutex* GetMutex_(GuestMutex* guest) {
     void* raw = nullptr;
     if (!ReadGuestPtr(guest, &raw)) {
         WarnBadHandle("mutex", guest);
-        return FallbackMutex();
+        return nullptr; // 4.5: erro de handle (como na 4.4), sem o mutex global compartilhado
     }
     HostMutex* m = static_cast<HostMutex*>(raw);
     if (IsStatic(m)) {
@@ -141,14 +129,16 @@ HostMutex* GetMutex_(GuestMutex* guest) {
         }
         ReleaseSRWLockExclusive(&g_lazy_lock);
     }
+    // 4.5: handle invalido volta a dar erro (como na 4.4). O "mutex interno" unico da 4.4.25 juntava threads que
+    // nao tem nada a ver numa mesma trava (e um unlock de outra thread num CRITICAL_SECTION trava o processo).
     u32 magic = 0;
-    if (!ReadGuestU32(m, &magic)) {
+    if (!m || !ReadGuestU32(m, &magic)) {
         WarnBadHandle("mutex", m);
-        return FallbackMutex();
+        return nullptr;
     }
     if (magic != kMutexMagic) {
         WarnBadHandle("mutex", m); // ponteiro velho (destruido) ou de outro tipo
-        return FallbackMutex();
+        return nullptr;
     }
     return m;
 }

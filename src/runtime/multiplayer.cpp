@@ -28,6 +28,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "common/game_region.h"
@@ -1878,6 +1879,18 @@ HLE_SYSV_ABI u64 TriggerObstacleHook(u64 unused, u64 ctx, u64 who, u64 a, u64 b,
             const auto it = std::find(same.begin(), same.end(), ctx);
             const int order = it == same.end() ? 0 : static_cast<int>(it - same.begin());
             const char* actor_form = component ? "component" : "character";
+            // 4.5: o jogo chama este gancho a CADA quadro enquanto o personagem encosta no objeto (o console de fases
+            // gerava ~7.500 avisos por sessao, cada um com printf + mensagem para a sala). Repete no maximo a cada 2 s.
+            static std::mutex announce_mutex;
+            static std::unordered_map<u64, double> last_announce;
+            {
+                std::lock_guard announce_lock(announce_mutex);
+                const double now = runtime::mp_net::Now();
+                double& last = last_announce[ctx];
+                if (last > 0.0 && now - last < 2.0) return g_trigger_obstacle(unused, ctx, who, a, b, c);
+                last = now;
+                if (last_announce.size() > 512) last_announce.clear();
+            }
             Announce("o|" + CurrentArea() + "|" + name + "|" + std::to_string(order) + "|" +
                      std::to_string(type) + "|" + actor_form);
             std::printf("[MP] acionei %s (#%d): avisando a sala\n", name.c_str(), order);

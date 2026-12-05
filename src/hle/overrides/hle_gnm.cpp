@@ -2321,16 +2321,17 @@ double WaitFrameTextures() {
     }
     auto& renderer = render::VulkanRenderer::Instance();
     const auto start = std::chrono::steady_clock::now();
+    // 4.5: de volta aos 12 ms da 4.4 (a 4.4.51 baixou para 2,5 ms e tirou a ajuda da thread de render: o quadro saia
+    // sem a textura pronta e os objetos apareciam com textura errada / borrada ate a proxima leva).
     static const double wait_ms = [] {
         const char* env = std::getenv("LD_TEX_WAIT_MS");
-        const double value = env ? std::atof(env) : 2.5;
-        return std::isfinite(value) ? std::clamp(value, 0.0, 50.0) : 2.5;
+        const double value = env ? std::atof(env) : 12.0;
+        return std::isfinite(value) ? std::clamp(value, 0.0, 50.0) : 12.0;
     }();
     const auto deadline = start + std::chrono::microseconds(static_cast<long long>(wait_ms * 1000.0));
     g_tex_wait_textures += g_tex_frame_waiting.size();
-    while (std::chrono::steady_clock::now() < deadline) {
-        const double remaining = std::chrono::duration<double, std::milli>(deadline - std::chrono::steady_clock::now()).count();
-        DrainTextureResults(remaining);
+    for (;;) {
+        DrainTextureResults(1e9);
         for (auto it = g_tex_frame_waiting.begin(); it != g_tex_frame_waiting.end();) {
             it = (renderer.HasTexture(*it) && !g_tex_replacing.count(*it)) || g_tex_failed.count(*it) ? g_tex_frame_waiting.erase(it)
                                                                                                      : std::next(it);
@@ -2338,8 +2339,22 @@ double WaitFrameTextures() {
         if (g_tex_frame_waiting.empty() || std::chrono::steady_clock::now() >= deadline) {
             break;
         }
-        // Um trabalho inteiro de leitura e destilacao pode ultrapassar o teto.
-        // Os workers continuam a prepara-lo enquanto a renderizacao segue.
+        if (g_tex_parallel) { // Fase 59: em vez de so esperar, a thread de render destila tambem
+            TextureJob job;
+            bool got = false;
+            {
+                std::lock_guard lock(g_tex_mutex);
+                if (!g_tex_jobs.empty()) {
+                    job = std::move(g_tex_jobs.front());
+                    g_tex_jobs.pop_front();
+                    got = true;
+                }
+            }
+            if (got) {
+                RunTextureJob(job);
+                continue;
+            }
+        }
         std::unique_lock lock(g_tex_mutex);
         g_tex_done_cv.wait_until(lock, deadline, [] { return !g_tex_done.empty(); });
     }
@@ -3438,7 +3453,7 @@ u64 g_ready_memory_mb = 0;
 // Fase 41: carregar um par agora inclui o driver compilar as bibliotecas de pipeline dos dois
 // shaders (~1 ms com o cache do driver quente, 20 a 60 ms frio). Orcamento por frame: passou, o par
 // vai para a thread de pares e o draw espera alguns frames, em vez de travar a tela.
-double g_pair_budget_ms = 0.0;
+double g_pair_budget_ms = 16.0; // 4.5: de volta ao valor da 4.4 (a 4.4.51 zerou e os objetos apareciam sem material)
 double g_pair_frame_ms = 0; // so a thread de render
 u64 g_sync_pairs_over_budget = 0;
 
@@ -3621,7 +3636,7 @@ bool StartLiveServer(const std::filesystem::path& shader_dir, const std::filesys
     startup.hStdOutput = child_out;
     startup.hStdError = child_out;
     PROCESS_INFORMATION process{};
-    const bool ok = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr,
+    const bool ok = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, // 4.5: prioridade normal, como na 4.4
                                    g_live_root.c_str(), &startup, &process);
     CloseHandle(child_in);
     CloseHandle(child_out);
@@ -3733,8 +3748,7 @@ void RunLiveCompiler(const std::vector<LiveSnapshot>& batch) {
                 static_cast<unsigned long long>(ms), code);
 }
 
-void PairWorker() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+void PairWorker() { // 4.5: prioridade normal (na 4.4.51 ficou abaixo do normal e o par demorava mais a chegar)
     for (;;) {
         PairJob job;
         {
@@ -3764,7 +3778,6 @@ void EnsurePairWorkers() {
 }
 
 void LiveCompilerWorker() {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     RunLiveCompiler({});
     // Lotes curtos entregam os primeiros materiais enquanto o restante da cena ainda compila.
     constexpr size_t kBatchSize = 4;
@@ -5529,7 +5542,14 @@ void ProcessCommandBuffer(const u32* cmd, u64 size_bytes, u64 release_event) {
                     constexpr u32 kRenderBackends = 8; // PS4 base: 8 pares de contadores, 16 bytes cada
                     if (Writable(address, kRenderBackends * 16)) {
                         ++g_occlusion_dumps;
-                        if (!g_vulkan_draws.load(std::memory_order_relaxed) || !g_game_shaders.load(std::memory_order_relaxed) ||
+                        // 4.5: volta a resposta da Fase 81 ("visivel" na hora). A contagem real pela GPU (4.4.49) so
+                        // chega um quadro depois, com o jogo ja esperando o resultado; fica so como teste: LD_GPU_OCCLUSION=1.
+                        static const bool gpu_occlusion = [] {
+                            const char* env = std::getenv("LD_GPU_OCCLUSION");
+                            return env && env[0] == '1';
+                        }();
+                        if (!gpu_occlusion || !g_vulkan_draws.load(std::memory_order_relaxed) ||
+                            !g_game_shaders.load(std::memory_order_relaxed) ||
                             !render::VulkanRenderer::Instance().QueueDepthSampleDump(address, ResolveDepthSampleDump)) {
                             WriteDepthSampleDump(address, kRenderBackends * g_pixel_counter);
                             g_pixel_counter += 0x2ffffffULL;
@@ -6124,7 +6144,7 @@ void QueueLiveSnapshot(u64 vs_address, u64 ps_address, u64 signature, GamePairIn
 }
 
 // --live-sync-budget permite traduzir no mesmo frame em diagnósticos.
-double g_live_sync_budget_ms = 0.0;
+double g_live_sync_budget_ms = 400.0; // 4.5: valor da 4.4 (Fase 56: sem pop-in)
 double g_live_sync_frame_ms = 0;      // so a thread de render
 u64 g_live_sync_pairs = 0;
 
@@ -6800,7 +6820,7 @@ void RunFrameEnd(u32 buffer_index) {
         const double texture_wait = WaitFrameTextures(); // texturas pendentes dos draws deste frame
         renderer.NoteFrameWait(texture_wait);
         end_lap(2);
-        DrainTextureResults(std::max(0.0, 2.5 - texture_wait));
+        DrainTextureResults(8.0); // Fase 39 (4.5: de volta ao orcamento da 4.4)
         end_lap(3);
         videoout::QueueStatsOverlay(); // Fase 65: contador de FPS / info por cima do quadro
         {

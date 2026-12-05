@@ -3577,7 +3577,7 @@ std::atomic<bool> g_async_pipelines{true};
 std::atomic<u64> g_pipelines_async{0};
 // Fase 38: criacao sincrona com orcamento por frame (so a thread de render mexe, com g.mutex)
 bool g_sync_pipelines = true;
-double g_sync_budget_ms = 4.0;
+double g_sync_budget_ms = 50.0; // 4.5: valor da 4.4 (a 4.4.51 baixou para 4 ms: objetos sem material / pop-in)
 double g_sync_frame_ms = 0;
 bool g_sync_frame_any = false;
 VulkanRenderer::SyncPipelineStats g_sync_stats;
@@ -3931,7 +3931,8 @@ double g_frame_wait_spent_ms = 0; // Fase 45: espera por texturas deste frame (t
 u64 g_draws_late_texture = 0;
 
 // --pipeline-burst-wait permite esperar mais em diagnósticos de objetos faltando.
-double g_burst_wait_ms = 0.0;
+// Fase 55/56 (4.5: restaurado): com pipeline novo pendente o quadro espera ate 16 ms, sem pop-in preto.
+double g_burst_wait_ms = 16.0;
 
 void WaitFramePipelines(double minimum_budget_ms = 0.0) {
     const auto start = std::chrono::steady_clock::now();

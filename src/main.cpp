@@ -1274,7 +1274,7 @@ int main(int argc, char** argv) {
     bool live_compiler = true;
     bool shader_warmup = true;
     bool sync_shaders = true;   // Fase 38
-    double sync_budget_ms = 4; // Espera curta pelos pipelines já em compilação.
+    double sync_budget_ms = 50; // Fase 38 (4.5: de volta ao valor da 4.4)
     bool sync_textures = true;     // Fase 39
     bool texture_wait = true;      // Fase 45: espera das texturas pendentes no fim do frame
     std::filesystem::path addcont_dir; // Fase 46
@@ -1804,7 +1804,11 @@ int main(int argc, char** argv) {
                                                                     : "WARNING: different eboot, skip mod not applied");
     }
     if (!selftest) {
-        hle::videoout::InstallNativeGraphicsMenu(elf);
+        // 4.5: os remendos no eboot da 4.4.49 (menu de opcoes/pausa do jogo, distancia, profundidade de campo) ficam
+        // desligados: mexiam no codigo do proprio jogo e trouxeram travamentos e menus quebrados. LD_NATIVE_MENU=1 testa.
+        if (const char* native = std::getenv("LD_NATIVE_MENU"); native && native[0] == '1') {
+            hle::videoout::InstallNativeGraphicsMenu(elf);
+        }
         hle::anomaly::Install(elf.base()); // Fase 67: carregador de mods Anomaly (connorh315), se houver pacotes de mod
         if (const char* pass = std::getenv("LD_MP_PASS"); pass && g_mp_config.password.empty()) g_mp_config.password = pass;
         runtime::multiplayer::Configure(g_mp_config); // Fase 79: sem --mp-server/--mp-room nao faz nada
