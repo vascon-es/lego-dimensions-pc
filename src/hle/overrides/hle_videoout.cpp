@@ -2018,6 +2018,80 @@ bool OpenGraphicsFromOptions() {
 }
 } // namespace
 
+// Ultrawide (Hor+) na propria camera do jogo. O jogo monta a projecao em 0x5f7ee0 a partir dos parametros da camera
+// (fov, 1 / proporcao em +8): P00 = cot(fov / 2) * (1 / proporcao). Antes so a copia da matriz que vai para a GPU era
+// alargada (hle_gnm, PatchProjection); o jogo continuava descartando o que fica fora do campo 16:9 (frustum culling) e
+// objetos sumiam / apareciam nas laterais de uma tela 21:9 / 32:9 / 48:9. Aqui as cameras 16:9 (1 / proporcao = 0.5625)
+// recebem P00 *= 16:9 / proporcao da tela: projecao, frustum e culling do jogo ja saem na proporcao da tela, e o
+// PatchProjection reconhece essas matrizes como camera da cena sem alarga-las de novo.
+namespace {
+float g_wide_camera_scale = 1.0f; // lido pelo thunk a cada projecao montada (so leitura de 4 bytes alinhados)
+bool g_wide_camera_installed = false;
+}
+
+void InstallWideCamera(const loader::ElfPieLoader& elf) {
+    constexpr u64 kSite = 0x5f7fdd; // vmulss xmm1, xmm0, [rbx+8]  (P00 = cot * params.aspect)
+    constexpr std::array<u8, 10> kCode{0xc5, 0xfa, 0x59, 0x4b, 0x08,  // vmulss xmm1, xmm0, dword ptr [rbx + 8]
+                                       0xc4, 0xc1, 0x7a, 0x11, 0x0e}; // vmovss dword ptr [r14], xmm1
+    if (kSite + kCode.size() > elf.image_size() || std::memcmp(elf.base() + kSite, kCode.data(), kCode.size()) != 0) {
+        std::printf("[CAMERA] different eboot: ultrawide culling not installed\n");
+        return;
+    }
+    // A pagina do thunk precisa ficar a menos de 2 GB do codigo do jogo (jmp rel32)
+    const auto near_base = elf.base_address() + loader::ElfPieLoader::kReserveSize;
+    u8* page = nullptr;
+    for (u64 gap = 0x10000; !page && gap < 0x400000; gap += 0x10000) {
+        page = static_cast<u8*>(VirtualAlloc(reinterpret_cast<void*>(near_base + gap), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    }
+    if (!page) {
+        std::printf("[CAMERA] no memory near the eboot: ultrawide culling not installed\n");
+        return;
+    }
+    u8* at = elf.base() + kSite;
+    // vmulss original; se params.aspect for ~0.5625 (camera 16:9), P00 *= escala. rax e as flags: nada depois depende
+    // delas ate o proximo cmp (0x5f805b).
+    std::array<u8, 39> thunk{
+        0xc5, 0xfa, 0x59, 0x4b, 0x08,             // vmulss xmm1, xmm0, dword ptr [rbx + 8]
+        0x50,                                     // push rax
+        0x8b, 0x43, 0x08,                         // mov eax, dword ptr [rbx + 8]
+        0x2d, 0xf0, 0xff, 0x0f, 0x3f,             // sub eax, 0x3f0ffff0   (0.5625 = 0x3f100000, +-16 ulp)
+        0x83, 0xf8, 0x20,                         // cmp eax, 0x20
+        0x77, 0x0e,                               // ja +14
+        0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0,       // mov rax, &g_wide_camera_scale
+        0xc5, 0xf2, 0x59, 0x08,                   // vmulss xmm1, xmm1, dword ptr [rax]
+        0x58,                                     // pop rax
+        0xe9, 0, 0, 0, 0};                        // jmp de volta
+    const u64 scale_address = reinterpret_cast<u64>(&g_wide_camera_scale);
+    std::memcpy(thunk.data() + 21, &scale_address, sizeof(scale_address));
+    const auto back = static_cast<s32>(reinterpret_cast<s64>(at + 5) - reinterpret_cast<s64>(page + thunk.size()));
+    std::memcpy(thunk.data() + thunk.size() - 4, &back, sizeof(back));
+    std::memcpy(page, thunk.data(), thunk.size());
+    DWORD old = 0;
+    if (!VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old)) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        return;
+    }
+    FlushInstructionCache(GetCurrentProcess(), page, 4096);
+    // O eboot ainda nao foi protegido (elf.Protect vem depois): o codigo esta gravavel aqui
+    at[0] = 0xe9;
+    const auto jump = static_cast<s32>(reinterpret_cast<s64>(page) - reinterpret_cast<s64>(at + 5));
+    std::memcpy(at + 1, &jump, sizeof(jump));
+    g_wide_camera_installed = true;
+    UpdateWideCamera();
+    std::printf("[CAMERA] ultrawide culling installed (camera x %.3f)\n", g_wide_camera_scale);
+}
+
+void UpdateWideCamera() {
+    if (!g_wide_camera_installed) {
+        return;
+    }
+    float x = 1.0f, y = 1.0f;
+    render::CameraAspectScale(&x, &y);
+    // So Hor+ (tela mais larga que 16:9). Telas mais estreitas (Vert-) continuam so na copia da GPU: o campo vertical a
+    // mais nao tira nada do frustum 16:9 que o jogo ja usa.
+    g_wide_camera_scale = x < 1.0f ? x : 1.0f;
+}
+
 void ToggleVideoSettingsMenu() {
     InitMenuDefaults();
     g_graphics_from_options = false;
@@ -5340,6 +5414,7 @@ int SubmitFlip(int handle, int buffer_index, int flip_mode, s64 flip_arg) {
     if (handle != kHandle) {
         return kErrorInvalidHandle;
     }
+    UpdateWideCamera();
     {
         std::lock_guard lock(g_mutex);
         if (buffer_index < -1 || buffer_index >= static_cast<int>(g_buffers.size())) {

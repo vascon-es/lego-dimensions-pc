@@ -1809,6 +1809,10 @@ int main(int argc, char** argv) {
         if (const char* native = std::getenv("LD_NATIVE_MENU"); !native || native[0] != '0') {
             hle::videoout::InstallNativeGraphicsMenu(elf);
         }
+        // LD_WIDE_CAMERA=0: ultrawide so na copia da GPU, como antes (o jogo descarta pelo frustum 16:9)
+        if (const char* wide = std::getenv("LD_WIDE_CAMERA"); !wide || wide[0] != '0') {
+            hle::videoout::InstallWideCamera(elf);
+        }
         hle::anomaly::Install(elf.base()); // Fase 67: carregador de mods Anomaly (connorh315), se houver pacotes de mod
         if (const char* pass = std::getenv("LD_MP_PASS"); pass && g_mp_config.password.empty()) g_mp_config.password = pass;
         runtime::multiplayer::Configure(g_mp_config); // Fase 79: sem --mp-server/--mp-room nao faz nada

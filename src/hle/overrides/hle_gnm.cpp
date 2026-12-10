@@ -2966,15 +2966,17 @@ std::atomic<u64> g_aspect_pairs[kAspectSlots]{};
 std::atomic<u32> g_aspect_next{0};
 std::atomic<u64> g_aspect_last{0}; // a ultima vista (o que a 1.9.2 usava) - so para a contagem [ASPECT]
 
-void RememberProjection(float p00, float p11) {
+// `native`: projecao que o jogo ja montou na proporcao da tela (InstallWideCamera). Os pares dela nao levam a correcao da
+// proporcao, so o deslocamento do TAA; vai marcada no bit de sinal do P00 (sempre positivo).
+void RememberProjection(float p00, float p11, bool native) {
     for (auto& slot : g_aspect_pairs) {
         const u64 v = slot.load(std::memory_order_relaxed);
         const float a = std::bit_cast<float>(static_cast<u32>(v >> 32)), b = std::bit_cast<float>(static_cast<u32>(v));
-        if (v && std::fabs(a / p00 - 1.0f) < 0.0005f && std::fabs(b / p11 - 1.0f) < 0.0005f) {
+        if (v && (a < 0.0f) == native && std::fabs(std::fabs(a) / p00 - 1.0f) < 0.0005f && std::fabs(b / p11 - 1.0f) < 0.0005f) {
             return;
         }
     }
-    const u64 packed = (static_cast<u64>(std::bit_cast<u32>(p00)) << 32) | std::bit_cast<u32>(p11);
+    const u64 packed = (static_cast<u64>(std::bit_cast<u32>(native ? -p00 : p00)) << 32) | std::bit_cast<u32>(p11);
     g_aspect_pairs[g_aspect_next.fetch_add(1, std::memory_order_relaxed) % kAspectSlots].store(packed, std::memory_order_relaxed);
 }
 
@@ -3024,10 +3026,15 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
         }
         const float l0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
         const float l1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-        if (!(l1 > 0.2f && l1 < 50.0f) || std::fabs(l0 / l1 - 0.5625f) > 0.004f) {
+        if (!(l1 > 0.2f && l1 < 50.0f)) {
             continue;
         }
-        for (u32 row = 0; row < 4; ++row) {
+        // 16:9 (alargada aqui) ou ja na proporcao da tela (a camera do jogo com InstallWideCamera: P00 / P11 = 0.5625 * sx)
+        const bool native = sx < 0.995f && std::fabs(l0 / (l1 * 0.5625f * sx) - 1.0f) <= 0.007f;
+        if (!native && std::fabs(l0 / l1 - 0.5625f) > 0.004f) {
+            continue;
+        }
+        for (u32 row = 0; !native && row < 4; ++row) {
             m[row * 4] *= sx;
             m[row * 4 + 1] *= sy;
         }
@@ -3041,7 +3048,7 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
                 m[row * 4 + 1] += jy * m[row * 4 + 3];
             }
         }
-        RememberProjection(l0, l1);
+        RememberProjection(l0, l1, native);
         g_aspect_last.store((static_cast<u64>(std::bit_cast<u32>(l0)) << 32) | std::bit_cast<u32>(l1), std::memory_order_relaxed);
         found = true;
         i += 12; // a matriz inteira ja foi vista
@@ -3058,11 +3065,13 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
     }();
     // pares (1 / P00, 1 / P11) de QUALQUER projecao do jogo vista recentemente (nao so a ultima)
     float known[kAspectSlots][2];
+    bool known_native[kAspectSlots] = {};
     u32 known_count = 0;
     for (const auto& slot : g_aspect_pairs) {
         if (const u64 v = slot.load(std::memory_order_relaxed)) {
-            known[known_count][0] = std::bit_cast<float>(static_cast<u32>(v >> 32));
+            known[known_count][0] = std::fabs(std::bit_cast<float>(static_cast<u32>(v >> 32)));
             known[known_count][1] = std::bit_cast<float>(static_cast<u32>(v));
+            known_native[known_count] = std::bit_cast<float>(static_cast<u32>(v >> 32)) < 0.0f;
             ++known_count;
         }
     }
@@ -3071,9 +3080,10 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
         if (!(f[i] > 0.0f && f[i + 1] > 0.0f)) {
             continue;
         }
-        bool match = false;
+        bool match = false, native = false;
         for (u32 k = 0; k < known_count && !match; ++k) {
             match = std::fabs(f[i] * known[k][0] - 1.0f) < 0.002f && std::fabs(f[i + 1] * known[k][1] - 1.0f) < 0.002f;
+            native = match && known_native[k];
         }
         if (match) {
             {   // contagem: quantos destes o codigo da 1.9.2 (so a ultima projecao) deixaria sem correcao
@@ -3091,8 +3101,10 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
                                 static_cast<unsigned long long>(old_miss.load()));
                 }
             }
-            f[i] /= sx;
-            f[i + 1] /= sy;
+            if (!native) {
+                f[i] /= sx;
+                f[i + 1] /= sy;
+            }
             if ((jx != 0.0f || jy != 0.0f) && offset_mode && i % 4 == 0 && i + 4 <= count && std::fabs(f[i + 2]) < 0.05f &&
                 std::fabs(f[i + 3]) < 0.05f) {
                 const float px = offset_mode >= 3 ? f[i] : 1.0f, py = offset_mode >= 3 ? f[i + 1] : 1.0f; // 1 / (P00*sx), 1 / (P11*sy)
