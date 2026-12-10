@@ -2997,7 +2997,49 @@ void NoteCameraOnly(const u8* data, u32 bytes, u64 depth) {
     }
 }
 
-void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy, bool camera, u64 depth) {
+// Camadas de tela cheia da interface no ultrawide (o vermelho do dano, o escurecido dos menus): a interface usa uma camera
+// em perspectiva 16:9 (alargada como a do jogo) e essas camadas sao quads que passam um pouco das bordas do 16:9 (ate ~1,43x
+// a metade da largura). Alargada para 32:9, a camada parava em ~86% da tela. Um desenho pequeno (ate 64 vertices) cujos
+// vertices, projetados em 16:9, chegam alem da borda do 16:9 e cobrem pelo menos meia tela em x e em y fica com a projecao 16:9:
+// o quad e esticado ate as bordas da tela. Elementos do HUD sao pequenos em y; os paineis centrais nao chegam a borda.
+bool CoversWideScreen(const u8* data, u32 bytes, u64 pos, u32 stride, u32 comps, u32 first, u32 end, float sx) {
+    if (!pos || !stride || stride > 256 || end <= first || end - first > 64) {
+        return false;
+    }
+    const float* f = reinterpret_cast<const float*>(data);
+    for (u32 i = 0; i + 16 <= bytes / 4; i += 4) {
+        const float* m = f + i;
+        const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
+        if (!(l3 > 0.98f && l3 < 1.02f)) continue;
+        const float l0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
+        const float l1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
+        if (!(l1 > 0.2f && l1 < 50.0f)) continue;
+        const bool native = std::fabs(l0 / (l1 * 0.5625f * sx) - 1.0f) <= 0.007f;
+        if (!native && std::fabs(l0 / l1 - 0.5625f) > 0.004f) continue;
+        const float to_16x9 = native ? 1.0f / sx : 1.0f; // x do recorte na projecao 16:9
+        u8 copy[64 * 256];
+        if (!SafeCopy(copy, pos + static_cast<u64>(first) * stride, static_cast<u64>(end - first - 1) * stride + comps * 4)) {
+            return false;
+        }
+        float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
+        for (u32 v = 0; v < end - first; ++v) {
+            float p[3] = {};
+            std::memcpy(p, copy + static_cast<u64>(v) * stride, comps * 4);
+            const float w = p[0] * m[3] + p[1] * m[7] + p[2] * m[11] + m[15];
+            if (!(w > 1e-6f)) return false; // atras da camera: nao e uma camada de tela
+            const float x = (p[0] * m[0] + p[1] * m[4] + p[2] * m[8] + m[12]) / w * to_16x9;
+            const float y = (p[0] * m[1] + p[1] * m[5] + p[2] * m[9] + m[13]) / w;
+            lo[0] = std::min(lo[0], x); hi[0] = std::max(hi[0], x);
+            lo[1] = std::min(lo[1], y); hi[1] = std::max(hi[1], y);
+        }
+        return std::max(-lo[0], hi[0]) >= 1.1f && hi[0] - lo[0] >= 0.95f && hi[1] - lo[1] >= 0.95f && std::max(-lo[1], hi[1]) >= 0.95f;
+    }
+    return false;
+}
+
+// `keep_16x9`: camada de tela cheia da interface (CoversWideScreen): fica com a projecao 16:9 (a ja alargada por
+// InstallWideCamera volta a 16:9) e e esticada ate as bordas da tela.
+void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy, bool camera, u64 depth, bool keep_16x9) {
     const u32 count = bytes / 4;
     float* f = reinterpret_cast<float*>(data);
     bool found = false;
@@ -3034,6 +3076,14 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
         if (!native && std::fabs(l0 / l1 - 0.5625f) > 0.004f) {
             continue;
         }
+        if (keep_16x9) {
+            for (u32 row = 0; native && row < 4; ++row) {
+                m[row * 4] /= sx;
+            }
+            found = true;
+            i += 12;
+            continue;
+        }
         for (u32 row = 0; !native && row < 4; ++row) {
             m[row * 4] *= sx;
             m[row * 4 + 1] *= sy;
@@ -3053,7 +3103,7 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
         found = true;
         i += 12; // a matriz inteira ja foi vista
     }
-    if (sx == 1.0f && sy == 1.0f && jx == 0.0f && jy == 0.0f) {
+    if ((sx == 1.0f && sy == 1.0f && jx == 0.0f && jy == 0.0f) || keep_16x9) {
         return;
     }
     // 2.0: com o deslocamento do TAA / FSR, o float4 (1 / P00, 1 / P11, deslocamento x, deslocamento y) que os passes de luz e
@@ -4766,6 +4816,9 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
     // ---- indices e quantidade de vertices ----
     static thread_local std::vector<u8> index_copy, vertex_arena;
     u32 vertex_count = count;
+    // posicoes do draw (atributo 0 em float) para achar as camadas de tela cheia da interface (ver CoversWideScreen)
+    u64 ui_pos_address = 0;
+    u32 ui_pos_stride = 0, ui_pos_comps = 0, ui_first = 0, ui_end = 0;
     const u32 instance_count = std::max(1u, g_num_instances);
     draw.instance_count = instance_count;
     stats.instanced += instance_count > 1;
@@ -4921,7 +4974,15 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         const u32 offset = static_cast<u32>(v.address - bindings[b].base);
         bindings[b].end = std::max(bindings[b].end, offset + bytes);
         draw.attributes[draw.attribute_count++] = {attribute.location, format, offset, b};
+        if (attribute.location == 0 && !attribute.instance && (format == render::GameDraw::kF32x3 || format == render::GameDraw::kF32x4 ||
+                                                               format == render::GameDraw::kF32x2)) {
+            ui_pos_address = v.address;
+            ui_pos_stride = v.stride;
+            ui_pos_comps = format == render::GameDraw::kF32x2 ? 2 : 3;
+        }
     }
+    ui_first = draw.first_vertex;
+    ui_end = vertex_count;
     // Fase 77: malha que comeca longe do inicio do buffer (o mar de pecas do Prime Time, 12 Foundation Prime: 5 draws
     // com vertice base de 3,7 a 4 milhoes,
     // 32 bytes por vertice): os buffers por vertice passam a comecar no primeiro vertice usado. Antes a copia ia do
@@ -5105,9 +5166,12 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                     NoteCamera(arena.data() + used - ((bytes + 15) & ~15ull), static_cast<u32>(bytes), info, draw);
                 }
                 if (projection_patch) { // 1.9.1: tela que nao e 16:9 e / ou TAA (ver PatchProjection)
-                    PatchProjection(arena.data() + used - ((bytes + 15) & ~15ull), static_cast<u32>(bytes), aspect_sx, aspect_sy, jitter_x,
-                                    jitter_y, &r - info->resources.data() == info->camera_resource && draw.depth.address != 0,
-                                    draw.depth.address);
+                    u8* const cb = arena.data() + used - ((bytes + 15) & ~15ull);
+                    const bool keep_16x9 = aspect_sx < 1.0f && CoversWideScreen(cb, static_cast<u32>(bytes), ui_pos_address, ui_pos_stride,
+                                                                                 ui_pos_comps, ui_first, ui_end, aspect_sx);
+                    PatchProjection(cb, static_cast<u32>(bytes), aspect_sx, aspect_sy, jitter_x, jitter_y,
+                                    &r - info->resources.data() == info->camera_resource && draw.depth.address != 0, draw.depth.address,
+                                    keep_16x9);
                 } else if (camera_only && &r - info->resources.data() == info->camera_resource) {
                     NoteCameraOnly(arena.data() + used - ((bytes + 15) & ~15ull), static_cast<u32>(bytes), draw.depth.address);
                 }
