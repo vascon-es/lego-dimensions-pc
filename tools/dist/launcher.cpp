@@ -85,7 +85,8 @@ std::wstring g_version, g_new_version, g_notes;
 const wchar_t* const kResolutions[] = {
     L"nativa",
     // 16:9
-    L"1280x720", L"1366x768", L"1600x900", L"1920x1080", L"2560x1440", L"3200x1800", L"3840x2160", L"5120x2880", L"7680x4320",
+    L"1280x720", L"1366x768", L"1600x900", L"1920x1080", L"2560x1440", L"3200x1800", L"3840x2160", L"5120x2880", L"6144x3456",
+    L"7680x4320",
     // 16:10
     L"1280x800", L"1440x900", L"1680x1050", L"1920x1200", L"2560x1600", L"2880x1800", L"3840x2400",
     // 21:9 e 32:9 (ultrawide)
@@ -103,7 +104,7 @@ const wchar_t* const kUpscalers[] = {L"off", L"fsr1", L"fsr2", L"fsr3", L"fsr4",
 const wchar_t* const kAntiAliasing[] = {L"off", L"taa", L"fsraa", L"fsraa4", L"xessaa", L"spatial"}; // fsraa = FSR 3; fsraa4 = FSR 4; xessaa = XeSS Native AA
 // 8K: ate 7680x4320 (o renderer escala os alvos da tela ate 4x o 1080p do jogo)
 const wchar_t* const kTargetResolutions[] = {L"auto", L"1280x720", L"1600x900", L"1920x1080", L"2560x1080", L"2560x1440", L"3440x1440",
-                                             L"3840x2160", L"5120x2880", L"7680x4320"};
+                                             L"3840x2160", L"5120x2880", L"6144x3456", L"7680x4320"};
 // 1.9.1: tela que nao e 16:9: imagem inteira (camera corrigida) ou 16:9 com faixas
 const wchar_t* const kAspectModes[] = {L"encher", L"16x9"};
 
