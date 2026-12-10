@@ -340,10 +340,39 @@ enum MenuIdx {
     kMenuCount
 };
 
+// 8K: resolucoes da janela e do alvo ate 7680x4320 (o renderer escala os alvos da tela ate 4x o 1080p do jogo). Um valor
+// do launcher.ini fora da lista (ex. 3840x1600, escolhido no launcher) entra no fim dela: salvar o menu nao o troca mais
+// por 1920x1080.
+struct MenuRes {
+    u32 w, h;
+};
+static std::vector<MenuRes> g_res_list = {{1280, 720},  {1600, 900},  {1920, 1080}, {2560, 1080}, {2560, 1440},
+                                          {3440, 1440}, {3840, 2160}, {5120, 2880}, {7680, 4320}};
+static std::vector<MenuRes> g_target_list = {{0, 0},       {1280, 720},  {1600, 900},  {1920, 1080}, {2560, 1080},
+                                             {2560, 1440}, {3440, 1440}, {3840, 2160}, {5120, 2880}, {7680, 4320}};
+constexpr int kMenuResDefault = 2; // 1920x1080
+
+static std::wstring ResIniValue(const MenuRes& r) {
+    return r.w ? std::to_wstring(r.w) + L"x" + std::to_wstring(r.h) : std::wstring(L"auto");
+}
+
+// indice de "LxA" na lista (acrescenta se faltar); -1 se o texto nao for uma resolucao
+static int FindOrAddRes(std::vector<MenuRes>& list, const wchar_t* text) {
+    unsigned w = 0, h = 0;
+    if (std::swscanf(text, L"%ux%u", &w, &h) != 2 || w < 320 || h < 200 || w > 16384 || h > 16384) {
+        return -1;
+    }
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (list[i].w == w && list[i].h == h) return static_cast<int>(i);
+    }
+    list.push_back({w, h});
+    return static_cast<int>(list.size()) - 1;
+}
+
 // F1 / L3+R3 menu
 static std::array<MenuItem, kMenuCount> g_menu_items{{
-    {"WINDOW RES (RESTART)", {"1280X720", "1600X900", "1920X1080", "2560X1080", "2560X1440", "3440X1440", "3840X2160"}, 2},
-    {"TARGET UPSCALE RES", {"AUTO (WINDOW)", "1280X720", "1600X900", "1920X1080", "2560X1080", "2560X1440", "3440X1440", "3840X2160"}, 0},
+    {"WINDOW RES (RESTART)", {}, kMenuResDefault}, // opcoes: g_res_list (InitMenuDefaults)
+    {"TARGET UPSCALE RES", {}, 0},                    // opcoes: g_target_list
     {"RENDER SCALE (RESTART)", {"50%", "67%", "75%", "85%", "100%", "125%", "150%", "200%"}, 4},
     {"UPSCALER", {"OFF", "FSR 1.0", "FSR 2", "FSR 3", "FSR 4", "INTEL XESS 3.0"}, 1},
     {"ANTI-ALIASING", {"OFF", "TAA X16", "FSR 3 AA", "FSR 4 AA", "XESS NATIVE AA", "SPATIAL AA"}, 0},
@@ -839,23 +868,19 @@ static void ApplyAndSaveVideoSettings() {
     HWND hwnd = static_cast<HWND>(WindowHandle());
 
     // Resolution: the window changes now; the game is drawn at the new resolution from the next start
-    static const u32 kResW[] = {1280, 1600, 1920, 2560, 2560, 3440, 3840};
-    static const u32 kResH[] = {720, 900, 1080, 1080, 1440, 1440, 2160};
-    static const wchar_t* const kResStr[] = {L"1280x720", L"1600x900", L"1920x1080", L"2560x1080", L"2560x1440", L"3440x1440", L"3840x2160"};
     const int r = g_menu_items[kMenuRes].selected;
-    if (r >= 0 && r < 7) {
-        WriteLauncherIni(L"resolucao", kResStr[r]);
-        if (kResW[r] != g_window_width || kResH[r] != g_window_height) SetWindowResolution(kResW[r], kResH[r]);
+    if (r >= 0 && r < static_cast<int>(g_res_list.size())) {
+        const MenuRes res = g_res_list[r];
+        WriteLauncherIni(L"resolucao", ResIniValue(res).c_str());
+        if (res.w != g_window_width || res.h != g_window_height) SetWindowResolution(res.w, res.h);
     }
 
     // Target upscale resolution (applies live!)
-    static const u32 kTargetW[] = {0, 1280, 1600, 1920, 2560, 2560, 3440, 3840};
-    static const u32 kTargetH[] = {0, 720, 900, 1080, 1080, 1440, 1440, 2160};
-    static const wchar_t* const kTargetStr[] = {L"auto", L"1280x720", L"1600x900", L"1920x1080", L"2560x1080", L"2560x1440", L"3440x1440", L"3840x2160"};
     const int tr = g_menu_items[kMenuTargetRes].selected;
-    if (tr >= 0 && tr < 8) {
-        WriteLauncherIni(L"resolucao_alvo", kTargetStr[tr]);
-        render::VulkanRenderer::Instance().SetTargetUpscaleResolution(kTargetW[tr], kTargetH[tr]);
+    if (tr >= 0 && tr < static_cast<int>(g_target_list.size())) {
+        const MenuRes target = g_target_list[tr];
+        WriteLauncherIni(L"resolucao_alvo", ResIniValue(target).c_str());
+        render::VulkanRenderer::Instance().SetTargetUpscaleResolution(target.w, target.h);
     }
 
     // Upscaler + Anti-aliasing (both apply live!)
@@ -869,8 +894,9 @@ static void ApplyAndSaveVideoSettings() {
     static constexpr int kScales[] = {50, 67, 75, 85, 100, 125, 150, 200};
     int rs = g_menu_items[kMenuRenderScale].selected;
     auto& renderer = render::VulkanRenderer::Instance();
-    const u32 target_w = tr ? kTargetW[tr] : g_window_width.load();
-    const u32 target_h = tr ? kTargetH[tr] : g_window_height.load();
+    const bool fixed_target = tr > 0 && tr < static_cast<int>(g_target_list.size());
+    const u32 target_w = fixed_target ? g_target_list[tr].w : g_window_width.load();
+    const u32 target_h = fixed_target ? g_target_list[tr].h : g_window_height.load();
     u32 render_w = 0, render_h = 0;
     renderer.GetConfiguredRenderResolution(&render_w, &render_h);
     if (up && up != g_graphics_saved[kMenuUpscaler] && rs == 4 && rs == g_graphics_saved[kMenuRenderScale] &&
@@ -1015,7 +1041,6 @@ static void InitMenuDefaults() {
     if (lang::Pt()) {
         g_menu_items[kMenuRes].label = "RESOLUCAO JANELA (REINICIAR)";
         g_menu_items[kMenuTargetRes].label = "RESOLUCAO ALVO (UPSCALE)";
-        g_menu_items[kMenuTargetRes].options = {"AUTO (JANELA)", "1280X720", "1600X900", "1920X1080", "2560X1080", "2560X1440", "3440X1440", "3840X2160"};
         g_menu_items[kMenuRenderScale].label = "ESCALA DE RENDER (REINICIAR)";
         g_menu_items[kMenuUpscaler].label = "UPSCALER";
         g_menu_items[kMenuUpscaler].options = {"DESLIGADO", "FSR 1.0", "FSR 2", "FSR 3", "FSR 4", "INTEL XESS 3.0"};
@@ -1053,25 +1078,15 @@ static void InitMenuDefaults() {
         wchar_t buf[64]{};
 
         GetPrivateProfileStringW(L"launcher", L"resolucao", L"1920x1080", buf, 64, ini.wstring().c_str());
-        static const wchar_t* const kRes[] = {L"1280x720", L"1600x900", L"1920x1080", L"2560x1080", L"2560x1440", L"3440x1440", L"3840x2160"};
-        g_menu_items[kMenuRes].selected = 2;
-        for (int i = 0; i < 7; ++i) {
-            if (!_wcsicmp(buf, kRes[i])) {
-                g_menu_items[kMenuRes].selected = i;
-            }
-        }
+        const int res = FindOrAddRes(g_res_list, buf);
+        g_menu_items[kMenuRes].selected = res >= 0 ? res : kMenuResDefault;
 
-        static const wchar_t* const kTarget[] = {L"auto", L"1280x720", L"1600x900", L"1920x1080", L"2560x1080", L"2560x1440", L"3440x1440", L"3840x2160"};
         GetPrivateProfileStringW(L"launcher", L"resolucao_alvo", L"auto", buf, 64, ini.wstring().c_str());
-        g_menu_items[kMenuTargetRes].selected = 0;
         u32 tw = 0, th = 0;
         render::VulkanRenderer::Instance().GetTargetUpscaleResolution(&tw, &th);
-        std::wstring target_wstr = (tw && th) ? (std::to_wstring(tw) + L"x" + std::to_wstring(th)) : std::wstring(buf);
-        for (int i = 0; i < 8; ++i) {
-            if (!_wcsicmp(target_wstr.c_str(), kTarget[i])) {
-                g_menu_items[kMenuTargetRes].selected = i;
-            }
-        }
+        const std::wstring target_wstr = (tw && th) ? ResIniValue({tw, th}) : std::wstring(buf);
+        const int target = FindOrAddRes(g_target_list, target_wstr.c_str());
+        g_menu_items[kMenuTargetRes].selected = target >= 0 ? target : 0;
 
         static const wchar_t* const kScale[] = {L"50", L"67", L"75", L"85", L"100", L"125", L"150", L"200"};
         GetPrivateProfileStringW(L"launcher", L"escala", L"100", buf, 64, ini.wstring().c_str());
@@ -1117,6 +1132,13 @@ static void InitMenuDefaults() {
         else if (bf == 60) g_menu_items[kMenuBlankFreq].selected = 4;
         else g_menu_items[kMenuBlankFreq].selected = 0;
         SetBlankFrequency(bf);
+    }
+    for (const MenuRes& r : g_res_list) {
+        g_menu_items[kMenuRes].options.push_back(std::to_string(r.w) + "X" + std::to_string(r.h));
+    }
+    for (const MenuRes& r : g_target_list) {
+        g_menu_items[kMenuTargetRes].options.push_back(r.w ? std::to_string(r.w) + "X" + std::to_string(r.h)
+                                                           : std::string(lang::Pt() ? "AUTO (JANELA)" : "AUTO (WINDOW)"));
     }
     g_menu_items[kMenuDisplayMode].selected = g_start_fullscreen.load() || g_fullscreen ? 0 : 1;
     int major = 0;

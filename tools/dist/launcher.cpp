@@ -101,7 +101,9 @@ const wchar_t* const kFpsModes[] = {L"30", L"60", L"livre", L"livre_sem_vsync"};
 const wchar_t* const kUpscalers[] = {L"off", L"fsr1", L"fsr2", L"fsr3", L"fsr4", L"xess"};
 // 1.9.1: anti-aliasing (TAA = 16 posicoes de deslocamento por quadro + nitidez RCAS)
 const wchar_t* const kAntiAliasing[] = {L"off", L"taa", L"fsraa", L"fsraa4", L"xessaa", L"spatial"}; // fsraa = FSR 3; fsraa4 = FSR 4; xessaa = XeSS Native AA
-const wchar_t* const kTargetResolutions[] = {L"auto", L"1280x720", L"1600x900", L"1920x1080", L"2560x1080", L"2560x1440", L"3440x1440", L"3840x2160"};
+// 8K: ate 7680x4320 (o renderer escala os alvos da tela ate 4x o 1080p do jogo)
+const wchar_t* const kTargetResolutions[] = {L"auto", L"1280x720", L"1600x900", L"1920x1080", L"2560x1080", L"2560x1440", L"3440x1440",
+                                             L"3840x2160", L"5120x2880", L"7680x4320"};
 // 1.9.1: tela que nao e 16:9: imagem inteira (camera corrigida) ou 16:9 com faixas
 const wchar_t* const kAspectModes[] = {L"encher", L"16x9"};
 
