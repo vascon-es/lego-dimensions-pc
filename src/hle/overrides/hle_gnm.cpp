@@ -5249,7 +5249,7 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
             }
             draw.samplers[draw.sampler_count++] = {r.binding, have ? mode(cx) : 2u, have ? mode(cy) : 2u, have ? words[3] >> 30 : 0u,
                                                    have && ((words[2] >> 20) & 3) == 0, have ? (words[0] >> 12) & 7 : 0,
-                                                   have ? words[1] : 0u, have ? words[2] : 0u};
+                                                   have ? words[1] : 0u, have ? words[2] : 0u, have ? words[0] : 0u};
         }
     }
     g_sub_ns[4] += sub_images;

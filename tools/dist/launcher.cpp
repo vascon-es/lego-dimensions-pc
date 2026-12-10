@@ -100,6 +100,8 @@ const wchar_t* const kFpsModes[] = {L"30", L"60", L"livre", L"livre_sem_vsync"};
 // FSR 1 = espacial; FSR 2 / 3 / 4 = temporais (AMD FFX API 4.1.2); xess = Intel XeSS 3.0.2 (Vulkan).
 const wchar_t* const kUpscalers[] = {L"off", L"fsr1", L"fsr2", L"fsr3", L"fsr4", L"xess"};
 // 1.9.1: anti-aliasing (TAA = 16 posicoes de deslocamento por quadro + nitidez RCAS)
+// Filtro anisotropico das texturas (launcher.ini filtro_anisotropico; o jogo le direto): 0 = o que o jogo pede
+const wchar_t* const kAnisotropyLevels[] = {L"0", L"2", L"4", L"8", L"16"};
 const wchar_t* const kAntiAliasing[] = {L"off", L"taa", L"fsraa", L"fsraa4", L"xessaa", L"spatial"}; // fsraa = FSR 3; fsraa4 = FSR 4; xessaa = XeSS Native AA
 const wchar_t* const kTargetResolutions[] = {L"auto", L"1280x720", L"1600x900", L"1920x1080", L"2560x1080", L"2560x1440", L"3440x1440", L"3840x2160"};
 // 1.9.1: tela que nao e 16:9: imagem inteira (camera corrigida) ou 16:9 com faixas
@@ -126,6 +128,7 @@ const Language kLanguages[] = {
 };
 std::wstring g_res_value = L"1920x1080", g_lang_value = L"en";
 std::wstring g_fps_value = L"60", g_scale_value = L"100", g_upscaler_value = L"fsr1"; // 1.9.1
+std::wstring g_anisotropy_value = L"16";
 std::wstring g_aa_value = L"off", g_aspect_value = L"encher", g_target_res_value = L"auto"; // 1.9.1
 // Fase 62: icones dos botoes (--button-icons): pelo controle ligado ou fixos numa plataforma
 struct IconChoice {
@@ -434,6 +437,7 @@ void SaveSettings() {
     WriteIni(L"escala", g_scale_value);                     // 1.9.1
     WriteIni(L"upscaler", g_upscaler_value);                // 1.9.1
     WriteIni(L"antialiasing", g_aa_value);                  // 1.9.1
+    WriteIni(L"filtro_anisotropico", g_anisotropy_value);
     WriteIni(L"resolucao_alvo", g_target_res_value);        // 2.0
     WriteIni(L"proporcao", g_aspect_value);                 // 1.9.1
     WriteIni(L"console", g_opt_console ? L"1" : L"0");
@@ -2841,6 +2845,15 @@ std::vector<Row> Rows() {
                         g_aa_value = Step(kAntiAliasing, g_aa_value, step, [](const wchar_t* r) { return std::wstring(r); });
                         SaveSettings();
                     }});
+    rows.push_back({kTabGraphics, RowKind::kChoice, ui::T(L"Filtro de texturas", L"Texture filtering"),
+                    ui::T(L"Anisotrópico: texturas nítidas de longe e de lado (chão, paredes, cenário distante).",
+                          L"Anisotropic: sharp textures at a distance and at angles (floors, walls, far scenery)."),
+                    g_anisotropy_value == L"0" ? ui::T(L"Padrão do jogo", L"Game default")
+                                               : ui::T(L"Anisotrópico ", L"Anisotropic ") + g_anisotropy_value + L"x",
+                    [](int step) {
+                        g_anisotropy_value = Step(kAnisotropyLevels, g_anisotropy_value, step, [](const wchar_t* r) { return std::wstring(r); });
+                        SaveSettings();
+                    }});
     rows.push_back({kTabDisplay, RowKind::kChoice, ui::T(L"Tela cheia", L"Fullscreen"),
                     ui::T(L"Sem bordas. F11 alterna dentro do jogo.", L"Borderless. F11 switches in game."), OnOff(g_opt_fullscreen), toggle(g_opt_fullscreen)});
     rows.push_back({kTabDisplay, RowKind::kChoice, ui::T(L"Taxa de quadros", L"Frame rate"),
@@ -3707,6 +3720,10 @@ void LoadGraphicsSettings() {
     g_target_res_value = ReadIni(L"resolucao_alvo", L"auto");
     if (std::find(std::begin(kTargetResolutions), std::end(kTargetResolutions), g_target_res_value) == std::end(kTargetResolutions)) {
         g_target_res_value = L"auto";
+    }
+    g_anisotropy_value = ReadIni(L"filtro_anisotropico", L"16");
+    if (std::find(std::begin(kAnisotropyLevels), std::end(kAnisotropyLevels), g_anisotropy_value) == std::end(kAnisotropyLevels)) {
+        g_anisotropy_value = L"16";
     }
     g_aa_value = ReadIni(L"antialiasing", L"off");
     if (std::find(std::begin(kAntiAliasing), std::end(kAntiAliasing), g_aa_value) == std::end(kAntiAliasing)) {
