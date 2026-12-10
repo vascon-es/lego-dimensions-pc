@@ -330,6 +330,9 @@ enum MenuIdx {
     kMenuFpsCounter,
     kMenuGamma,
     kMenuSharpness,
+    kMenuHdr,           // HDR nativo: desligado / ligado
+    kMenuHdrPeak,       // brilho maximo da tela (nits)
+    kMenuHdrPaperWhite, // paper white: brilho da interface e do branco do SDR (nits)
     kMenuIcons,
     kMenuTrophySound,
     kMenuResetTrophies,
@@ -355,6 +358,9 @@ static std::array<MenuItem, kMenuCount> g_menu_items{{
     {"FPS COUNTER (F10)", {"OFF", "ON"}, 0},
     {"GAMMA", {}, 100},
     {"SHARPNESS", {}, 0},
+    {"HDR", {"OFF", "ON"}, 0},
+    {"HDR PEAK BRIGHTNESS", {}, 1000},
+    {"HDR PAPER WHITE", {}, 200},
     {"CONTROLLER ICONS", {"AUTO", "PS4", "XBOX", "SWITCH", "KEYBOARD"}, 0},
     {"TROPHY SOUND", {"AUTO (POPUP STYLE)", "PLAYSTATION", "XBOX", "STEAM", "OFF"}, 0}, // 3.0: auto = o som do console do pop-up
     {"RESET TROPHIES", {"< PRESS ENTER >", "TROPHIES RESET!"}, 0},
@@ -363,7 +369,19 @@ static std::array<MenuItem, kMenuCount> g_menu_items{{
     {"MULTIPLAYER ROOM (F4)", {"< PRESS ENTER >"}, 0},
     {"JOIN/CONFIG ROOM (F3)", {"< PRESS ENTER >"}, 0}
 }};
-std::array<std::atomic<int>, kMenuSharpness + 1> g_graphics_saved{};
+constexpr int kMenuGraphicsLast = kMenuHdrPaperWhite; // ultima linha da pagina Graficos (Opcoes do jogo)
+std::array<std::atomic<int>, kMenuGraphicsLast + 1> g_graphics_saved{};
+
+// HDR nativo: limites dos niveis (nits), iguais aos do renderer
+constexpr int kHdrPeakMin = 400, kHdrPeakMax = 10000, kHdrWhiteMin = 80, kHdrWhiteMax = 500;
+
+static void ApplyHdrFromMenu() {
+    render::HdrSettings hdr;
+    hdr.enabled = g_menu_items[kMenuHdr].selected == 1;
+    hdr.peak_nits = static_cast<float>(g_menu_items[kMenuHdrPeak].selected.load());
+    hdr.paper_white_nits = static_cast<float>(g_menu_items[kMenuHdrPaperWhite].selected.load());
+    render::SetHdrSettings(hdr);
+}
 
 static std::filesystem::path GetLauncherIniPath() {
     if (!g_launcher_ini_path.empty()) return g_launcher_ini_path;
@@ -599,6 +617,14 @@ void SetGraphicsIniRoot(const std::filesystem::path& root) {
     g_scene_distance = kSceneDistances[std::clamp(distance, 0, static_cast<int>(kSceneDistances.size()) - 1)];
     const auto props = GetPrivateProfileIntW(L"launcher", L"distancia_objetos", 0, ini.c_str());
     g_props_distance_squared = kPropDistanceSquared[std::min<size_t>(props, kPropDistanceSquared.size() - 1)];
+    // HDR nativo (menu Graficos): hdr=0/1, hdr_brilho_maximo e hdr_branco_papel em nits
+    render::HdrSettings hdr;
+    hdr.enabled = GetPrivateProfileIntW(L"launcher", L"hdr", 0, ini.c_str()) != 0;
+    hdr.peak_nits = static_cast<float>(std::clamp<int>(GetPrivateProfileIntW(L"launcher", L"hdr_brilho_maximo", 1000, ini.c_str()),
+                                                       kHdrPeakMin, kHdrPeakMax));
+    hdr.paper_white_nits = static_cast<float>(std::clamp<int>(GetPrivateProfileIntW(L"launcher", L"hdr_branco_papel", 200, ini.c_str()),
+                                                              kHdrWhiteMin, kHdrWhiteMax));
+    render::SetHdrSettings(hdr);
 }
 
 void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
@@ -921,6 +947,12 @@ static void ApplyAndSaveVideoSettings() {
         }
     }
 
+    // HDR nativo: ligar / desligar refaz o swapchain; os niveis valem no quadro seguinte
+    WriteLauncherIni(L"hdr", g_menu_items[kMenuHdr].selected == 1 ? L"1" : L"0");
+    WriteLauncherIni(L"hdr_brilho_maximo", std::to_wstring(g_menu_items[kMenuHdrPeak].selected.load()).c_str());
+    WriteLauncherIni(L"hdr_branco_papel", std::to_wstring(g_menu_items[kMenuHdrPaperWhite].selected.load()).c_str());
+    ApplyHdrFromMenu();
+
     // Display mode
     const bool want_full = g_menu_items[kMenuDisplayMode].selected == 0;
     WriteLauncherIni(L"telacheia", want_full ? L"1" : L"0");
@@ -1033,6 +1065,10 @@ static void InitMenuDefaults() {
         g_menu_items[kMenuFpsCounter].options = {"DESLIGADO", "LIGADO"};
         g_menu_items[kMenuGamma].label = "GAMA";
         g_menu_items[kMenuSharpness].label = "NITIDEZ";
+        g_menu_items[kMenuHdr].label = "HDR";
+        g_menu_items[kMenuHdr].options = {"DESLIGADO", "LIGADO"};
+        g_menu_items[kMenuHdrPeak].label = "HDR BRILHO MAXIMO";
+        g_menu_items[kMenuHdrPaperWhite].label = "HDR BRANCO DO PAPEL";
         g_menu_items[kMenuIcons].label = "ICONES DE CONTROLE";
         g_menu_items[kMenuIcons].options = {"AUTO", "PS4", "XBOX", "SWITCH", "TECLADO"};
         g_menu_items[kMenuTrophySound].label = "SOM DE CONQUISTA";
@@ -1138,6 +1174,10 @@ static void InitMenuDefaults() {
     g_menu_items[kMenuPropsDistance].selected = prop == kPropDistanceSquared.end() ? 0 : static_cast<int>(prop - kPropDistanceSquared.begin());
     g_menu_items[kMenuGamma].selected = g_img_vals[kImgGamma - kImgBrightness];
     g_menu_items[kMenuSharpness].selected = g_img_vals[kImgSharpness - kImgBrightness];
+    const render::HdrSettings hdr = render::GetHdrSettings();
+    g_menu_items[kMenuHdr].selected = hdr.enabled ? 1 : 0;
+    g_menu_items[kMenuHdrPeak].selected = static_cast<int>(hdr.peak_nits + 0.5f);
+    g_menu_items[kMenuHdrPaperWhite].selected = static_cast<int>(hdr.paper_white_nits + 0.5f);
     for (size_t i = 0; i < g_graphics_saved.size(); ++i) g_graphics_saved[i] = g_menu_items[i].selected.load();
 }
 
@@ -1207,7 +1247,7 @@ static void PreviewCurrentTrophySound() {
 }
 
 static int VideoMenuItemCount() {
-    return g_graphics_from_options.load() ? kMenuSharpness + 1 : kMenuCount;
+    return g_graphics_from_options.load() ? kMenuGraphicsLast + 1 : kMenuCount;
 }
 
 std::string VideoMenuValue(int index, bool pt) {
@@ -1216,6 +1256,13 @@ std::string VideoMenuValue(int index, bool pt) {
         return pt ? "Indisponível" : "Unavailable";
     }
     const auto& item = g_menu_items[index];
+    if (index == kMenuHdrPeak || index == kMenuHdrPaperWhite) {
+        return "< " + std::to_string(item.selected.load()) + " NITS >";
+    }
+    if (index == kMenuHdr && item.selected == 1 && render::GetHdrState() == render::HdrState::kUnsupported) {
+        // ligado, mas o Windows esta em SDR nesta tela (ou o driver nao oferece HDR)
+        return pt ? "< LIGADO (TELA EM SDR) >" : "< ON (DISPLAY IN SDR) >";
+    }
     const std::string option = (index == kMenuGamma || index == kMenuSharpness)
         ? std::to_string(item.selected.load()) + "%" : item.options[item.selected];
     return "< " + option + " >";
@@ -1230,6 +1277,16 @@ static void StepVideoMenuOption(int delta) {
     if (g_menu_selected == kMenuGamma || g_menu_selected == kMenuSharpness) {
         const auto& slider = kImageSliders[(g_menu_selected == kMenuGamma ? kImgGamma : kImgSharpness) - kImgBrightness];
         item.selected = std::clamp(item.selected.load() + delta * slider.step, slider.min_val, slider.max_val);
+        return;
+    }
+    if (g_menu_selected == kMenuHdrPeak) { // passos de 50 nits ate 2000, depois de 250
+        const int value = item.selected.load();
+        const int step = (delta > 0 ? value >= 2000 : value > 2000) ? 250 : 50;
+        item.selected = std::clamp((value + delta * step) / 50 * 50, kHdrPeakMin, kHdrPeakMax);
+        return;
+    }
+    if (g_menu_selected == kMenuHdrPaperWhite) {
+        item.selected = std::clamp((item.selected.load() + delta * 10) / 10 * 10, kHdrWhiteMin, kHdrWhiteMax);
         return;
     }
     const int count = static_cast<int>(item.options.size());
@@ -4127,17 +4184,22 @@ bool DrawNativeGraphicsPage(OverlayCanvas& canvas) {
                         aa[std::clamp(renderer.ActiveAntiAliasing(), 0, 5)];
     text(status, cx, cy - 287 * scale, 29 * scale, selected, 1);
     const char* const labels_pt[] = {"Resolução base", "Resolução alvo", "Escala interna", "Upscaler", "Antisserrilhado",
-        "Profundidade de campo", "Distância da vegetação", "Distância dos objetos", "Modo de tela", "Taxa de quadros", "Contador de FPS", "Gama", "Nitidez"};
+        "Profundidade de campo", "Distância da vegetação", "Distância dos objetos", "Modo de tela", "Taxa de quadros", "Contador de FPS", "Gama", "Nitidez",
+        "HDR", "HDR: brilho máximo", "HDR: branco do papel"};
     const char* const labels_en[] = {"Base resolution", "Target resolution", "Render scale", "Upscaler", "Anti-aliasing",
-        "Depth of field", "Vegetation distance", "Prop distance", "Display mode", "Frame rate", "FPS counter", "Gamma", "Sharpness"};
-    static_assert(std::size(labels_pt) == kMenuSharpness + 1 && std::size(labels_en) == kMenuSharpness + 1);
+        "Depth of field", "Vegetation distance", "Prop distance", "Display mode", "Frame rate", "FPS counter", "Gamma", "Sharpness",
+        "HDR", "HDR peak brightness", "HDR paper white"};
+    static_assert(std::size(labels_pt) == kMenuGraphicsLast + 1 && std::size(labels_en) == kMenuGraphicsLast + 1);
+    // as linhas dividem o espaco entre o status e o rodape (eram 13 linhas de 42; com o HDR, 16)
+    const float row = std::min(42.0f, 535.0f / (kMenuGraphicsLast + 1)) * scale;
+    const float row_text = row * (39.0f / 42.0f);
     float y = cy - 241.0f * scale;
-    for (int i = 0; i <= kMenuSharpness; ++i) {
+    for (int i = 0; i <= kMenuGraphicsLast; ++i) {
         const u32 color = i == g_menu_selected ? selected : yellow;
         const std::string value = VideoMenuValue(i, pt);
-        text(pt ? labels_pt[i] : labels_en[i], left, y, 39.0f * scale, color, 0);
-        text(value, right, y, 39.0f * scale, color, 2);
-        y += 42.0f * scale;
+        text(pt ? labels_pt[i] : labels_en[i], left, y, row_text, color, 0);
+        text(value, right, y, row_text, color, 2);
+        y += row;
     }
     if (g_save_confirm_timer > 0) {
         --g_save_confirm_timer;
@@ -4382,10 +4444,12 @@ void QueueStatsOverlay() {
         constexpr u32 kWhite = 0xFFFFFFFF, kGray = 0xFFA0A0A0, kCyan = 0xFFE0C040;
 
         float scale_ui = client.bottom >= 1400 ? 1.5f : (client.bottom >= 1000 ? 1.0f : 0.75f);
-        scale_ui = std::min(scale_ui, std::min(client.right / 820.0f, client.bottom / 700.0f));
-        float box_w = 780.0f * scale_ui;
         const bool native_graphics = g_graphics_from_options.load();
-        float box_h = (native_graphics ? 560.0f : 668.0f) * scale_ui;
+        // altura pelas linhas: cabecalho (104) + linhas + rodape (~62); com o HDR sao 3 linhas a mais
+        const float box_units = 104.0f + VideoMenuItemCount() * (native_graphics ? 37.0f : 29.0f) + 62.0f;
+        scale_ui = std::min(scale_ui, std::min(client.right / 820.0f, client.bottom / (box_units + 30.0f)));
+        float box_w = 780.0f * scale_ui;
+        float box_h = box_units * scale_ui;
         float box_x0 = (client.right - box_w) / 2.0f;
         float box_y0 = (client.bottom - box_h) / 2.0f;
         float box_x1 = box_x0 + box_w;
