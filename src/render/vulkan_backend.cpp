@@ -1,5 +1,6 @@
 #include "render/vulkan_backend.h"
 #include "render/fsr1_spv.h" // 1.9.1: AMD FidelityFX FSR 1, TAA e entradas dos upscalers (SPIR-V gerado)
+#include "render/hdr_spv.h"  // HDR nativo (tools/shaders/gerar_hdr.py)
 
 #include <algorithm>
 #include <array>
@@ -24,6 +25,7 @@
 #include <vector>
 
 #include <windows.h>
+#include <dxgi1_6.h> // HDR nativo: estado do HDR do Windows e brilho maximo da tela (carregado em tempo de execucao)
 
 #include <io.h> // Fase 70: _commit
 
@@ -54,6 +56,13 @@ std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_validation{false};
 std::atomic<bool> g_validation_abort{true}; // erro de validacao encerra o processo (--vulkan-validation-continue)
 std::atomic<u64> g_validation_errors{0}, g_validation_warnings{0};
+// HDR nativo (menu Graficos / launcher.ini): pedido, niveis e o que o swapchain atual faz (HdrState)
+std::atomic<bool> g_hdr_wanted{false};
+std::atomic<float> g_hdr_peak{1000.0f}, g_hdr_paper_white{200.0f};
+std::atomic<int> g_hdr_state{0};
+std::atomic<float> g_display_peak{0.0f};
+bool g_colorspace_ext = false;                 // VK_EXT_swapchain_colorspace na instancia (sem ela, so SRGB_NONLINEAR)
+PFN_vkSetHdrMetadataEXT g_set_hdr_metadata = nullptr; // VK_EXT_hdr_metadata (opcional)
 
 // ----------------------- funcoes do Vulkan, carregadas da DLL -----------------------
 #define VK_GLOBAL_FUNCTIONS(X) X(vkCreateInstance) X(vkEnumerateInstanceLayerProperties) X(vkEnumerateInstanceExtensionProperties)
@@ -151,6 +160,9 @@ struct State {
 
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkSurfaceFormatKHR format{};
+    // HDR nativo: formato em que a imagem do jogo e as sobreposicoes do port sao desenhadas (pipelines base, FSR 1,
+    // reducao, ajustes de imagem). Igual ao do swapchain no SDR; no HDR, uma imagem B8G8R8A8 intermediaria.
+    VkFormat window_format = VK_FORMAT_B8G8R8A8_UNORM;
     VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
     VkExtent2D extent{};
     std::vector<VkImage> images;
@@ -631,6 +643,18 @@ bool CreateInstance() {
             }
         }
     }
+    if (vk.vkEnumerateInstanceExtensionProperties) { // HDR nativo: espacos de cor HDR10 / scRGB no swapchain
+        u32 count = 0;
+        vk.vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
+        std::vector<VkExtensionProperties> props(count);
+        vk.vkEnumerateInstanceExtensionProperties(nullptr, &count, props.data());
+        g_colorspace_ext = std::any_of(props.begin(), props.end(), [](const VkExtensionProperties& p) {
+            return !std::strcmp(p.extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+        });
+        if (g_colorspace_ext) {
+            add_ext(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+        }
+    }
     VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     info.pApplicationInfo = &app;
     // Camadas de validacao (Vulkan SDK), so quando pedidas e instaladas.
@@ -760,6 +784,7 @@ bool CreateDevice() {
     info.pQueueCreateInfos = &queue;
     // Fase 41: bibliotecas de pipeline + depth clamp dinamico, se o driver tiver
     bool has_pipeline_library = false, has_gpl = false, has_eds3 = false, has_marker = false, has_fault = false, has_budget = false;
+    bool has_hdr_metadata = false;
     std::vector<VkExtensionProperties> available;
     {
         u32 count = 0;
@@ -773,6 +798,7 @@ bool CreateDevice() {
             has_marker |= !std::strcmp(e.extensionName, VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
             has_fault |= !std::strcmp(e.extensionName, VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
             has_budget |= !std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+            has_hdr_metadata |= !std::strcmp(e.extensionName, VK_EXT_HDR_METADATA_EXTENSION_NAME);
         }
     }
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT have_gpl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
@@ -908,6 +934,11 @@ bool CreateDevice() {
         extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
         g.memory_budget = true;
     }
+    if (has_hdr_metadata && g_colorspace_ext) { // HDR nativo: brilho maximo / paper white informados para a tela
+        extensions.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+    } else {
+        has_hdr_metadata = false;
+    }
     const size_t base_ext_count = extensions.size();
     const auto want_clean = want;
     const auto want11_clean = want11;
@@ -977,6 +1008,9 @@ bool CreateDevice() {
     if (has_fault) {
         g.get_fault_info = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(vk.vkGetDeviceProcAddr(g.device, "vkGetDeviceFaultInfoEXT"));
     }
+    g_set_hdr_metadata = has_hdr_metadata
+        ? reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vk.vkGetDeviceProcAddr(g.device, "vkSetHdrMetadataEXT"))
+        : nullptr;
     std::printf("[VULKAN] GPU hang detector: per-draw markers %s, driver fault report %s\n",
                 g.write_marker ? "yes" : "no", g.get_fault_info ? "yes" : "no");
     bool complete = true;
@@ -1013,6 +1047,61 @@ void DestroySwapchainObjects() {
 std::atomic<bool> g_unlocked_present{false}; // 1.9.1: FPS desbloqueado -> MAILBOX se houver, senao FIFO (VSync)
 std::atomic<bool> g_no_vsync{false};         // 1.9.1: --no-vsync -> IMMEDIATE (pode rasgar a imagem)
 
+// HDR nativo: a tela da janela esta com o HDR do Windows ligado, e qual brilho maximo ela informa (EDID)? O DXGI e
+// carregado em tempo de execucao (so para perguntar). *known = false: nao deu para saber (vale o que o driver oferece).
+void QueryDisplayHdr(HWND hwnd, bool* known, bool* enabled, float* peak) {
+    *known = false;
+    *enabled = false;
+    *peak = 0.0f;
+    static const HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
+    const HMONITOR monitor = hwnd ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+    using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
+    const auto create = dxgi ? reinterpret_cast<CreateFactory>(GetProcAddress(dxgi, "CreateDXGIFactory1")) : nullptr;
+    IDXGIFactory1* factory = nullptr;
+    if (!monitor || !create || FAILED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory)))) {
+        return;
+    }
+    IDXGIAdapter1* adapter = nullptr;
+    for (UINT a = 0; !*known && factory->EnumAdapters1(a, &adapter) != DXGI_ERROR_NOT_FOUND; ++a) {
+        IDXGIOutput* output = nullptr;
+        for (UINT o = 0; !*known && adapter->EnumOutputs(o, &output) != DXGI_ERROR_NOT_FOUND; ++o) {
+            IDXGIOutput6* output6 = nullptr;
+            DXGI_OUTPUT_DESC1 desc{};
+            if (SUCCEEDED(output->QueryInterface(__uuidof(IDXGIOutput6), reinterpret_cast<void**>(&output6))) &&
+                SUCCEEDED(output6->GetDesc1(&desc)) && desc.Monitor == monitor) {
+                *known = true;
+                *enabled = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                *peak = desc.MaxLuminance;
+            }
+            if (output6) output6->Release();
+            output->Release();
+        }
+        adapter->Release();
+    }
+    factory->Release();
+}
+
+// HDR nativo: brilho maximo e medio informados para a tela (a tela pode ajustar o proprio mapeamento a eles).
+void UpdateHdrMetadata(bool force) {
+    static float last_peak = -1.0f, last_white = -1.0f;
+    const float peak = g_hdr_peak.load(std::memory_order_relaxed), white = g_hdr_paper_white.load(std::memory_order_relaxed);
+    if (!g_set_hdr_metadata || !g.swapchain || (!force && peak == last_peak && white == last_white)) {
+        return;
+    }
+    last_peak = peak;
+    last_white = white;
+    VkHdrMetadataEXT meta{VK_STRUCTURE_TYPE_HDR_METADATA_EXT};
+    meta.displayPrimaryRed = {0.708f, 0.292f}; // BT.2020
+    meta.displayPrimaryGreen = {0.170f, 0.797f};
+    meta.displayPrimaryBlue = {0.131f, 0.046f};
+    meta.whitePoint = {0.3127f, 0.3290f};
+    meta.maxLuminance = peak;
+    meta.minLuminance = 0.0f;
+    meta.maxContentLightLevel = peak;
+    meta.maxFrameAverageLightLevel = white;
+    g_set_hdr_metadata(g.device, 1, &g.swapchain, &meta);
+}
+
 bool CreateSwapchain() {
     VkSurfaceCapabilitiesKHR caps;
     VkResult result = vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.physical, g.surface, &caps);
@@ -1048,6 +1137,47 @@ bool CreateSwapchain() {
             g.format = candidate;
         }
     }
+    g.window_format = g.format.format;
+    // HDR nativo: HDR10 (PQ, BT.2020, 10 bits) de preferencia; scRGB (FP16 linear) se for o que o driver oferece.
+    // LD_HDR_FORMAT=scrgb forca o scRGB (teste).
+    HdrState hdr_state = HdrState::kOff;
+    if (g_hdr_wanted.load(std::memory_order_relaxed)) {
+        bool known = false, screen_hdr = false;
+        float display_peak = 0.0f;
+        QueryDisplayHdr(g.hwnd, &known, &screen_hdr, &display_peak);
+        g_display_peak.store(display_peak, std::memory_order_relaxed);
+        const char* force = std::getenv("LD_HDR_FORMAT");
+        const bool want_scrgb = force && !std::strcmp(force, "scrgb");
+        const VkSurfaceFormatKHR* hdr10 = nullptr;
+        const VkSurfaceFormatKHR* scrgb = nullptr;
+        for (const VkSurfaceFormatKHR& candidate : formats) {
+            if (!hdr10 && !want_scrgb && candidate.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
+                (candidate.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || candidate.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32)) {
+                hdr10 = &candidate;
+            }
+            if (!scrgb && candidate.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT && candidate.format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+                scrgb = &candidate;
+            }
+        }
+        if ((hdr10 || scrgb) && (!known || screen_hdr)) {
+            g.format = hdr10 ? *hdr10 : *scrgb;
+            g.window_format = VK_FORMAT_B8G8R8A8_UNORM;
+            hdr_state = hdr10 ? HdrState::kHdr10 : HdrState::kScRgb;
+        } else {
+            hdr_state = HdrState::kUnsupported;
+        }
+        static int logged_state = -1;
+        if (logged_state != static_cast<int>(hdr_state)) {
+            logged_state = static_cast<int>(hdr_state);
+            std::printf("[HDR] %s | Windows HDR on this display: %s | display peak %.0f nits | levels: peak %.0f nits, paper white %.0f nits\n",
+                        hdr_state == HdrState::kHdr10 ? "output HDR10 (PQ, BT.2020)" : hdr_state == HdrState::kScRgb ? "output scRGB (FP16)"
+                        : !g_colorspace_ext ? "not available: the Vulkan driver has no VK_EXT_swapchain_colorspace (SDR)"
+                        : (hdr10 || scrgb) ? "not available: turn on \"Use HDR\" in Windows display settings (SDR)"
+                                           : "not available: the driver offers no HDR format for this display (SDR)",
+                        known ? (screen_hdr ? "on" : "off") : "unknown", display_peak, g_hdr_peak.load(), g_hdr_paper_white.load());
+        }
+    }
+    g_hdr_state.store(static_cast<int>(hdr_state), std::memory_order_relaxed);
     g.present_mode = VK_PRESENT_MODE_FIFO_KHR; // sempre disponivel; apresentacao no VSync
     {
         // 1.9.1: FPS desbloqueado sem o teto do VSync: MAILBOX (sem tearing) ou IMMEDIATE. LD_PRESENT=fifo|mailbox|immediate
@@ -1096,6 +1226,9 @@ bool CreateSwapchain() {
     }
     g.swapchain = swapchain;
     g.extent = extent;
+    if (hdr_state == HdrState::kHdr10 || hdr_state == HdrState::kScRgb) {
+        UpdateHdrMetadata(true);
+    }
 
     // Os pipelines base dependem do formato do swapchain: recria junto. Os do jogo desenham nos
     // alvos de render e nao dependem da janela.
@@ -2595,7 +2728,7 @@ VkPipeline GetPipeline(const DrawCall& draw) {
     info.layout = g.pipeline_layout;
     VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     rendering.colorAttachmentCount = 1;
-    rendering.pColorAttachmentFormats = &g.format.format;
+    rendering.pColorAttachmentFormats = &g.window_format;
     info.pNext = &rendering;
     VkPipeline pipeline = VK_NULL_HANDLE;
     const VkResult result = CreateGraphicsPipeline(&info, &pipeline);
@@ -4599,12 +4732,12 @@ bool EnsureFsr() {
         }
         std::printf("[FSR] AMD FidelityFX FSR 1: %s\n", g_fsr.ok ? "ready" : "FAILED (bilinear instead)");
     }
-    if (g_fsr.ok && g_fsr.rcas_format != g.format.format) {
+    if (g_fsr.ok && g_fsr.rcas_format != g.window_format) {
         if (g_fsr.rcas) {
             vk.vkDestroyPipeline(g.device, g_fsr.rcas, nullptr);
         }
-        g_fsr.rcas = FsrPipeline(g_fsr.rcas_fs, g.format.format);
-        g_fsr.rcas_format = g.format.format;
+        g_fsr.rcas = FsrPipeline(g_fsr.rcas_fs, g.window_format);
+        g_fsr.rcas_format = g.window_format;
         g_fsr.ok = g_fsr.rcas != VK_NULL_HANDLE;
     }
     return g_fsr.ok;
@@ -6133,12 +6266,12 @@ bool EnsureDown() {
     if (!g_down.fs || !g_down.set) {
         return false;
     }
-    if (g_down.format != g.format.format) {
+    if (g_down.format != g.window_format) {
         if (g_down.pipeline) {
             vk.vkDestroyPipeline(g.device, g_down.pipeline, nullptr);
         }
-        g_down.pipeline = FsrPipeline(g_down.fs, g.format.format);
-        g_down.format = g.format.format;
+        g_down.pipeline = FsrPipeline(g_down.fs, g.window_format);
+        g_down.format = g.window_format;
     }
     return g_down.pipeline != VK_NULL_HANDLE;
 }
@@ -6272,12 +6405,12 @@ bool EnsureColorGrade() {
     if (!g_grade.ok) {
         return false;
     }
-    if (g_grade.format != g.format.format) {
+    if (g_grade.format != g.window_format) {
         if (g_grade.pipeline) {
             vk.vkDestroyPipeline(g.device, g_grade.pipeline, nullptr);
         }
-        g_grade.pipeline = FsrPipeline(g_grade.fs, g.format.format, g_grade.vert, g_grade.layout);
-        g_grade.format = g.format.format;
+        g_grade.pipeline = FsrPipeline(g_grade.fs, g.window_format, g_grade.vert, g_grade.layout);
+        g_grade.format = g.window_format;
         g_grade.ok = g_grade.pipeline != VK_NULL_HANDLE;
     }
     return g_grade.ok;
@@ -6341,10 +6474,330 @@ void ResetDynamicPipelineState() {
     vk.vkCmdSetStencilTestEnable(g.command, VK_FALSE);
 }
 
+// ---- HDR nativo: a cena HDR do jogo devolve os realces na saida HDR10 / scRGB (shaders hdr_*.frag) ----
+// No jogo, a cena e desenhada num alvo RGBA16F (luz linear), o tonemap a comprime num alvo RGBA8, alguns passes de tela
+// cheia (profundidade de campo, AA) seguem nele e so depois vem a interface (HUD, textos, menus). O quadro e acompanhado
+// no DrawFrame: o draw que le um alvo HDR do tamanho da tela e grava num RGBA8 do mesmo tamanho e o tonemap; o primeiro
+// draw depois dele que nao e um passe de tela cheia (3 vertices, so alvos como textura) comeca a interface, e o alvo
+// e copiado ali (a imagem SDR sem interface). Na apresentacao: escala cena -> SDR (hdr_exposure + hdr_reduce),
+// acrescimo por pixel (hdr_delta) e a saida (hdr_output), com a interface e as sobreposicoes do port no paper white.
+struct HdrPush {
+    float v[16];
+};
+static_assert(sizeof(HdrPush) == 64);
+constexpr u32 kHdrGridW = 32, kHdrGridH = 18;
+constexpr u32 kHdrBindings = 5; // imagens por set (todas as passagens usam o mesmo layout; as que sobram ficam sem uso)
+
+struct HdrPassState {
+    bool tried = false, ok = false;
+    VkShaderModule vert = VK_NULL_HANDLE, exposure_fs = VK_NULL_HANDLE, reduce_fs = VK_NULL_HANDLE, delta_fs = VK_NULL_HANDLE,
+                   output_fs = VK_NULL_HANDLE;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorSet sets[4]{}; // grade, reducao, acrescimo, saida
+    VkPipeline exposure = VK_NULL_HANDLE, reduce = VK_NULL_HANDLE, delta = VK_NULL_HANDLE, output = VK_NULL_HANDLE;
+    VkFormat output_format = VK_FORMAT_UNDEFINED;
+    OwnImage sdr;      // o alvo SDR do jogo logo antes da interface (copia, RGBA8)
+    OwnImage ui;       // a imagem com a interface logo antes da distorcao final da tela (copia, RGBA8)
+    OwnImage prewarp;  // a imagem que entrou na malha de distorcao, quando ela vem antes da interface (copia, RGBA8)
+    OwnImage stats;    // grade kHdrGridW x kHdrGridH (RGBA16F)
+    OwnImage scale[2]; // 1x1 (RGBA16F): a do quadro anterior e a deste
+    u32 scale_index = 0;
+    OwnImage gain;     // acrescimo HDR, resolucao de render (RGBA16F)
+    OwnImage window;   // imagem do jogo na janela, SDR (B8G8R8A8)
+    OwnImage overlay;  // sobreposicoes do port (B8G8R8A8, alfa pre-multiplicado)
+    std::chrono::steady_clock::time_point last_reduce{};
+} g_hdrp;
+
+// O que o DrawFrame achou no quadro que esta gravando.
+struct HdrFrame {
+    State::RenderTarget* scene = nullptr;      // cena HDR lida pelo tonemap
+    State::RenderTarget* tonemapped = nullptr; // alvo SDR gravado pelo tonemap
+    bool snapshot = false;                     // g_hdrp.sdr tem a imagem antes da interface deste quadro
+    bool scene_overwritten = false;            // algo gravou na cena depois do tonemap (nao serve mais)
+    bool ui_started = false;                   // houve interface depois do tonemap (sem ela, a imagem final ja e a sem interface)
+    bool ui_copy = false;                      // g_hdrp.ui tem a imagem com interface antes da distorcao da tela
+    bool prewarp_copy = false;                 // g_hdrp.prewarp tem a imagem antes da distorcao (sem interface)
+} g_hdr_frame;
+
+// Depois da interface, o jogo ainda passa a tela inteira por uma malha de 16x16 quads (distorcao de tela: portais,
+// ondulacoes; parada, e a identidade). Comparar a imagem final com a sem interface marcaria a tela toda como interface
+// nos quadros em que a malha mexe; a comparacao usa a imagem que entra nela.
+constexpr u64 kHdrScreenWarpPair = 0x6ce1c53845654d05ull;
+
+bool HdrOutputActive() {
+    const int state = g_hdr_state.load(std::memory_order_relaxed);
+    return state == static_cast<int>(HdrState::kHdr10) || state == static_cast<int>(HdrState::kScRgb);
+}
+
+bool EnsureHdrPasses() {
+    if (!g_hdrp.tried) {
+        g_hdrp.tried = true;
+        g_hdrp.vert = FsrModule(kFullscreenVert, sizeof(kFullscreenVert));
+        g_hdrp.exposure_fs = FsrModule(kHdrExposureFrag, sizeof(kHdrExposureFrag));
+        g_hdrp.reduce_fs = FsrModule(kHdrReduceFrag, sizeof(kHdrReduceFrag));
+        g_hdrp.delta_fs = FsrModule(kHdrDeltaFrag, sizeof(kHdrDeltaFrag));
+        g_hdrp.output_fs = FsrModule(kHdrOutputFrag, sizeof(kHdrOutputFrag));
+        VkDescriptorSetLayoutBinding bindings[kHdrBindings]{};
+        for (u32 i = 0; i < kHdrBindings; ++i) {
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        }
+        VkDescriptorSetLayoutCreateInfo set_layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        set_layout.bindingCount = kHdrBindings;
+        set_layout.pBindings = bindings;
+        VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * kHdrBindings};
+        VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pool.maxSets = 4;
+        pool.poolSizeCount = 1;
+        pool.pPoolSizes = &pool_size;
+        VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(HdrPush)};
+        bool ok = g_hdrp.vert && g_hdrp.exposure_fs && g_hdrp.reduce_fs && g_hdrp.delta_fs && g_hdrp.output_fs &&
+                  vk.vkCreateDescriptorSetLayout(g.device, &set_layout, nullptr, &g_hdrp.set_layout) == VK_SUCCESS &&
+                  vk.vkCreateDescriptorPool(g.device, &pool, nullptr, &g_hdrp.pool) == VK_SUCCESS;
+        if (ok) {
+            VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            layout.setLayoutCount = 1;
+            layout.pSetLayouts = &g_hdrp.set_layout;
+            layout.pushConstantRangeCount = 1;
+            layout.pPushConstantRanges = &range;
+            const VkDescriptorSetLayout layouts[4] = {g_hdrp.set_layout, g_hdrp.set_layout, g_hdrp.set_layout, g_hdrp.set_layout};
+            VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            allocate.descriptorPool = g_hdrp.pool;
+            allocate.descriptorSetCount = 4;
+            allocate.pSetLayouts = layouts;
+            ok = vk.vkCreatePipelineLayout(g.device, &layout, nullptr, &g_hdrp.layout) == VK_SUCCESS &&
+                 vk.vkAllocateDescriptorSets(g.device, &allocate, g_hdrp.sets) == VK_SUCCESS;
+        }
+        if (ok) {
+            g_hdrp.exposure = FsrPipeline(g_hdrp.exposure_fs, VK_FORMAT_R16G16B16A16_SFLOAT, g_hdrp.vert, g_hdrp.layout);
+            g_hdrp.reduce = FsrPipeline(g_hdrp.reduce_fs, VK_FORMAT_R16G16B16A16_SFLOAT, g_hdrp.vert, g_hdrp.layout);
+            g_hdrp.delta = FsrPipeline(g_hdrp.delta_fs, VK_FORMAT_R16G16B16A16_SFLOAT, g_hdrp.vert, g_hdrp.layout);
+            ok = g_hdrp.exposure && g_hdrp.reduce && g_hdrp.delta;
+        }
+        g_hdrp.ok = ok;
+        std::printf("[HDR] passes: %s\n", ok ? "ready" : "FAILED (SDR image on the HDR output)");
+    }
+    if (g_hdrp.ok && g_hdrp.output_format != g.format.format) {
+        if (g_hdrp.output) {
+            vk.vkDestroyPipeline(g.device, g_hdrp.output, nullptr);
+        }
+        g_hdrp.output = FsrPipeline(g_hdrp.output_fs, g.format.format, g_hdrp.vert, g_hdrp.layout);
+        g_hdrp.output_format = g.format.format;
+    }
+    return g_hdrp.ok && g_hdrp.output;
+}
+
+void HdrBind(VkDescriptorSet set, std::initializer_list<VkImageView> views) {
+    VkDescriptorImageInfo infos[kHdrBindings]{};
+    VkWriteDescriptorSet writes[kHdrBindings]{};
+    u32 count = 0;
+    for (VkImageView view : views) {
+        if (count == kHdrBindings) {
+            break;
+        }
+        infos[count] = {g.sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        writes[count] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[count].dstSet = set;
+        writes[count].dstBinding = count;
+        writes[count].descriptorCount = 1;
+        writes[count].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[count].pImageInfo = &infos[count];
+        ++count;
+    }
+    vk.vkUpdateDescriptorSets(g.device, count, writes, 0, nullptr);
+}
+
+// Um triangulo de tela cheia de `pipeline` em `target` (w x h), com o set e as constantes dados.
+void HdrRun(VkPipeline pipeline, VkDescriptorSet set, VkImageView target, u32 width, u32 height, const HdrPush& push) {
+    VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    color.imageView = target;
+    color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    rendering.renderArea = {{0, 0}, {width, height}};
+    rendering.layerCount = 1;
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachments = &color;
+    vk.vkCmdBeginRendering(g.command, &rendering);
+    ResetDynamicPipelineState();
+    const VkViewport viewport{0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height), 0.0f, 1.0f};
+    const VkRect2D scissor{{0, 0}, {width, height}};
+    vk.vkCmdBindPipeline(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    vk.vkCmdSetViewport(g.command, 0, 1, &viewport);
+    vk.vkCmdSetScissor(g.command, 0, 1, &scissor);
+    vk.vkCmdPushConstants(g.command, g_hdrp.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+    vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, g_hdrp.layout, 0, 1, &set, 0, nullptr);
+    vk.vkCmdDraw(g.command, 3, 1, 0, 0);
+    vk.vkCmdEndRendering(g.command);
+}
+
+// Copia o alvo SDR do jogo (antes do primeiro draw da interface). Fora de um passe.
+bool HdrSnapshotSdr(State::RenderTarget* target, OwnImage& copy) {
+    if (!EnsureOwnImage(copy, target->width, target->height, VK_FORMAT_R8G8B8A8_UNORM,
+                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+        return false;
+    }
+    TransitionTarget(target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    copy.layout = VK_IMAGE_LAYOUT_UNDEFINED; // o conteudo antigo nao interessa
+    MoveOwnImage(copy, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageCopy region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {target->width, target->height, 1};
+    vk.vkCmdCopyImage(g.command, target->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, copy.image,
+                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    MoveOwnImage(copy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return true;
+}
+
+// Na apresentacao (fora de passes, `shown` ja em SHADER_READ_ONLY): grade, escala e acrescimo. false = quadro sem cena
+// HDR reconhecida (telas de carregamento, pausa, videos): a saida fica so com a imagem SDR no paper white.
+bool HdrPrepare(State::RenderTarget* shown) {
+    HdrFrame& frame = g_hdr_frame;
+    if (!shown || !frame.scene || (frame.ui_started && !frame.snapshot) || frame.scene_overwritten ||
+        frame.scene->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        return false;
+    }
+    const u32 width = shown->width, height = shown->height;
+    if ((frame.snapshot && (g_hdrp.sdr.width != width || g_hdrp.sdr.height != height)) || frame.scene->width != width ||
+        frame.scene->height != height) {
+        return false;
+    }
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (!EnsureOwnImage(g_hdrp.stats, kHdrGridW, kHdrGridH, VK_FORMAT_R16G16B16A16_SFLOAT, usage) ||
+        !EnsureOwnImage(g_hdrp.gain, width, height, VK_FORMAT_R16G16B16A16_SFLOAT, usage)) {
+        return false;
+    }
+    for (OwnImage& scale : g_hdrp.scale) {
+        if (scale.image) {
+            continue;
+        }
+        if (!EnsureOwnImage(scale, 1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            return false;
+        }
+        MoveOwnImage(scale, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL); // comeca "sem escala" (ja vale = 0)
+        const VkClearColorValue zero{};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vk.vkCmdClearColorImage(g.command, scale.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+    }
+    TransitionTarget(frame.scene, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    const VkImageView shown_view = shown->raw_view ? shown->raw_view : shown->view;
+    const VkImageView final_view = frame.ui_copy ? g_hdrp.ui.view : shown_view;
+    const VkImageView sdr_view = frame.snapshot ? g_hdrp.sdr.view : final_view;
+    // a malha de distorcao do jogo: antes da interface, a imagem que entrou nela x a SDR; depois, a com interface que
+    // entrou x a final. Sem ela, a SDR x ela mesma (parada).
+    const bool warp_after_ui = frame.ui_copy;
+    const VkImageView warp_before = warp_after_ui ? g_hdrp.ui.view : frame.prewarp_copy ? g_hdrp.prewarp.view : sdr_view;
+    const VkImageView warp_after = warp_after_ui ? shown_view : sdr_view;
+
+    // 1. grade: log2(SDR / cena) nos tons medios
+    HdrPush push{};
+    push.v[0] = static_cast<float>(width);
+    push.v[1] = static_cast<float>(height);
+    push.v[2] = static_cast<float>(kHdrGridW);
+    push.v[3] = static_cast<float>(kHdrGridH);
+    push.v[4] = 0.03f; // tons medios (luma linear do SDR): longe do preto e antes do joelho do tonemap
+    push.v[5] = 0.45f;
+    g_hdrp.stats.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    MoveOwnImage(g_hdrp.stats, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    HdrBind(g_hdrp.sets[0], {sdr_view, frame.scene->view, warp_before, warp_after});
+    HdrRun(g_hdrp.exposure, g_hdrp.sets[0], g_hdrp.stats.view, kHdrGridW, kHdrGridH, push);
+    MoveOwnImage(g_hdrp.stats, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    // 2. reducao 1x1, suavizada no tempo (constante de ~0,25 s, igual em 30 ou 240 FPS)
+    const auto now = std::chrono::steady_clock::now();
+    const double dt = g_hdrp.last_reduce.time_since_epoch().count()
+        ? std::clamp(std::chrono::duration<double>(now - g_hdrp.last_reduce).count(), 0.0, 0.5) : 0.5;
+    g_hdrp.last_reduce = now;
+    OwnImage& previous = g_hdrp.scale[g_hdrp.scale_index];
+    OwnImage& current = g_hdrp.scale[g_hdrp.scale_index ^ 1];
+    MoveOwnImage(previous, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    current.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    MoveOwnImage(current, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    push = {};
+    push.v[0] = static_cast<float>(kHdrGridW);
+    push.v[1] = static_cast<float>(kHdrGridH);
+    push.v[2] = static_cast<float>(1.0 - std::exp(-dt / 0.25));
+    push.v[3] = 2.0f; // pontos validos minimos (em fracoes de celula: ~128 pontos)
+    push.v[4] = 0.03f; // diferenca media (gama) de um bloco parado da malha de distorcao
+    push.v[5] = 0.6f;  // fracao de blocos parados para a cena corresponder (as faixas de cinema ocupam ~25%)
+    HdrBind(g_hdrp.sets[1], {g_hdrp.stats.view, previous.view});
+    HdrRun(g_hdrp.reduce, g_hdrp.sets[1], current.view, 1, 1, push);
+    MoveOwnImage(current, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    g_hdrp.scale_index ^= 1;
+
+    // 3. acrescimo por pixel
+    const float paper_white = std::clamp(g_hdr_paper_white.load(std::memory_order_relaxed), 80.0f, 500.0f);
+    const float peak = std::clamp(g_hdr_peak.load(std::memory_order_relaxed), 400.0f, 10000.0f);
+    push = {};
+    push.v[0] = 0.35f; // realce: o maior canal SDR (linear) a partir do qual o pixel comeca a ganhar brilho...
+    push.v[1] = 0.95f; // ... e onde ganha tudo
+    push.v[2] = 0.60f; // quanto da cor da cena volta nos realces fortes (luz saturada que o tonemap lavou de branco)
+    push.v[4] = 1.5f;  // contraste local (pixel / entorno) a partir do qual o realce e uma fonte de luz...
+    push.v[5] = 4.0f;  // ... e onde e uma por inteiro
+    push.v[6] = 0.12f; // fracao do ganho que uma area clara grande (parede branca, ceu) recebe
+    push.v[8] = 0.012f; // diferenca (gama) entre a imagem final e a sem interface: a partir daqui o pixel e interface...
+    push.v[9] = 0.050f; // ... e daqui em diante, interface opaca
+    push.v[10] = std::max(1.0f, peak / paper_white); // ganho maximo: o branco de uma luz vai ao brilho maximo
+    push.v[11] = warp_after_ui ? 1.0f : 0.0f;
+    push.v[12] = static_cast<float>(width);
+    push.v[13] = static_cast<float>(height);
+    g_hdrp.gain.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    MoveOwnImage(g_hdrp.gain, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    HdrBind(g_hdrp.sets[2], {final_view, sdr_view, frame.scene->view, current.view, g_hdrp.stats.view});
+    HdrRun(g_hdrp.delta, g_hdrp.sets[2], g_hdrp.gain.view, width, height, push);
+    MoveOwnImage(g_hdrp.gain, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    return true;
+}
+
+// Saida no swapchain (imagem `image_index`, deixada em COLOR_ATTACHMENT_OPTIMAL). window e overlay em SHADER_READ_ONLY.
+void HdrOutput(u32 image_index, bool delta, float x, float y, float w, float h) {
+    static const int debug = std::getenv("LD_HDR_DEBUG") ? std::atoi(std::getenv("LD_HDR_DEBUG")) : 0;
+    const float paper_white = std::clamp(g_hdr_paper_white.load(std::memory_order_relaxed), 80.0f, 500.0f);
+    const float peak = std::clamp(g_hdr_peak.load(std::memory_order_relaxed), 400.0f, 10000.0f);
+    UpdateHdrMetadata(false);
+    Transition(g.command, g.images[image_index], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    HdrPush push{};
+    push.v[0] = x;
+    push.v[1] = y;
+    push.v[2] = std::max(1.0f, w);
+    push.v[3] = std::max(1.0f, h);
+    push.v[4] = paper_white;
+    push.v[5] = peak;
+    // joelho da curva: o SDR (ate o paper white) nunca e comprimido; acima, linear ate 60% do maximo e depois suave
+    push.v[6] = std::min(std::max(paper_white, 0.6f * peak), peak);
+    push.v[7] = g.format.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? 1.0f : 0.0f;
+    push.v[8] = delta ? 1.0f : 0.0f;
+    push.v[9] = static_cast<float>(debug);
+    HdrBind(g_hdrp.sets[3], {g_hdrp.window.view, g_hdrp.overlay.view, delta ? g_hdrp.gain.view : g_hdrp.window.view});
+    HdrRun(g_hdrp.output, g_hdrp.sets[3], g.views[image_index], g.extent.width, g.extent.height, push);
+}
+
+void DestroyHdrPasses() {
+    for (OwnImage* image : {&g_hdrp.sdr, &g_hdrp.ui, &g_hdrp.prewarp, &g_hdrp.stats, &g_hdrp.scale[0], &g_hdrp.scale[1], &g_hdrp.gain, &g_hdrp.window, &g_hdrp.overlay}) {
+        DestroyOwnImage(*image);
+    }
+    for (VkPipeline pipeline : {g_hdrp.exposure, g_hdrp.reduce, g_hdrp.delta, g_hdrp.output}) {
+        if (pipeline) vk.vkDestroyPipeline(g.device, pipeline, nullptr);
+    }
+    for (VkShaderModule module : {g_hdrp.vert, g_hdrp.exposure_fs, g_hdrp.reduce_fs, g_hdrp.delta_fs, g_hdrp.output_fs}) {
+        if (module) vk.vkDestroyShaderModule(g.device, module, nullptr);
+    }
+    if (g_hdrp.layout) vk.vkDestroyPipelineLayout(g.device, g_hdrp.layout, nullptr);
+    if (g_hdrp.pool) vk.vkDestroyDescriptorPool(g.device, g_hdrp.pool, nullptr);
+    if (g_hdrp.set_layout) vk.vkDestroyDescriptorSetLayout(g.device, g_hdrp.set_layout, nullptr);
+    g_hdrp = HdrPassState{};
+    g_hdr_frame = HdrFrame{};
+}
+
 void DestroyPostPipelines() {
     if (!g.device) {
         return;
     }
+    DestroyHdrPasses();
     DestroyOwnImage(g_grade.rt);
     DestroyOwnImage(g_spatial_output);
     g_spatial_present_set = VK_NULL_HANDLE;
@@ -6637,6 +7090,13 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
             : 0;
     u32 scene_depth_draws = 0;
     bool scene_depth_saved = false;
+    // HDR nativo: acha o tonemap e o inicio da interface (ver HdrFrame)
+    g_hdr_frame = HdrFrame{};
+    const bool hdr_track = HdrOutputActive() && EnsureHdrPasses();
+    bool hdr_ui_started = false;
+    // DIAGNOSTICO (LD_HDR_LOG=<n>): a cada n quadros, os draws depois do tonemap
+    static const u32 hdr_log_every = std::getenv("LD_HDR_LOG") ? std::atoi(std::getenv("LD_HDR_LOG")) : 0;
+    const bool hdr_log = hdr_track && hdr_log_every && g.frame_serial % hdr_log_every == 0;
     for (const State::QueuedGame& draw : g.queue_game) {
         record_depth_dumps(queue_index);
         const bool count_samples = next_dump < g.queued_depth_dumps.size() && draw.count_depth_samples;
@@ -6698,6 +7158,68 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
             ++g.feedback_skipped;
             unmeasured += count_samples;
             continue;
+        }
+        if (hdr_log && g_hdr_frame.tonemapped && draw.color_count) {
+            std::printf("[HDR-LOG] %u pair %016llx n %u img %u rt %llx %ux%u fmt %d%s\n", queue_index, static_cast<unsigned long long>(draw.pair_key),
+                        draw.count, draw.image_count, static_cast<unsigned long long>(draw.colors[0]->address), draw.colors[0]->width,
+                        draw.colors[0]->height, static_cast<int>(draw.colors[0]->format), hdr_ui_started ? " ui" : "");
+            for (u32 i = 0; i < draw.image_count; ++i) {
+                if (draw.images[i].target) std::printf("[HDR-LOG]     T%u %llx\n", draw.images[i].binding, static_cast<unsigned long long>(draw.images[i].target->address));
+            }
+        }
+        if (hdr_track && draw.color_count && !hdr_ui_started) {
+            HdrFrame& hdr = g_hdr_frame;
+            State::RenderTarget* out = draw.colors[0];
+            const bool screen_ldr = out->format == VK_FORMAT_R8G8B8A8_UNORM && out->width >= 640 && out->height >= 360;
+            if (!hdr.tonemapped) {
+                // tonemap: grava num RGBA8 do tamanho da tela lendo a cena HDR do mesmo tamanho
+                for (u32 i = 0; screen_ldr && i < draw.image_count && !hdr.tonemapped; ++i) {
+                    State::RenderTarget* sampled = draw.images[i].target;
+                    if (sampled && !sampled->depth && sampled->width == out->width && sampled->height == out->height &&
+                        (sampled->format == VK_FORMAT_R16G16B16A16_SFLOAT || sampled->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32)) {
+                        hdr.scene = sampled;
+                        hdr.tonemapped = out;
+                    }
+                }
+            } else {
+                for (u32 k = 0; k < draw.color_count; ++k) {
+                    hdr.scene_overwritten |= draw.colors[k] == hdr.scene;
+                }
+                // passes de tela cheia depois do tonemap (profundidade de campo, AA, copias): poucos vertices e so
+                // alvos como textura. O primeiro draw que nao e um deles, num alvo SDR do tamanho da tela, e interface.
+                bool post = draw.count <= 6 && draw.image_count > 0;
+                for (u32 i = 0; post && i < draw.image_count; ++i) {
+                    post = draw.images[i].target != nullptr;
+                }
+                if (draw.pair_key == kHdrScreenWarpPair) { // a malha de distorcao (sem interface antes dela)
+                    post = true;
+                    State::RenderTarget* source = draw.image_count ? draw.images[0].target : nullptr;
+                    if (source && source != out && source->format == VK_FORMAT_R8G8B8A8_UNORM && source->width == out->width &&
+                        source->height == out->height && source->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                        end_pass();
+                        hdr.prewarp_copy = HdrSnapshotSdr(source, g_hdrp.prewarp);
+                    }
+                }
+                if (!post && screen_ldr && out->width == hdr.tonemapped->width && out->height == hdr.tonemapped->height) {
+                    hdr_ui_started = true;
+                    hdr.ui_started = true;
+                    if (out->layout != VK_IMAGE_LAYOUT_UNDEFINED && !hdr.scene_overwritten) {
+                        end_pass();
+                        hdr.snapshot = HdrSnapshotSdr(out, g_hdrp.sdr);
+                    }
+                }
+            }
+        } else if (hdr_track && g_hdr_frame.scene && draw.color_count) {
+            for (u32 k = 0; k < draw.color_count; ++k) {
+                g_hdr_frame.scene_overwritten |= draw.colors[k] == g_hdr_frame.scene;
+            }
+            State::RenderTarget* source = draw.image_count ? draw.images[0].target : nullptr;
+            if (draw.pair_key == kHdrScreenWarpPair && g_hdr_frame.snapshot && source && source != draw.colors[0] &&
+                source->format == VK_FORMAT_R8G8B8A8_UNORM && source->width == g_hdrp.sdr.width && source->height == g_hdrp.sdr.height &&
+                source->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                end_pass();
+                g_hdr_frame.ui_copy = HdrSnapshotSdr(source, g_hdrp.ui);
+            }
         }
         // Fase 32: tira a copia do alvo antes do draw que o amostra e grava nele ao mesmo tempo.
         for (u32 i = 0; i < draw.image_count; ++i) {
@@ -7260,10 +7782,22 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         g_active_aa.store(ffx && native_ffx ? (g_ffx.actual_major == 4 ? 3 : 2) : xess && native_xess ? 4 :
                           taa ? 1 : spatial_aa && grade ? 5 : 0, std::memory_order_relaxed);
     }
-    Transition(g.command, g.images[image_index], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    // HDR nativo: a imagem do jogo vai para uma imagem SDR intermediaria do tamanho da janela, as sobreposicoes do port
+    // para outra (transparente), e hdr_output.frag junta as duas com o acrescimo HDR no swapchain.
+    const VkImageUsageFlags hdr_usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    const bool hdr_out = HdrOutputActive() && EnsureHdrPasses() &&
+                         EnsureOwnImage(g_hdrp.window, g.extent.width, g.extent.height, VK_FORMAT_B8G8R8A8_UNORM, hdr_usage) &&
+                         EnsureOwnImage(g_hdrp.overlay, g.extent.width, g.extent.height, VK_FORMAT_B8G8R8A8_UNORM, hdr_usage);
+    const bool hdr_delta = hdr_out && present_pipeline && HdrPrepare(shown);
+    if (hdr_out) {
+        g_hdrp.window.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        MoveOwnImage(g_hdrp.window, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    } else {
+        Transition(g.command, g.images[image_index], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    }
     VkRenderingAttachmentInfo window{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    window.imageView = g.views[image_index];
+    window.imageView = hdr_out ? g_hdrp.window.view : g.views[image_index];
     window.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     window.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     window.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -7307,6 +7841,18 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         vk.vkCmdDrawIndexed(g.command, 6, 1, 0, 0, 0);
     }
     bound = grade ? g_grade.pipeline : fsr ? g_fsr.rcas : down ? g_down.pipeline : present_pipeline;
+    if (hdr_out) {
+        vk.vkCmdEndRendering(g.command);
+        MoveOwnImage(g_hdrp.window, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        g_hdrp.overlay.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        MoveOwnImage(g_hdrp.overlay, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        window.imageView = g_hdrp.overlay.view;
+        window.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        window.clearValue.color = {{0.0f, 0.0f, 0.0f, 0.0f}}; // transparente: o blend do pipeline base deixa alfa pre-multiplicado
+        vk.vkCmdBeginRendering(g.command, &rendering);
+        ResetDynamicPipelineState();
+        bound = VK_NULL_HANDLE;
+    }
     for (const State::Queued& draw : g.queue_draws) {
         if (draw.pipeline != bound) {
             vk.vkCmdBindPipeline(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.pipeline);
@@ -7330,8 +7876,18 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         vk.vkCmdDrawIndexed(g.command, draw.index_count, 1, 0, 0, 0);
     }
     vk.vkCmdEndRendering(g.command);
+    if (hdr_out) {
+        MoveOwnImage(g_hdrp.overlay, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        HdrOutput(image_index, hdr_delta, out_x, out_y, out_w, out_h);
+    }
     TailMarker(3);
-    if (grab_window) { // DIAGNOSTICO: o que vai para a tela (BGRA)
+    if (grab_window && hdr_out && hdr_delta && g_hdr_frame.scene->format == VK_FORMAT_R16G16B16A16_SFLOAT) {
+        // DIAGNOSTICO: no HDR, a cena HDR do jogo (RGBA16F, antes do tonemap), para calibrar a escala
+        GrabImage(1, g_hdr_frame.scene->image, g_hdr_frame.scene->width, g_hdr_frame.scene->height, g_hdr_frame.scene->format,
+                  g_hdr_frame.scene->layout);
+    } else if (grab_window && hdr_out) { // DIAGNOSTICO: no HDR, a imagem SDR da janela (antes do acrescimo)
+        GrabImage(1, g_hdrp.window.image, g.extent.width, g.extent.height, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    } else if (grab_window) { // DIAGNOSTICO: o que vai para a tela (BGRA)
         GrabImage(1, g.images[image_index], g.extent.width, g.extent.height, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     }
     Transition(g.command, g.images[image_index], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -8662,7 +9218,8 @@ std::string VulkanRenderer::Describe() const {
                   g.properties.deviceName, g.properties.deviceType <= 4 ? kTypes[g.properties.deviceType] : "?",
                   VK_API_VERSION_MAJOR(g.properties.apiVersion), VK_API_VERSION_MINOR(g.properties.apiVersion),
                   VK_API_VERSION_PATCH(g.properties.apiVersion), g.queue_family, g.extent.width, g.extent.height,
-                  g.format.format == VK_FORMAT_B8G8R8A8_UNORM ? "B8G8R8A8_UNORM" : "other format", g.images.size(),
+                  g.format.format == VK_FORMAT_B8G8R8A8_UNORM ? "B8G8R8A8_UNORM" : g.format.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT ? "HDR10 (PQ)"
+                  : g.format.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? "scRGB (FP16)" : "other format", g.images.size(),
                   g.present_mode == VK_PRESENT_MODE_FIFO_KHR ? "FIFO (VSync)" : g.present_mode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX (no VSync cap)" : g.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "IMMEDIATE (no VSync)" : "?", g.clear.float32[0], g.clear.float32[1],
                   g.clear.float32[2], g.clear.float32[3]);
     return text;
@@ -9172,6 +9729,30 @@ void SetImageColorSettings(const ImageColorSettings& settings) {
 ImageColorSettings GetImageColorSettings() {
     std::lock_guard lock(g_grade_mutex);
     return g_grade_cfg;
+}
+
+void SetHdrSettings(const HdrSettings& settings) {
+    g_hdr_peak.store(std::clamp(settings.peak_nits, 400.0f, 10000.0f), std::memory_order_relaxed);
+    g_hdr_paper_white.store(std::clamp(settings.paper_white_nits, 80.0f, 500.0f), std::memory_order_relaxed);
+    if (g_hdr_wanted.exchange(settings.enabled, std::memory_order_relaxed) != settings.enabled) {
+        g.swapchain_dirty.store(true, std::memory_order_relaxed); // formato do swapchain muda no proximo quadro
+    }
+}
+
+HdrSettings GetHdrSettings() {
+    HdrSettings settings;
+    settings.enabled = g_hdr_wanted.load(std::memory_order_relaxed);
+    settings.peak_nits = g_hdr_peak.load(std::memory_order_relaxed);
+    settings.paper_white_nits = g_hdr_paper_white.load(std::memory_order_relaxed);
+    return settings;
+}
+
+HdrState GetHdrState() {
+    return static_cast<HdrState>(g_hdr_state.load(std::memory_order_relaxed));
+}
+
+float DisplayPeakNits() {
+    return g_display_peak.load(std::memory_order_relaxed);
 }
 
 int GetAntiAliasing() {

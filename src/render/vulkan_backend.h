@@ -470,6 +470,20 @@ struct ImageColorSettings {
 void SetImageColorSettings(const ImageColorSettings& settings);
 ImageColorSettings GetImageColorSettings();
 
+// HDR nativo: swapchain HDR10 (PQ, BT.2020) ou scRGB quando a tela e o Windows estao em HDR. A cena HDR do jogo (antes
+// do tonemap) devolve aos realces e as luzes o brilho que o SDR corta; a interface do jogo e as sobreposicoes do port
+// ficam no paper white. Ligar / desligar refaz o swapchain; os niveis valem no quadro seguinte.
+struct HdrSettings {
+    bool enabled = false;
+    float peak_nits = 1000.0f;       // brilho maximo da tela (400 .. 10000)
+    float paper_white_nits = 200.0f; // branco do SDR: interface, menus e o brilho medio da cena (80 .. 500)
+};
+void SetHdrSettings(const HdrSettings& settings);
+HdrSettings GetHdrSettings();
+enum class HdrState { kOff, kHdr10, kScRgb, kUnsupported };
+HdrState GetHdrState();                // o que o swapchain atual esta fazendo (kUnsupported: pedido, mas a tela esta em SDR)
+float DisplayPeakNits();               // o brilho maximo que o Windows informa para a tela da janela (0 = desconhecido)
+
 // Pasta com os .spv recompilados do jogo (assets/shaders_spv), conferidos na inicializacao.
 void SetGameSpirvDirectory(const std::string& directory);
 const std::string& GameSpirvDirectory();
