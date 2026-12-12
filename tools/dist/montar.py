@@ -104,6 +104,7 @@ def stage():
     copy(R('tools', 'setup', 'preparar.py'), S('tools', 'setup', 'preparar.py'))
     copy(R('tools', 'setup', 'atualizar.py'), S('tools', 'setup', 'atualizar.py'))  # Fase 61: botao Atualizar do launcher
     copy(R('tools', 'setup', 'dublagem.py'), S('tools', 'setup', 'dublagem.py'))
+    copy(R('tools', 'setup', 'idiomas_ps3.py'), S('tools', 'setup', 'idiomas_ps3.py'))  # 4.5.1: vozes ES / IT do DLC15 do PS3
     for f in ('cacert.pem', 'cacert-LICENSE.txt'):  # Raizes publicas da Mozilla (https://curl.se/docs/caextract.html).
         copy(R('tools', 'setup', f), S('tools', 'setup', f))
     copy(R('tools', 'setup', 'botoes.py'), S('tools', 'setup', 'botoes.py'))  # Fase 62: icones dos botoes de outras plataformas
