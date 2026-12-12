@@ -2966,15 +2966,17 @@ std::atomic<u64> g_aspect_pairs[kAspectSlots]{};
 std::atomic<u32> g_aspect_next{0};
 std::atomic<u64> g_aspect_last{0}; // a ultima vista (o que a 1.9.2 usava) - so para a contagem [ASPECT]
 
-void RememberProjection(float p00, float p11) {
+// `native`: projecao que o jogo ja montou na proporcao da tela (InstallWideCamera). Os pares dela nao levam a correcao da
+// proporcao, so o deslocamento do TAA; vai marcada no bit de sinal do P00 (sempre positivo).
+void RememberProjection(float p00, float p11, bool native) {
     for (auto& slot : g_aspect_pairs) {
         const u64 v = slot.load(std::memory_order_relaxed);
         const float a = std::bit_cast<float>(static_cast<u32>(v >> 32)), b = std::bit_cast<float>(static_cast<u32>(v));
-        if (v && std::fabs(a / p00 - 1.0f) < 0.0005f && std::fabs(b / p11 - 1.0f) < 0.0005f) {
+        if (v && (a < 0.0f) == native && std::fabs(std::fabs(a) / p00 - 1.0f) < 0.0005f && std::fabs(b / p11 - 1.0f) < 0.0005f) {
             return;
         }
     }
-    const u64 packed = (static_cast<u64>(std::bit_cast<u32>(p00)) << 32) | std::bit_cast<u32>(p11);
+    const u64 packed = (static_cast<u64>(std::bit_cast<u32>(native ? -p00 : p00)) << 32) | std::bit_cast<u32>(p11);
     g_aspect_pairs[g_aspect_next.fetch_add(1, std::memory_order_relaxed) % kAspectSlots].store(packed, std::memory_order_relaxed);
 }
 
@@ -2995,7 +2997,169 @@ void NoteCameraOnly(const u8* data, u32 bytes, u64 depth) {
     }
 }
 
-void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy, bool camera, u64 depth) {
+// Texto da interface no ultrawide: o VS do texto (kTextVs) recebe as posicoes ja em NDC 16:9, sem matriz - a correcao da
+// projecao nao o alcanca e o texto saia esticado 2x a partir do centro (letras por cima dos icones, que ficam no lugar).
+// Os x das posicoes sao trazidos para o centro pela mesma razao que alarga a camera (x * sx), como os icones da interface.
+// So na tela (viewport do tamanho do alvo); quads de tela inteira (o fundo da pausa usa o mesmo VS) ficam como estao.
+constexpr u64 kTextVs = 0xb2cebd0538da715dull;
+void NarrowScreenText(render::GameDraw& draw, u32 b, u32 offset, u32 comps, u8* scratch, u64 source, u64 bytes) {
+    float sx = 1.0f, sy = 1.0f;
+    render::CameraAspectScale(&sx, &sy);
+    if (!(sx < 0.999f) || !draw.color_count || draw.viewport[0] != 0.0f || draw.viewport[2] != static_cast<float>(draw.colors[0].width) ||
+        !render::IsScreenTarget(draw.colors[0].width, draw.colors[0].height)) {
+        return;
+    }
+    auto& binding = draw.bindings[b];
+    const u32 stride = binding.stride;
+    if (!stride || offset + 4 > stride || comps < 2 || bytes < offset + 4 || bytes > (1u << 20)) {
+        return;
+    }
+    // a mesma copia que o caminho do anel faz (ResolveGeometry / copy_to_ring): do primeiro vertice usado, ja no scratch
+    if (binding.data != scratch && !SafeCopy(scratch, source, bytes)) {
+        return;
+    }
+    const u64 n = (bytes - offset) / stride + ((bytes - offset) % stride >= 4 ? 1 : 0);
+    float lo = 1e9f, hi = -1e9f;
+    for (u64 v = 0; v < n; ++v) {
+        float x;
+        std::memcpy(&x, scratch + v * stride + offset, 4);
+        lo = std::min(lo, x);
+        hi = std::max(hi, x);
+    }
+    if (n <= 6 && lo <= -0.99f && hi >= 0.99f) {
+        return; // quad de tela inteira (o fundo da pausa); o texto que rola (o letreiro do titulo) passa das bordas e entra
+    }
+    for (u64 v = 0; v < n; ++v) {
+        float x;
+        std::memcpy(&x, scratch + v * stride + offset, 4);
+        x *= sx;
+        std::memcpy(scratch + v * stride + offset, &x, 4);
+    }
+    binding.data = scratch;
+    binding.bytes = bytes;
+    binding.static_offset = ~0ull;
+}
+
+// Posicao (atributo 0) dos formatos que a interface usa, decodificada como o fetch da GPU (snorm / unorm -> [-1, 1] / [0, 1]).
+u32 PositionBytes(render::GameDraw::Format f) {
+    using F = render::GameDraw;
+    switch (f) {
+    case F::kF32x2: return 8;
+    case F::kF32x3: return 12;
+    case F::kF32x4: return 16;
+    case F::kF16x2: case F::kSnorm16x2: case F::kUnorm16x2: return 4;
+    case F::kF16x4: case F::kSnorm16x4: case F::kUnorm16x4: return 8;
+    default: return 0;
+    }
+}
+void DecodePosition(const u8* src, render::GameDraw::Format f, float out[3]) {
+    using F = render::GameDraw;
+    out[0] = out[1] = out[2] = 0.0f;
+    const u32 n = (f == F::kF32x2 || f == F::kF16x2 || f == F::kSnorm16x2 || f == F::kUnorm16x2) ? 2 : 3;
+    for (u32 k = 0; k < n; ++k) {
+        if (f <= F::kF32x4) {
+            std::memcpy(&out[k], src + k * 4, 4);
+        } else {
+            u16 h;
+            std::memcpy(&h, src + k * 2, 2);
+            if (f == F::kF16x2 || f == F::kF16x4) out[k] = HalfToFloat(h);
+            else if (f == F::kSnorm16x2 || f == F::kSnorm16x4) out[k] = std::max(-1.0f, static_cast<s16>(h) / 32767.0f);
+            else out[k] = h / 65535.0f;
+        }
+    }
+}
+
+// Efeitos presos a camera (o vermelho do dano / da tela do toy pad: uma malha de vinheta de ~360 vertices posta a 0,2 da camera
+// do jogo pela matriz do objeto): feitos para cobrir o 16:9 com folga (ate ~1,7x a metade da largura); com a camera alargada
+// para 32:9 paravam em ~86% da tela, com bordas retas. O objeto cuja origem fica bem na frente da camera (a menos de 1 unidade,
+// no centro da tela) fica com a projecao 16:9, esticada ate as bordas como as camadas de CoversWideScreen.
+bool CameraAttached(const u8* data, u32 bytes, float sx, const float* world) {
+    if (!world) {
+        return false;
+    }
+    const float* f = reinterpret_cast<const float*>(data);
+    for (u32 i = 0; i + 16 <= bytes / 4; i += 4) {
+        const float* m = f + i;
+        const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
+        if (!(l3 > 0.98f && l3 < 1.02f)) continue;
+        const float l0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
+        const float l1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
+        if (!(l1 > 0.2f && l1 < 50.0f)) continue;
+        const bool native = std::fabs(l0 / (l1 * 0.5625f * sx) - 1.0f) <= 0.007f;
+        if (!native && std::fabs(l0 / l1 - 0.5625f) > 0.004f) continue;
+        const float* o = world + 12; // origem do objeto
+        const float w = o[0] * m[3] + o[1] * m[7] + o[2] * m[11] + m[15];
+        const float x = o[0] * m[0] + o[1] * m[4] + o[2] * m[8] + m[12];
+        const float y = o[0] * m[1] + o[1] * m[5] + o[2] * m[9] + m[13];
+        const float scale = std::sqrt(world[0] * world[0] + world[1] * world[1] + world[2] * world[2]);
+        // grande para a distancia (a vinheta: 0,27 a 0,2): paineis centrais da interface (o do toy pad: 0,26 a ~1) nao entram
+        const bool attached = w > 1e-3f && w < 1.0f && scale > 0.8f * w && std::fabs(x) < 0.05f * w && std::fabs(y) < 0.05f * w;
+        return attached;
+    }
+    return false;
+}
+
+// Camadas de tela cheia da interface no ultrawide (o vermelho do dano, o escurecido dos menus): a interface usa uma camera
+// em perspectiva 16:9 (alargada como a do jogo) e essas camadas sao quads que passam um pouco das bordas do 16:9 (ate ~1,43x
+// a metade da largura). Alargada para 32:9, a camada parava em ~86% da tela. Um desenho pequeno (ate 64 vertices) cujos
+// vertices, projetados em 16:9, chegam alem da borda do 16:9 e cobrem pelo menos meia tela em x e em y fica com a projecao 16:9:
+// o quad e esticado ate as bordas da tela. Elementos do HUD sao pequenos em y; os paineis centrais nao chegam a borda.
+bool CoversWideScreen(const u8* data, u32 bytes, u64 pos, u32 stride, render::GameDraw::Format format, u32 first, u32 end, float sx,
+                      const float* world) {
+    // ate 64 vertices; com a matriz do objeto, ate 1024 (a moldura escurecida do menu do titulo: ~180, posicoes em 16 bits)
+    const u32 limit = world ? 1024u : 64u;
+    const u32 elem = PositionBytes(format);
+    if (!pos || !stride || !elem || stride > 256 || end <= first || end - first > limit) {
+        return false;
+    }
+    const float* f = reinterpret_cast<const float*>(data);
+    for (u32 i = 0; i + 16 <= bytes / 4; i += 4) {
+        const float* m = f + i;
+        const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
+        if (!(l3 > 0.98f && l3 < 1.02f)) continue;
+        const float l0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
+        const float l1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
+        if (!(l1 > 0.2f && l1 < 50.0f)) continue;
+        const bool native = std::fabs(l0 / (l1 * 0.5625f * sx) - 1.0f) <= 0.007f;
+        if (!native && std::fabs(l0 / l1 - 0.5625f) > 0.004f) continue;
+        // so a camera da interface (perspectiva sem rotacao nem posicao); a do jogo ve o cenario (terreno, fundos), que
+        // tambem cobre a tela e nao pode sair esticado
+        if (std::fabs(m[1]) + std::fabs(m[2]) + std::fabs(m[4]) + std::fabs(m[6]) + std::fabs(m[8]) + std::fabs(m[9]) > 1e-4f ||
+            std::fabs(m[12]) + std::fabs(m[13]) > 1e-4f) {
+            return false;
+        }
+        const float to_16x9 = native ? 1.0f / sx : 1.0f; // x do recorte na projecao 16:9
+        static thread_local std::vector<u8> copy;
+        const u64 span = static_cast<u64>(end - first - 1) * stride + elem;
+        if (copy.size() < span) copy.resize(span);
+        if (!SafeCopy(copy.data(), pos + static_cast<u64>(first) * stride, span)) {
+            return false;
+        }
+        float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
+        for (u32 v = 0; v < end - first; ++v) {
+            float p[3] = {};
+            DecodePosition(copy.data() + static_cast<u64>(v) * stride, format, p);
+            if (world) { // a matriz do objeto (o quad do vermelho do dano e de +-0,5, posto na frente da camera por ela)
+                const float q[3] = {p[0], p[1], p[2]};
+                for (int k = 0; k < 3; ++k) {
+                    p[k] = q[0] * world[k] + q[1] * world[4 + k] + q[2] * world[8 + k] + world[12 + k];
+                }
+            }
+            const float w = p[0] * m[3] + p[1] * m[7] + p[2] * m[11] + m[15];
+            if (!(w > 1e-6f)) return false; // atras da camera: nao e uma camada de tela
+            const float x = (p[0] * m[0] + p[1] * m[4] + p[2] * m[8] + m[12]) / w * to_16x9;
+            const float y = (p[0] * m[1] + p[1] * m[5] + p[2] * m[9] + m[13]) / w;
+            lo[0] = std::min(lo[0], x); hi[0] = std::max(hi[0], x);
+            lo[1] = std::min(lo[1], y); hi[1] = std::max(hi[1], y);
+        }
+        return std::max(-lo[0], hi[0]) >= 1.1f && hi[0] - lo[0] >= 0.95f && hi[1] - lo[1] >= 0.95f && std::max(-lo[1], hi[1]) >= 0.95f;
+    }
+    return false;
+}
+
+// `keep_16x9`: camada de tela cheia da interface (CoversWideScreen): fica com a projecao 16:9 (a ja alargada por
+// InstallWideCamera volta a 16:9) e e esticada ate as bordas da tela.
+void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy, bool camera, u64 depth, bool keep_16x9) {
     const u32 count = bytes / 4;
     float* f = reinterpret_cast<float*>(data);
     bool found = false;
@@ -3024,10 +3188,23 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
         }
         const float l0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
         const float l1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-        if (!(l1 > 0.2f && l1 < 50.0f) || std::fabs(l0 / l1 - 0.5625f) > 0.004f) {
+        if (!(l1 > 0.2f && l1 < 50.0f)) {
             continue;
         }
-        for (u32 row = 0; row < 4; ++row) {
+        // 16:9 (alargada aqui) ou ja na proporcao da tela (a camera do jogo com InstallWideCamera: P00 / P11 = 0.5625 * sx)
+        const bool native = sx < 0.995f && std::fabs(l0 / (l1 * 0.5625f * sx) - 1.0f) <= 0.007f;
+        if (!native && std::fabs(l0 / l1 - 0.5625f) > 0.004f) {
+            continue;
+        }
+        if (keep_16x9) {
+            for (u32 row = 0; native && row < 4; ++row) {
+                m[row * 4] /= sx;
+            }
+            found = true;
+            i += 12;
+            continue;
+        }
+        for (u32 row = 0; !native && row < 4; ++row) {
             m[row * 4] *= sx;
             m[row * 4 + 1] *= sy;
         }
@@ -3041,12 +3218,12 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
                 m[row * 4 + 1] += jy * m[row * 4 + 3];
             }
         }
-        RememberProjection(l0, l1);
+        RememberProjection(l0, l1, native);
         g_aspect_last.store((static_cast<u64>(std::bit_cast<u32>(l0)) << 32) | std::bit_cast<u32>(l1), std::memory_order_relaxed);
         found = true;
         i += 12; // a matriz inteira ja foi vista
     }
-    if (sx == 1.0f && sy == 1.0f && jx == 0.0f && jy == 0.0f) {
+    if ((sx == 1.0f && sy == 1.0f && jx == 0.0f && jy == 0.0f) || keep_16x9) {
         return;
     }
     // 2.0: com o deslocamento do TAA / FSR, o float4 (1 / P00, 1 / P11, deslocamento x, deslocamento y) que os passes de luz e
@@ -3058,11 +3235,13 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
     }();
     // pares (1 / P00, 1 / P11) de QUALQUER projecao do jogo vista recentemente (nao so a ultima)
     float known[kAspectSlots][2];
+    bool known_native[kAspectSlots] = {};
     u32 known_count = 0;
     for (const auto& slot : g_aspect_pairs) {
         if (const u64 v = slot.load(std::memory_order_relaxed)) {
-            known[known_count][0] = std::bit_cast<float>(static_cast<u32>(v >> 32));
+            known[known_count][0] = std::fabs(std::bit_cast<float>(static_cast<u32>(v >> 32)));
             known[known_count][1] = std::bit_cast<float>(static_cast<u32>(v));
+            known_native[known_count] = std::bit_cast<float>(static_cast<u32>(v >> 32)) < 0.0f;
             ++known_count;
         }
     }
@@ -3071,9 +3250,10 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
         if (!(f[i] > 0.0f && f[i + 1] > 0.0f)) {
             continue;
         }
-        bool match = false;
+        bool match = false, native = false;
         for (u32 k = 0; k < known_count && !match; ++k) {
             match = std::fabs(f[i] * known[k][0] - 1.0f) < 0.002f && std::fabs(f[i + 1] * known[k][1] - 1.0f) < 0.002f;
+            native = match && known_native[k];
         }
         if (match) {
             {   // contagem: quantos destes o codigo da 1.9.2 (so a ultima projecao) deixaria sem correcao
@@ -3091,8 +3271,10 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
                                 static_cast<unsigned long long>(old_miss.load()));
                 }
             }
-            f[i] /= sx;
-            f[i + 1] /= sy;
+            if (!native) {
+                f[i] /= sx;
+                f[i + 1] /= sy;
+            }
             if ((jx != 0.0f || jy != 0.0f) && offset_mode && i % 4 == 0 && i + 4 <= count && std::fabs(f[i + 2]) < 0.05f &&
                 std::fabs(f[i + 3]) < 0.05f) {
                 const float px = offset_mode >= 3 ? f[i] : 1.0f, py = offset_mode >= 3 ? f[i + 1] : 1.0f; // 1 / (P00*sx), 1 / (P11*sy)
@@ -4754,6 +4936,10 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
     // ---- indices e quantidade de vertices ----
     static thread_local std::vector<u8> index_copy, vertex_arena;
     u32 vertex_count = count;
+    // posicoes do draw (atributo 0 em float) para achar as camadas de tela cheia da interface (ver CoversWideScreen)
+    u64 ui_pos_address = 0;
+    u32 ui_pos_stride = 0, ui_pos_comps = 0, ui_first = 0, ui_end = 0, ui_pos_binding = ~0u, ui_pos_offset = 0;
+    render::GameDraw::Format ui_pos_format = render::GameDraw::kF32x3;
     const u32 instance_count = std::max(1u, g_num_instances);
     draw.instance_count = instance_count;
     stats.instanced += instance_count > 1;
@@ -4909,7 +5095,17 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         const u32 offset = static_cast<u32>(v.address - bindings[b].base);
         bindings[b].end = std::max(bindings[b].end, offset + bytes);
         draw.attributes[draw.attribute_count++] = {attribute.location, format, offset, b};
+        if (attribute.location == 0 && !attribute.instance && PositionBytes(format)) {
+            ui_pos_address = v.address;
+            ui_pos_stride = v.stride;
+            ui_pos_format = format;
+            ui_pos_comps = format == render::GameDraw::kF32x2 ? 2 : 3;
+            ui_pos_binding = b;
+            ui_pos_offset = offset;
+        }
     }
+    ui_first = draw.first_vertex;
+    ui_end = vertex_count;
     // Fase 77: malha que comeca longe do inicio do buffer (o mar de pecas do Prime Time, 12 Foundation Prime: 5 draws
     // com vertice base de 3,7 a 4 milhoes,
     // 32 bytes por vertice): os buffers por vertice passam a comecar no primeiro vertice usado. Antes a copia ia do
@@ -4998,6 +5194,10 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
             return;
         }
         draw.bindings[b] = {data, bindings[b].stride, used, static_offset, bindings[b].per_instance};
+        if (b == ui_pos_binding && info->vs_hash == kTextVs && ui_pos_format <= render::GameDraw::kF32x4) {
+            NarrowScreenText(draw, b, ui_pos_offset, ui_pos_comps, vertex_arena.data() + arena_used, bindings[b].base + skip,
+                             binding_needed[b] - skip);
+        }
         arena_used += (binding_bytes[b] + 15) & ~size_t{15};
     }
 
@@ -5036,6 +5236,7 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
     const bool projection_patch = (aspect_sx != 1.0f || aspect_sy != 1.0f || jitter_x != 0.0f || jitter_y != 0.0f) &&
                                   render::IsScreenTarget(draw.color_count ? draw.colors[0].width : draw.depth.width,
                                                          draw.color_count ? draw.colors[0].height : draw.depth.height);
+    const float* ui_world = nullptr; // matriz do objeto do desenho (ver CoversWideScreen)
     const bool camera_only = !projection_patch && draw.depth.address &&
                              (render::NeedsSceneCamera() || runtime::multiplayer::Enabled()) &&
                              render::IsScreenTarget(draw.color_count ? draw.colors[0].width : draw.depth.width,
@@ -5093,9 +5294,19 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                     NoteCamera(arena.data() + used - ((bytes + 15) & ~15ull), static_cast<u32>(bytes), info, draw);
                 }
                 if (projection_patch) { // 1.9.1: tela que nao e 16:9 e / ou TAA (ver PatchProjection)
-                    PatchProjection(arena.data() + used - ((bytes + 15) & ~15ull), static_cast<u32>(bytes), aspect_sx, aspect_sy, jitter_x,
-                                    jitter_y, &r - info->resources.data() == info->camera_resource && draw.depth.address != 0,
-                                    draw.depth.address);
+                    u8* const cb = arena.data() + used - ((bytes + 15) & ~15ull);
+                    if (bytes == 64) { // buffer so com a matriz do objeto (afim): entra na conta do CoversWideScreen
+                        const float* m = reinterpret_cast<const float*>(cb);
+                        if (m[3] == 0.0f && m[7] == 0.0f && m[11] == 0.0f && m[15] == 1.0f) {
+                            ui_world = m;
+                        }
+                    }
+                    const bool keep_16x9 = aspect_sx < 1.0f && CoversWideScreen(cb, static_cast<u32>(bytes), ui_pos_address, ui_pos_stride,
+                                                                                 ui_pos_format, ui_first, ui_end, aspect_sx, ui_world) ||
+                                           (aspect_sx < 1.0f && CameraAttached(cb, static_cast<u32>(bytes), aspect_sx, ui_world));
+                    PatchProjection(cb, static_cast<u32>(bytes), aspect_sx, aspect_sy, jitter_x, jitter_y,
+                                    &r - info->resources.data() == info->camera_resource && draw.depth.address != 0, draw.depth.address,
+                                    keep_16x9);
                 } else if (camera_only && &r - info->resources.data() == info->camera_resource) {
                     NoteCameraOnly(arena.data() + used - ((bytes + 15) & ~15ull), static_cast<u32>(bytes), draw.depth.address);
                 }

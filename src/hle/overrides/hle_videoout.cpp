@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
@@ -2017,6 +2018,98 @@ bool OpenGraphicsFromOptions() {
     return true;
 }
 } // namespace
+
+// Ultrawide (Hor+) na propria camera do jogo. Os parametros da camera ficam em camera+0x350 (fov, largura orto, 1 / proporcao
+// em +8, perto, longe...) e o jogo monta a projecao em 0x5f7ee0 (rsi = parametros): P00 = cot(fov / 2) * (1 / proporcao).
+// Antes so a copia da matriz que vai para a GPU era alargada (hle_gnm, PatchProjection): o jogo continuava descartando o que
+// fica fora do campo 16:9: o culling da CPU e o vs_frustum_params dos shaders (o jogo
+// tira da proporcao da camera; a copia da GPU nao o corrigia). Aqui, na entrada de 0x5f7ee0, uma camera em perspectiva com 1 / proporcao
+// = 0.5625 (16:9) passa a guardar a proporcao da tela: projecao, frustum, culling e o que mais o jogo tira da proporcao da
+// camera ja saem na proporcao da tela. O PatchProjection reconhece essas matrizes sem alarga-las de novo.
+namespace {
+// Lido pelo thunk: [0] = 1 / proporcao desejada (bits do float); [1..4] = valores ja aplicados antes (mudanca de resolucao:
+// a camera que ficou com um deles volta a ser ajustada).
+alignas(16) u32 g_wide_aspect[5] = {0x3f100000u, ~0u, ~0u, ~0u, ~0u};
+bool g_wide_camera_installed = false;
+}
+
+void InstallWideCamera(const loader::ElfPieLoader& elf) {
+    constexpr u64 kSite = 0x5f7ee0; // inicio de 0x5f7ee0 (montagem da projecao)
+    constexpr std::array<u8, 13> kCode{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x58};
+    constexpr std::array<u8, 8> kUse{0xc5, 0xfa, 0x59, 0x4b, 0x08, 0xc4, 0xc1, 0x7a}; // 0x5f7fdd: vmulss xmm1, xmm0, [rbx+8]
+    if (kSite + kCode.size() > elf.image_size() || std::memcmp(elf.base() + kSite, kCode.data(), kCode.size()) != 0 ||
+        std::memcmp(elf.base() + 0x5f7fdd, kUse.data(), kUse.size()) != 0) {
+        std::printf("[CAMERA] different eboot: ultrawide culling not installed\n");
+        return;
+    }
+    // A pagina do thunk precisa ficar a menos de 2 GB do codigo do jogo (jmp rel32)
+    const auto near_base = elf.base_address() + loader::ElfPieLoader::kReserveSize;
+    u8* page = nullptr;
+    for (u64 gap = 0x10000; !page && gap < 0x400000; gap += 0x10000) {
+        page = static_cast<u8*>(VirtualAlloc(reinterpret_cast<void*>(near_base + gap), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    }
+    if (!page) {
+        std::printf("[CAMERA] no memory near the eboot: ultrawide culling not installed\n");
+        return;
+    }
+    // rax e r11 sao livres na entrada (nao sao argumentos); as flags tambem.
+    std::array<u8, 70> thunk{
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x57,       // push rbp; mov rbp, rsp; push r15 (as instrucoes trocadas pelo jmp)
+        0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0,       // mov r11, &g_wide_aspect
+        0x83, 0x7e, 0x04, 0x00,                   // cmp dword ptr [rsi + 4], 0      (largura orto > 0: camera ortografica)
+        0x7f, 0x2b,                               // jg fim
+        0x8b, 0x46, 0x08,                         // mov eax, dword ptr [rsi + 8]     (1 / proporcao)
+        0x41, 0x3b, 0x43, 0x04, 0x74, 0x1c,       // cmp eax, [r11 + 4]; je ajusta
+        0x41, 0x3b, 0x43, 0x08, 0x74, 0x16,       // cmp eax, [r11 + 8]; je ajusta
+        0x41, 0x3b, 0x43, 0x0c, 0x74, 0x10,       // cmp eax, [r11 + 12]; je ajusta
+        0x41, 0x3b, 0x43, 0x10, 0x74, 0x0a,       // cmp eax, [r11 + 16]; je ajusta
+        0x2d, 0xf0, 0xff, 0x0f, 0x3f,             // sub eax, 0x3f0ffff0   (0.5625 = 0x3f100000, +-16 ulp)
+        0x83, 0xf8, 0x20,                         // cmp eax, 0x20
+        0x77, 0x06,                               // ja fim
+        0x41, 0x8b, 0x03,                         // ajusta: mov eax, [r11]
+        0x89, 0x46, 0x08,                         // mov dword ptr [rsi + 8], eax
+        0xe9, 0, 0, 0, 0};                        // fim: jmp 0x5f7ee6
+    const u64 table = reinterpret_cast<u64>(g_wide_aspect);
+    std::memcpy(thunk.data() + 8, &table, sizeof(table));
+    u8* at = elf.base() + kSite;
+    const auto back = static_cast<s32>(reinterpret_cast<s64>(at + 6) - reinterpret_cast<s64>(page + thunk.size()));
+    std::memcpy(thunk.data() + thunk.size() - 4, &back, sizeof(back));
+    std::memcpy(page, thunk.data(), thunk.size());
+    DWORD old = 0;
+    if (!VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old)) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        return;
+    }
+    FlushInstructionCache(GetCurrentProcess(), page, 4096);
+    // O eboot ainda nao foi protegido (elf.Protect vem depois): o codigo esta gravavel aqui
+    at[0] = 0xe9;
+    const auto jump = static_cast<s32>(reinterpret_cast<s64>(page) - reinterpret_cast<s64>(at + 5));
+    std::memcpy(at + 1, &jump, sizeof(jump));
+    at[5] = 0x90;
+    g_wide_camera_installed = true;
+    UpdateWideCamera();
+    std::printf("[CAMERA] ultrawide culling installed (1 / aspect %.4f)\n", std::bit_cast<float>(g_wide_aspect[0]));
+}
+
+void UpdateWideCamera() {
+    if (!g_wide_camera_installed) {
+        return;
+    }
+    float x = 1.0f, y = 1.0f;
+    render::CameraAspectScale(&x, &y);
+    // So Hor+ (tela mais larga que 16:9). Telas mais estreitas (Vert-) continuam so na copia da GPU: o campo vertical a
+    // mais nao tira nada do frustum 16:9 que o jogo ja usa.
+    const u32 wanted = std::bit_cast<u32>(0.5625f * (x < 1.0f ? x : 1.0f));
+    const u32 current = g_wide_aspect[0];
+    if (wanted == current) {
+        return;
+    }
+    if (current != 0x3f100000u) { // a camera que ficou com o valor anterior volta a ser ajustada
+        for (int i = 4; i > 1; --i) g_wide_aspect[i] = g_wide_aspect[i - 1];
+        g_wide_aspect[1] = current;
+    }
+    g_wide_aspect[0] = wanted;
+}
 
 void ToggleVideoSettingsMenu() {
     InitMenuDefaults();
@@ -5340,6 +5433,7 @@ int SubmitFlip(int handle, int buffer_index, int flip_mode, s64 flip_arg) {
     if (handle != kHandle) {
         return kErrorInvalidHandle;
     }
+    UpdateWideCamera();
     {
         std::lock_guard lock(g_mutex);
         if (buffer_index < -1 || buffer_index >= static_cast<int>(g_buffers.size())) {
