@@ -97,7 +97,7 @@ def stage():
         copy(R('tools', 'LegoToypad.exe'), S('tools', 'LegoToypad.exe'))
     # Os INIs do Toy Pad sao criados no computador do jogador.
     # ferramentas de preparacao
-    for f in ('nu2_shader_extractor.py', 'gcn.py', 'nu2dat.py', 'nu2toc.py', 'winpack.py', 'nu2mat.py', 'pssl_reflect.py'):  # Fase 60: nu2toc le a tabela do .DAT; Fase 78: nu2mat os materiais; 1.9.1: pssl_reflect a camera
+    for f in ('nu2_shader_extractor.py', 'gcn.py', 'nu2dat.py', 'nu2toc.py', 'winpack.py', 'nu2mat.py', 'pssl_reflect.py', 'ttinflate.py'):  # Fase 60: nu2toc le a tabela do .DAT; Fase 78: nu2mat os materiais; 1.9.1: pssl_reflect a camera
         copy(R('tools', 'nu2_shader_extractor', f), S('tools', 'nu2_shader_extractor', f))
     copy(R('tools', 'check_binaries.py'), S('tools', 'check_binaries.py'))
     copy(R('tools', 'game_regions.py'), S('tools', 'game_regions.py'))

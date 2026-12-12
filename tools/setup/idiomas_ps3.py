@@ -16,7 +16,12 @@ novos entram na tabela do PATCH):
 Os pacotes do ano 2 (\\additionalcontent\\opus_*) nao dizem Localise "Spa"/"Ita": la o jogo usa o ingles sozinho.
 
 Precisa de vgmstream-cli (decodifica o .CBX) e ffmpeg com libvorbis.
-uso: python idiomas_ps3.py --pacote DLC15.DAT.zip|PASTA --app0 JOGO [--patch PASTA] --saida PORT\\mods\\idiomas_ps3_es_it
+Textos (4.5.1): o pacote do PS3 nao traz textos (o text.csv dele so tem o cabecalho). Os textos em castelhano e italiano
+vem do text.csv da atualizacao do Wii U (v352, EUR), que tem os mesmos rotulos do PS4 1.24: --wiiu poe ele em
+<mod>\\textos\\text.csv, e o mods.py usa dali as colunas que faltam no text.csv do jogador.
+
+uso: python idiomas_ps3.py [--pacote DLC15.DAT.zip|PASTA] [--wiiu ATUALIZACAO_WIIU.part1.rar|PASTA|PATCH.DAT]
+     --app0 JOGO [--patch PASTA] --saida PORT\\mods\\idiomas_ps3_es_it
      [--vgmstream vgmstream-cli.exe] [--ffmpeg ffmpeg.exe] [--linguas spa,ita] [--tarefas N]
 Linhas: CONVERTIDO <n>, COPIA <n>, PRONTO <pasta>, AVISO ..., ERRO ...
 """
@@ -167,8 +172,8 @@ def find_tool(given, names, extra_dirs=()):
     return None
 
 
-# ---------------------------------------------------------------- principal
-def build(args):
+# ---------------------------------------------------------------- vozes (PS3)
+def build_voices(args):
     langs = [l.strip().lower() for l in args.linguas.split(',') if l.strip()]
     for l in langs:
         if l not in FALLBACK:
@@ -287,20 +292,83 @@ def build(args):
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     with open(dest, 'wb') as f:
         f.write(text.encode('latin-1'))
-    with open(os.path.join(out, 'LEIA-ME.txt'), 'w', encoding='utf-8') as f:
-        f.write('Vozes em espanhol (castelhano) e italiano do pacote de idioma do PS3 (DLC15), feito pelo '
-                'tools\\setup\\idiomas_ps3.py.\nNo launcher: Configuracoes > Jogo > Idioma = Espanol (Castellano) ou '
-                'Italiano.\nPara desligar, ponha o nome desta pasta no mods\\desligados.txt.\n\n'
-                'Spanish (Castilian) and Italian voices from the PS3 language pack (DLC15), built by '
-                'tools\\setup\\idiomas_ps3.py.\nIn the launcher: Settings > Game > Language = Espanol (Castellano) or '
-                'Italiano.\nTo turn it off, add this folder name to mods\\desligados.txt.\n')
-    say('PRONTO %s' % out)
     return 1 if errors else 0
 
 
+# ---------------------------------------------------------------- textos (Wii U)
+WIIU_TEXT = '\\stuff\\text\\text.csv'
+TEXT_REFERENCE = os.path.join('textos', 'text.csv')  # o mods.py procura este arquivo nas pastas de mod
+
+
+def wiiu_text(path, out, tools_7z):
+    """4.5.1: o text.csv da atualizacao do Wii U (v352, EUR) tem todos os textos nas 13 linguas, castelhano e italiano
+    inclusive, com os mesmos rotulos do PS4 1.24. Vai para <mod>\\textos\\text.csv (fora das pastas do jogo: o mods.py
+    usa so as colunas que faltam no text.csv do jogador). path: PATCH.DAT do Wii U, a pasta (com content\\PATCH.DAT) ou
+    o .rar / .7z (primeira parte) da atualizacao."""
+    import ttinflate
+    work = None
+    try:
+        dat = path
+        if os.path.isdir(path):
+            dat = next((os.path.join(b, f) for b, _, fs in os.walk(path) for f in fs if f.upper() == 'PATCH.DAT'), None)
+        elif not path.upper().endswith('.DAT'):
+            if not tools_7z:
+                raise ValueError('7z.exe nao encontrado para abrir %s (use --7z)' % path)
+            work = tempfile.mkdtemp(prefix='idiomas_wiiu_')
+            say('extraindo o PATCH.DAT do Wii U...')
+            subprocess.run([tools_7z, 'e', '-y', '-o' + work, path, '*\\content\\PATCH.DAT'], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, creationflags=NO_WINDOW)  # volume final com erro de cabecalho e normal
+            dat = os.path.join(work, 'PATCH.DAT')
+        if not dat or not os.path.isfile(dat):
+            raise ValueError('PATCH.DAT do Wii U nao encontrado em %s' % path)
+        row = next((r for r in nu2toc.read_toc(dat) if r[0].lower() == WIIU_TEXT), None)
+        if not row:
+            raise ValueError('%s sem %s' % (dat, WIIU_TEXT))
+        _name, usize, zsize, offset, packed = row
+        with open(dat, 'rb') as f:
+            f.seek(offset)
+            raw = f.read(zsize)
+        data = ttinflate.unpack(raw, usize) if packed else raw
+        if len(data) != usize:
+            raise ValueError('text.csv do Wii U incompleto (%d de %d bytes)' % (len(data), usize))
+        header = data.split(b'\n', 1)[0].decode('utf-8', 'replace').upper()
+        if '"SPANISH"' not in header or '"ITALIAN"' not in header:
+            raise ValueError('o text.csv do Wii U nao tem as colunas SPANISH / ITALIAN')
+        dest = os.path.join(out, TEXT_REFERENCE)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest + '.part', 'wb') as f:
+            f.write(data)
+        os.replace(dest + '.part', dest)
+        say('TEXTOS %s (%d bytes)' % (dest, len(data)))
+    finally:
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def build(args):
+    if not args.pacote and not args.wiiu:
+        raise ValueError('use --pacote (vozes do PS3) e/ou --wiiu (textos do Wii U)')
+    out = os.path.abspath(args.saida)
+    code = build_voices(args) if args.pacote else 0
+    if args.wiiu:
+        wiiu_text(args.wiiu, out, find_tool(args.sete_z, ['7z.exe', '7z'], [os.path.join(HERE, '..', '7zip')]))
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, 'LEIA-ME.txt'), 'w', encoding='utf-8') as f:
+        f.write('Vozes (pacote de idioma do PS3, DLC15) e textos (atualizacao do Wii U) em espanhol castelhano e '
+                'italiano, feitos pelo tools\\setup\\idiomas_ps3.py.\nNo launcher: Configuracoes > Jogo > Idioma = Espanol '
+                '(Castellano) ou Italiano.\nPara desligar, ponha o nome desta pasta no mods\\desligados.txt.\n\n'
+                'Castilian Spanish and Italian voices (PS3 language pack, DLC15) and texts (Wii U update), built by '
+                'tools\\setup\\idiomas_ps3.py.\nIn the launcher: Settings > Game > Language = Espanol (Castellano) or '
+                'Italiano.\nTo turn it off, add this folder name to mods\\desligados.txt.\n')
+    say('PRONTO %s' % out)
+    return code
+
+
 def main():
-    parser = argparse.ArgumentParser(description='LEGO Dimensions PC: vozes ES (castelhano) / IT do DLC15 do PS3')
-    parser.add_argument('--pacote', required=True, help='DLC15 do PS3 (.zip ou pasta extraida)')
+    parser = argparse.ArgumentParser(description='LEGO Dimensions PC: vozes (PS3) e textos (Wii U) em castelhano / italiano')
+    parser.add_argument('--pacote', default='', help='DLC15 do PS3 (.zip ou pasta extraida): as vozes')
+    parser.add_argument('--wiiu', default='', help='atualizacao do Wii U (.rar, pasta ou PATCH.DAT): os textos')
+    parser.add_argument('--7z', dest='sete_z', default='', help='7z.exe (para abrir o .rar do Wii U)')
     parser.add_argument('--app0', required=True, help='pasta do jogo do PS4 (CUSA01176 / CUSA00935)')
     parser.add_argument('--patch', default='', help='pasta da atualizacao (padrao: achada sozinha)')
     parser.add_argument('--saida', required=True, help='pasta do mod (ex. <port>\\mods\\idiomas_ps3_es_it)')

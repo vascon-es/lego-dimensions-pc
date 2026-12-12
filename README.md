@@ -114,6 +114,8 @@ python tools\setup\idiomas_ps3.py --pacote DLC15.DAT.zip --app0 <game folder> --
 
 It needs `vgmstream-cli` (for the PS3 `.CBX` voice files; `--vgmstream`) and `ffmpeg` with libvorbis. The base game and the Year 1 level packs get Castilian / Italian voices; the Year 2 packs never had them and keep English voices (with Spanish / Italian text).
 
+The PS3 pack has no text. For the Castilian and Italian menus and subtitles, add `--wiiu` with your own Wii U update (v352, EUR: the first `.rar` part, its folder or its `content\PATCH.DAT`); its `text.csv` has all 13 languages with the PS4 1.24 labels and goes to `<mod>\textos\text.csv`. When your dump's `text.csv` lacks language columns (e.g. a fan translation that kept only one), the mod preparation rebuilds them from that file, then from the game's own packs; a language is never filled with another one.
+
 ## Status
 
 - The story, Vorton and the DLC levels are playable at 60 fps (the "60 FPS" option in the launcher).
