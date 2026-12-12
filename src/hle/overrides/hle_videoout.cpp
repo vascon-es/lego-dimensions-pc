@@ -708,10 +708,20 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
             std::memcpy(elf.base() + (paused ? 0x19a3c10 : 0x19a42b0), code.data(), code.size());
         }
     }
-    constexpr u64 kDofFlagsRead = 0x6dede5;
-    constexpr std::array<u8, 19> dof_code{0x49, 0x8b, 0x44, 0x24, 0x08, 0xa8, 0x08, 0x0f, 0x84, 0x90, 0x01, 0, 0,
-        0x41, 0x80, 0x7c, 0x24, 0x18, 0};
-    const bool patch_dof = matches(kDofFlagsRead, dof_code);
+    // Profundidade de campo: o bit 0x8 das flags do pos-processamento ([r12+8]) e lido em quatro pontos. O primeiro decide
+    // ProcessDepthOfField; os outros tres montam o filtro principal (mainFilter_df: mistura a cena com uma imagem borrada
+    // pela distancia). Limpar so o primeiro tirava o passe de DoF, mas o filtro principal continuava misturando o fundo com
+    // uma imagem borrada: o cenario distante ficava desfocado com a opcao desligada. Os quatro sao instrucoes de 5 bytes.
+    struct DofSite { u64 offset; std::array<u8, 5> bytes; };
+    constexpr DofSite dof_sites[]{
+        {0x6dede5, {0x49, 0x8b, 0x44, 0x24, 0x08}}, // mov rax,[r12+8]; test al,8 -> ProcessDepthOfField
+        {0x6df1dc, {0x49, 0x8b, 0x44, 0x24, 0x08}}, // mov rax,[r12+8]; (rax >> 3) & 1 -> filtro principal com DoF
+        {0x6df871, {0x49, 0x8b, 0x44, 0x24, 0x08}}, // mov rax,[r12+8]; test ax,0x5008
+        {0x6dfcda, {0x49, 0x23, 0x44, 0x24, 0x08}}, // and rax,[r12+8] (rax = 0x5008); je / cmp rax,8
+    };
+    constexpr std::array<u8, 14> dof_context{0xa8, 0x08, 0x0f, 0x84, 0x90, 0x01, 0, 0, 0x41, 0x80, 0x7c, 0x24, 0x18, 0};
+    const bool patch_dof = matches(dof_sites[0].offset + 5, dof_context) &&
+                           std::ranges::all_of(dof_sites, [&matches](const DofSite& site) { return matches(site.offset, site.bytes); });
 
     // A vegetacao usa m_farClipDistance. Objetos interativos usam o limite ao quadrado de special_draw_distance.
     struct SceneSite { u64 offset; std::array<u8, 9> bytes; size_t size = 9; };
@@ -762,19 +772,21 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
             for (size_t i = 0; patch_props && i < std::size(props_sites); ++i) {
                 make_scale_thunk(props_thunks + i * kThunkBytes, props_sites[i], &g_props_distance_squared);
             }
-            auto* dof_thunk = props_thunks + std::size(props_sites) * kThunkBytes;
+            auto* dof_thunks = props_thunks + std::size(props_sites) * kThunkBytes;
             constexpr size_t kDofLoadBytes = 5;
-            if (patch_dof) {
-                // Limpa apenas no registrador o bit que habilita ProcessDepthOfField. Assim a cadeia usa a propria
-                // rota sem desfoque e a camera continua guardando sua configuracao original.
-                std::memcpy(dof_thunk, dof_code.data(), kDofLoadBytes);
-                constexpr std::array<u8, 21> select{0x51, 0x48, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0,
-                    0x80, 0x39, 0x00, 0x74, 0x04, 0x48, 0x83, 0xe0, 0xf7, 0x59};
-                auto* extra = dof_thunk + kDofLoadBytes;
+            for (size_t i = 0; patch_dof && i < std::size(dof_sites); ++i) {
+                // Limpa apenas no registrador o bit 0x8 (DoF). Assim a cadeia usa a propria rota sem desfoque e a camera
+                // continua guardando sua configuracao original. O "test rax,rax" final refaz as flags da CPU: no quarto
+                // ponto (and rax,[r12+8]) o "je" seguinte depende delas.
+                auto* thunk = dof_thunks + i * kThunkBytes;
+                std::memcpy(thunk, dof_sites[i].bytes.data(), kDofLoadBytes);
+                constexpr std::array<u8, 24> select{0x51, 0x48, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0x80, 0x39, 0x00, 0x74, 0x04, 0x48, 0x83, 0xe0, 0xf7, 0x59, 0x48, 0x85, 0xc0};
+                auto* extra = thunk + kDofLoadBytes;
                 std::memcpy(extra, select.data(), select.size());
                 const auto disabled = reinterpret_cast<u64>(&g_disable_dof);
                 std::memcpy(extra + 3, &disabled, sizeof(disabled));
-                write_jump(extra + select.size(), elf.base() + kDofFlagsRead + kDofLoadBytes);
+                write_jump(extra + select.size(), elf.base() + dof_sites[i].offset + kDofLoadBytes);
             }
             DWORD old = 0;
             if (VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old)) {
@@ -790,10 +802,10 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
                 for (size_t i = 0; patch_props && i < std::size(props_sites); ++i) {
                     install_jump(props_sites[i].offset, props_sites[i].size, props_thunks + i * kThunkBytes);
                 }
-                if (patch_dof) {
-                    install_jump(kDofFlagsRead, kDofLoadBytes, dof_thunk);
-                    g_dof_supported = true;
+                for (size_t i = 0; patch_dof && i < std::size(dof_sites); ++i) {
+                    install_jump(dof_sites[i].offset, kDofLoadBytes, dof_thunks + i * kThunkBytes);
                 }
+                g_dof_supported = patch_dof;
                 g_scene_distance_supported = patch_distance;
                 g_props_distance_supported = patch_props;
             } else {
