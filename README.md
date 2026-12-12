@@ -106,6 +106,14 @@ remain compatible.
 
 The languages other than Portuguese and English need the game's original text files: a dump with a fan translation that replaced `text.csv` closes the game in those languages.
 
+Spanish is **Español (Castellano)** (Spain). The PS4 release has no Castilian or Italian voices; they only shipped in the free PS3 language pack (`DLC15`, `OPUS_LanguagePack`). From your own copy of that pack, `tools\setup\idiomas_ps3.py` builds a loose-files mod with those voices converted to the PS4 format (Vorbis `.ogg`, mapped to the PS4 paths) and Spanish / Italian turned on in `audio\localisation.txt`:
+
+```
+python tools\setup\idiomas_ps3.py --pacote DLC15.DAT.zip --app0 <game folder> --saida <port>\mods\idiomas_ps3_es_it
+```
+
+It needs `vgmstream-cli` (for the PS3 `.CBX` voice files; `--vgmstream`) and `ffmpeg` with libvorbis. The base game and the Year 1 level packs get Castilian / Italian voices; the Year 2 packs never had them and keep English voices (with Spanish / Italian text).
+
 ## Status
 
 - The story, Vorton and the DLC levels are playable at 60 fps (the "60 FPS" option in the launcher).

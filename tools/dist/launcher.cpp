@@ -117,7 +117,8 @@ const Language kLanguages[] = {
     {L"auto", L"Autom\u00e1tico (Windows)", L"Automatic (Windows)"},
     {L"pt", L"Portugu\u00eas (Brasil)", L"Portugu\u00eas (Brasil)"},
     {L"en", L"English", L"English"},
-    {L"es", L"Espa\u00f1ol", L"Espa\u00f1ol"},
+    // 4.5.1: castelhano (codigo 3 do PS4); as vozes vem do pacote de idioma do PS3 (mods\idiomas_ps3_es_it)
+    {L"es", L"Espa\u00f1ol (Castellano)", L"Espa\u00f1ol (Castellano)"},
     {L"fr", L"Fran\u00e7ais", L"Fran\u00e7ais"},
     {L"de", L"Deutsch", L"Deutsch"},
     {L"it", L"Italiano", L"Italiano"},
