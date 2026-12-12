@@ -325,6 +325,7 @@ enum MenuIdx {
     kMenuDepthOfField,
     kMenuSceneDistance,
     kMenuPropsDistance,
+    kMenuAnisotropy, // filtro anisotropico das texturas: padrao do jogo / 2x..16x
     kMenuDisplayMode,
     kMenuFps,
     kMenuFpsCounter,
@@ -350,6 +351,7 @@ static std::array<MenuItem, kMenuCount> g_menu_items{{
     {"DEPTH OF FIELD", {"GAME DEFAULT", "OFF"}, 0},
     {"VEGETATION DISTANCE", {"100%", "85%", "70%", "125%", "150%", "200%"}, 0},
     {"PROP DISTANCE", {"100%", "125%", "150%", "200%"}, 0},
+    {"TEXTURE FILTERING", {"GAME DEFAULT", "2X ANISOTROPIC", "4X ANISOTROPIC", "8X ANISOTROPIC", "16X ANISOTROPIC"}, 4},
     {"DISPLAY MODE", {"FULLSCREEN", "WINDOWED"}, 0},
     {"FRAME RATE (RESTART)", {"30 FPS", "60 FPS", "UNLOCKED", "UNLOCKED NO VSYNC"}, 1},
     {"FPS COUNTER (F10)", {"OFF", "ON"}, 0},
@@ -363,7 +365,10 @@ static std::array<MenuItem, kMenuCount> g_menu_items{{
     {"MULTIPLAYER ROOM (F4)", {"< PRESS ENTER >"}, 0},
     {"JOIN/CONFIG ROOM (F3)", {"< PRESS ENTER >"}, 0}
 }};
-std::array<std::atomic<int>, kMenuSharpness + 1> g_graphics_saved{};
+constexpr int kMenuGraphicsLast = kMenuSharpness; // ultima linha da pagina Graficos (Opcoes do jogo)
+std::array<std::atomic<int>, kMenuGraphicsLast + 1> g_graphics_saved{};
+// Filtro anisotropico: indice do menu -> nivel (0 = o que o jogo pede). launcher.ini: filtro_anisotropico = 0 / 2 / 4 / 8 / 16
+constexpr std::array<int, 5> kAnisotropyLevels{0, 2, 4, 8, 16};
 
 static std::filesystem::path GetLauncherIniPath() {
     if (!g_launcher_ini_path.empty()) return g_launcher_ini_path;
@@ -599,6 +604,7 @@ void SetGraphicsIniRoot(const std::filesystem::path& root) {
     g_scene_distance = kSceneDistances[std::clamp(distance, 0, static_cast<int>(kSceneDistances.size()) - 1)];
     const auto props = GetPrivateProfileIntW(L"launcher", L"distancia_objetos", 0, ini.c_str());
     g_props_distance_squared = kPropDistanceSquared[std::min<size_t>(props, kPropDistanceSquared.size() - 1)];
+    render::SetAnisotropy(static_cast<int>(GetPrivateProfileIntW(L"launcher", L"filtro_anisotropico", 16, ini.c_str())));
 }
 
 void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
@@ -910,6 +916,12 @@ static void ApplyAndSaveVideoSettings() {
         g_props_distance_squared = kPropDistanceSquared[index];
         WriteLauncherIni(L"distancia_objetos", std::to_wstring(index).c_str());
     }
+    {
+        const int level = kAnisotropyLevels[std::clamp(g_menu_items[kMenuAnisotropy].selected.load(), 0,
+                                                       static_cast<int>(kAnisotropyLevels.size()) - 1)];
+        render::SetAnisotropy(level);
+        WriteLauncherIni(L"filtro_anisotropico", std::to_wstring(level).c_str());
+    }
     for (const auto& [menu, slider] : {std::pair{kMenuGamma, kImgGamma}, std::pair{kMenuSharpness, kImgSharpness}}) {
         const int value = g_menu_items[menu].selected;
         if (g_graphics_saved[menu] != value) {
@@ -1025,6 +1037,9 @@ static void InitMenuDefaults() {
         g_menu_items[kMenuDepthOfField].options = {"PADRAO DO JOGO", "DESLIGADA"};
         g_menu_items[kMenuSceneDistance].label = "DISTANCIA DA VEGETACAO";
         g_menu_items[kMenuPropsDistance].label = "DISTANCIA DOS OBJETOS";
+        g_menu_items[kMenuAnisotropy].label = "FILTRO DE TEXTURAS";
+        g_menu_items[kMenuAnisotropy].options = {"PADRAO DO JOGO", "ANISOTROPICO 2X", "ANISOTROPICO 4X", "ANISOTROPICO 8X",
+                                                 "ANISOTROPICO 16X"};
         g_menu_items[kMenuDisplayMode].label = "MODO DE TELA";
         g_menu_items[kMenuDisplayMode].options = {"TELA CHEIA", "JANELA"};
         g_menu_items[kMenuFps].label = "TAXA DE QUADROS";
@@ -1136,6 +1151,8 @@ static void InitMenuDefaults() {
     g_menu_items[kMenuSceneDistance].selected = dist == kSceneDistances.end() ? 0 : static_cast<int>(dist - kSceneDistances.begin());
     const auto prop = std::ranges::find(kPropDistanceSquared, g_props_distance_squared.load());
     g_menu_items[kMenuPropsDistance].selected = prop == kPropDistanceSquared.end() ? 0 : static_cast<int>(prop - kPropDistanceSquared.begin());
+    const auto aniso = std::ranges::find(kAnisotropyLevels, render::GetAnisotropy());
+    g_menu_items[kMenuAnisotropy].selected = aniso == kAnisotropyLevels.end() ? 4 : static_cast<int>(aniso - kAnisotropyLevels.begin());
     g_menu_items[kMenuGamma].selected = g_img_vals[kImgGamma - kImgBrightness];
     g_menu_items[kMenuSharpness].selected = g_img_vals[kImgSharpness - kImgBrightness];
     for (size_t i = 0; i < g_graphics_saved.size(); ++i) g_graphics_saved[i] = g_menu_items[i].selected.load();
@@ -1207,7 +1224,7 @@ static void PreviewCurrentTrophySound() {
 }
 
 static int VideoMenuItemCount() {
-    return g_graphics_from_options.load() ? kMenuSharpness + 1 : kMenuCount;
+    return g_graphics_from_options.load() ? kMenuGraphicsLast + 1 : kMenuCount;
 }
 
 std::string VideoMenuValue(int index, bool pt) {
@@ -4127,17 +4144,22 @@ bool DrawNativeGraphicsPage(OverlayCanvas& canvas) {
                         aa[std::clamp(renderer.ActiveAntiAliasing(), 0, 5)];
     text(status, cx, cy - 287 * scale, 29 * scale, selected, 1);
     const char* const labels_pt[] = {"Resolução base", "Resolução alvo", "Escala interna", "Upscaler", "Antisserrilhado",
-        "Profundidade de campo", "Distância da vegetação", "Distância dos objetos", "Modo de tela", "Taxa de quadros", "Contador de FPS", "Gama", "Nitidez"};
+        "Profundidade de campo", "Distância da vegetação", "Distância dos objetos", "Filtro de texturas", "Modo de tela", "Taxa de quadros",
+        "Contador de FPS", "Gama", "Nitidez"};
     const char* const labels_en[] = {"Base resolution", "Target resolution", "Render scale", "Upscaler", "Anti-aliasing",
-        "Depth of field", "Vegetation distance", "Prop distance", "Display mode", "Frame rate", "FPS counter", "Gamma", "Sharpness"};
-    static_assert(std::size(labels_pt) == kMenuSharpness + 1 && std::size(labels_en) == kMenuSharpness + 1);
+        "Depth of field", "Vegetation distance", "Prop distance", "Texture filtering", "Display mode", "Frame rate", "FPS counter", "Gamma",
+        "Sharpness"};
+    static_assert(std::size(labels_pt) == kMenuGraphicsLast + 1 && std::size(labels_en) == kMenuGraphicsLast + 1);
+    // as linhas dividem o espaco entre o status e o rodape (eram 13 linhas de 42)
+    const float row = std::min(42.0f, 535.0f / (kMenuGraphicsLast + 1)) * scale;
+    const float row_text = row * (39.0f / 42.0f);
     float y = cy - 241.0f * scale;
-    for (int i = 0; i <= kMenuSharpness; ++i) {
+    for (int i = 0; i <= kMenuGraphicsLast; ++i) {
         const u32 color = i == g_menu_selected ? selected : yellow;
         const std::string value = VideoMenuValue(i, pt);
-        text(pt ? labels_pt[i] : labels_en[i], left, y, 39.0f * scale, color, 0);
-        text(value, right, y, 39.0f * scale, color, 2);
-        y += 42.0f * scale;
+        text(pt ? labels_pt[i] : labels_en[i], left, y, row_text, color, 0);
+        text(value, right, y, row_text, color, 2);
+        y += row;
     }
     if (g_save_confirm_timer > 0) {
         --g_save_confirm_timer;
@@ -4382,10 +4404,12 @@ void QueueStatsOverlay() {
         constexpr u32 kWhite = 0xFFFFFFFF, kGray = 0xFFA0A0A0, kCyan = 0xFFE0C040;
 
         float scale_ui = client.bottom >= 1400 ? 1.5f : (client.bottom >= 1000 ? 1.0f : 0.75f);
-        scale_ui = std::min(scale_ui, std::min(client.right / 820.0f, client.bottom / 700.0f));
-        float box_w = 780.0f * scale_ui;
         const bool native_graphics = g_graphics_from_options.load();
-        float box_h = (native_graphics ? 560.0f : 668.0f) * scale_ui;
+        // altura pelas linhas: cabecalho (104) + linhas + rodape (~62)
+        const float box_units = 104.0f + VideoMenuItemCount() * (native_graphics ? 37.0f : 29.0f) + 62.0f;
+        scale_ui = std::min(scale_ui, std::min(client.right / 820.0f, client.bottom / (box_units + 30.0f)));
+        float box_w = 780.0f * scale_ui;
+        float box_h = box_units * scale_ui;
         float box_x0 = (client.right - box_w) / 2.0f;
         float box_y0 = (client.bottom - box_h) / 2.0f;
         float box_x1 = box_x0 + box_w;

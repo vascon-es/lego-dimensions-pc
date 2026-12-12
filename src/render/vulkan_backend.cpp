@@ -748,6 +748,11 @@ int g_gpl_mode = -1; // -1 automatico, 0 desligado, 1 ligado
 const char* g_gpl_reason = "";
 
 
+// Filtro anisotropico (SetAnisotropy): 0 = o pedido do jogo, 2..16 = forcado. Sem o recurso na GPU, desligado.
+std::atomic<int> g_anisotropy{16};
+bool g_anisotropy_supported = false;
+float g_max_anisotropy = 1.0f;
+
 bool CreateDevice() {
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -820,6 +825,11 @@ bool CreateDevice() {
     g.independent_blend = have.features.independentBlend;
     want13.dynamicRendering = VK_TRUE; // nucleo do 1.3; e o VK_KHR_dynamic_rendering promovido
     want.features.independentBlend = have.features.independentBlend;
+    // Filtro anisotropico: sem ele as texturas vistas de lado ou de longe (chao, paredes, cenario distante) caem nos mipmaps
+    // pequenos e ficam borradas, com ou sem a profundidade de campo do jogo.
+    want.features.samplerAnisotropy = have.features.samplerAnisotropy;
+    g_anisotropy_supported = have.features.samplerAnisotropy;
+    g_max_anisotropy = std::max(1.0f, g.properties.limits.maxSamplerAnisotropy);
     want.features.shaderImageGatherExtended = have.features.shaderImageGatherExtended; // textureGather com offsets (sombras)
     want.features.sampleRateShading = have.features.sampleRateShading;                 // modulos que leem gl_SampleID / interpolam por amostra
     want.features.occlusionQueryPrecise = have.features.occlusionQueryPrecise;
@@ -4018,10 +4028,26 @@ bool ResolveTextureView(u64 key, u32 view_type, VkImageView* view) {
     return true;
 }
 
-VkSampler GetGameSampler(u32 wrap_u, u32 wrap_v, bool point, u32 compare, u32 border, u32 lod, u32 filter) {
+// Nivel anisotropico de um S# (1 = sem). So texturas filtradas com mipmaps e sem comparacao (os alvos da tela e as
+// sombras ficam como estao). Forcado pelo ajuste; no "padrao do jogo", a razao do dword 0 quando o filtro de reducao e
+// anisotropico (bits 22..23 do dword 2).
+u32 SamplerAnisotropy(bool point, u32 compare, u32 filter, u32 word0) {
+    const u32 mip_filter = (filter >> 26) & 3;
+    if (!g_anisotropy_supported || point || mip_filter == 0 || (compare & 7)) {
+        return 1;
+    }
+    const int forced = g_anisotropy.load(std::memory_order_relaxed);
+    const u32 game = ((filter >> 22) & 3) >= 2 ? 1u << std::min<u32>((word0 >> 9) & 7, 4) : 1u;
+    const u32 level = forced > 0 ? static_cast<u32>(forced) : game;
+    return std::clamp<u32>(level, 1, static_cast<u32>(g_max_anisotropy));
+}
+
+VkSampler GetGameSampler(u32 wrap_u, u32 wrap_v, bool point, u32 compare, u32 border, u32 lod, u32 filter, u32 word0) {
     const u32 mip_filter = (filter >> 26) & 3; // 0 = sem mip, 1 = ponto, 2 = linear
+    const u32 anisotropy = SamplerAnisotropy(point, compare, filter, word0);
     const u64 key = (wrap_u & 3) | ((wrap_v & 3) << 2) | (point ? 16u : 0u) | ((compare & 7) << 5) | ((border & 3) << 8) |
-                    (static_cast<u64>(lod & 0xFFFFFF) << 12) | (static_cast<u64>(mip_filter) << 36) | (static_cast<u64>(filter & 0x3FFF) << 38);
+                    (static_cast<u64>(lod & 0xFFFFFF) << 12) | (static_cast<u64>(mip_filter) << 36) | (static_cast<u64>(filter & 0x3FFF) << 38) |
+                    (static_cast<u64>(anisotropy & 31) << 52);
     if (const auto found = g.game_samplers.find(key); found != g.game_samplers.end()) {
         return found->second;
     }
@@ -4042,6 +4068,10 @@ VkSampler GetGameSampler(u32 wrap_u, u32 wrap_v, bool point, u32 compare, u32 bo
         info.maxLod = std::min(info.maxLod, info.minLod + 0.25f);
     }
     info.mipLodBias = static_cast<float>(static_cast<s32>((filter & 0x3FFF) << 18) >> 18) / 256.0f; // 14 bits com sinal, 6.8
+    if (anisotropy > 1) {
+        info.anisotropyEnable = VK_TRUE;
+        info.maxAnisotropy = static_cast<float>(anisotropy);
+    }
     info.addressModeU = kModes[wrap_u & 3];
     info.addressModeV = kModes[wrap_v & 3];
     info.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -8064,7 +8094,7 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw) {
     }
     for (u32 i = 0; i < draw.sampler_count; ++i) {
         const GameDraw::Sampler& sm = draw.samplers[i];
-        queued.samplers[queued.sampler_count++] = {sm.binding, GetGameSampler(sm.wrap_u, sm.wrap_v, sm.point, sm.compare, sm.border, sm.lod, sm.filter),
+        queued.samplers[queued.sampler_count++] = {sm.binding, GetGameSampler(sm.wrap_u, sm.wrap_v, sm.point, sm.compare, sm.border, sm.lod, sm.filter, sm.word0),
                                                    {sm.wrap_u, sm.wrap_v, sm.point ? 1u : 0u, sm.compare, sm.border, sm.lod, sm.filter}};
     }
     std::memcpy(queued.push, draw.push, sizeof(queued.push));
@@ -9181,6 +9211,16 @@ int GetAntiAliasing() {
 void GetTemporalUpscaler(int* major, bool* native) {
     *major = g_ffx_wanted.load(std::memory_order_relaxed);
     *native = g_ffx_native.load(std::memory_order_relaxed);
+}
+
+int GetAnisotropy() {
+    return g_anisotropy.load(std::memory_order_relaxed);
+}
+
+void SetAnisotropy(int level) {
+    level = level <= 0 ? 0 : level <= 2 ? 2 : level <= 4 ? 4 : level <= 8 ? 8 : 16;
+    g_anisotropy = level;
+    std::printf("[RENDER] anisotropic filtering: %s\n", level ? (std::to_string(level) + "x").c_str() : "game default");
 }
 
 void SetAntiAliasing(int mode) {
