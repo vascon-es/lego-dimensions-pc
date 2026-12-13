@@ -10,13 +10,14 @@ novos entram na tabela do PATCH):
   - cada fala .CBX vira .ogg (Vorbis, 44,1 kHz, mono, como as do PS4) e cada cena .MSF vira .ogg (44,1 kHz, mesmos
     canais), no caminho do PS4 (o PS3 junta tudo numa pasta so): o caminho certo e achado pelo nome do arquivo entre os
     .ogg _eng do jogo, inclusive os raros nomes em comum com pacotes Year 2;
-  - falas que o jogo espera em _spa / _ita (configuracao com Localise) mas que o pacote do PS3 nao tem ganham uma copia
-    da versao MEX (espanhol) ou ENG (italiano), para nao ficarem mudas;
+  - a atualizacao do Wii U fornece faixas nativas em _spa / _ita para o PATCH da base e a wave 1; elas entram quando
+    o jogo alvo tem a fala inglesa e ainda nao tem a faixa localizada;
   - \\audio\\localisation.txt do jogo com Spanish SPA e Italian ITA ligados.
---wiiu extrai textos e vozes nativas SPA/ITA das waves 2, 3, 3b, 4 e 5 da atualizacao v352. --wiiu-dlc extrai as vozes
-nativas das DLCs Wii U 10-14 (Adventure Time, A-Team, Ghostbusters, Harry Potter e Mission: Impossible); a languagepack
-Wii U 15 tambem cobre dois nomes de fala do LEGO Batman Movie. As vozes dos waves 2-5 ja existem nos DLCs PS4 e nao
-sao duplicadas no mod. Outros packs sem fonte correspondente continuam sem audio localizado; nao se inventa fallback.
+--wiiu extrai textos, faixas nativas do PATCH e vozes SPA/ITA das waves 1, 2, 3, 3b, 4 e 5 da atualizacao v352.
+--wiiu-dlc extrai as vozes nativas das DLCs Wii U 10-14 (Adventure Time, A-Team, Ghostbusters, Harry Potter e
+Mission: Impossible); tambem mapeia os nomes da languagepack Wii U 15 para todos os caminhos ingleses correspondentes
+no jogo alvo (incluindo base, pacotes e charcache). Faixas que ja existem no jogo alvo nao sao duplicadas no mod.
+Nenhum audio de outra lingua e usado como fallback.
 
 Precisa de vgmstream-cli (decodifica o .CBX) e ffmpeg com libvorbis.
 Textos (4.5.1): o pacote do PS3 nao traz textos (o text.csv dele so tem o cabecalho). Os textos em castelhano e italiano
@@ -27,7 +28,7 @@ uso: python idiomas_ps3.py [--pacote DLC15.DAT.zip|PASTA] [--wiiu ATUALIZACAO_WI
      [--wiiu-dlc DLCs_WIIU.part1.rar|PASTA]
      --app0 JOGO [--patch PASTA] --saida PORT\\mods\\idiomas_ps3_es_it
      [--vgmstream vgmstream-cli.exe] [--ffmpeg ffmpeg.exe] [--linguas spa,ita] [--tarefas N]
-Linhas: CONVERTIDO <n>, COPIA <n>, PRONTO <pasta>, AVISO ..., ERRO ...
+Linhas: CONVERTIDO <n>, VOZES <fonte> ..., PRONTO <pasta>, AVISO ..., ERRO ...
 """
 import argparse
 import concurrent.futures
@@ -51,8 +52,6 @@ PACK_ROOT = 'ADDITIONALCONTENT/OPUS_LANGUAGEPACK/AUDIO/'
 DIALOGUE = re.compile(r'^(.*\\audio\\(?:vo\\dx|streams\\cutscenes)\\.*)_([a-z]{3})\.ogg$')
 # pacotes do ano 2: as configuracoes deles nao tem Localise "Spa"/"Ita" (o jogo toca o ingles)
 YEAR2 = re.compile(r'^\\additionalcontent\\opus_')
-# lingua que falta -> de qual lingua do PS4 vem a copia
-FALLBACK = {'spa': ('mex', 'eng'), 'ita': ('eng',)}
 LOCALISATION = '\\audio\\localisation.txt'
 LOCALISATION_ON = {'spa': ('Spanish', 'SPA'), 'ita': ('Italian', 'ITA')}
 NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
@@ -188,7 +187,7 @@ def find_tool(given, names, extra_dirs=()):
 def build_voices(args):
     langs = [l.strip().lower() for l in args.linguas.split(',') if l.strip()]
     for l in langs:
-        if l not in FALLBACK:
+        if l not in ('spa', 'ita'):
             raise ValueError('lingua sem suporte: %s (use spa, ita)' % l)
     tools = {
         'vgmstream': find_tool(args.vgmstream, ['vgmstream-cli.exe', 'vgmstream-cli'],
@@ -201,7 +200,7 @@ def build_voices(args):
     patch = args.patch or find_patch(args.app0)
     say('lendo as tabelas do jogo...')
     files = game_files(args.app0, patch, args.addcont)
-    # nome-base -> caminhos do PS4 onde a fala existe em ingles; guarda OPUS em separado para nao alterar o fallback.
+    # nome-base -> caminhos do PS4 onde a fala existe em ingles; mantem OPUS em separado para evitar cruzar packs.
     homes, year2_homes, have = {}, {}, {}
     for name in files:
         m = DIALOGUE.match(name)
@@ -269,28 +268,6 @@ def build_voices(args):
             shutil.copyfile(src, dest)
     say('CONVERTIDO %d (erros: %d, copias: %d)' % (done, errors, len(copies)))
 
-    # falas que o jogo espera na lingua (Localise) e que nem o PS4 nem o PS3 tem: copia da MEX / ENG
-    filled = 0
-    made = {os.path.normcase(d) for _, d in jobs}
-    for stem, present in sorted(have.items()):
-        if 'eng' not in present or YEAR2.match(stem):
-            continue
-        for lang in langs:
-            if lang in present:
-                continue
-            dest = os.path.join(out, (stem + '_' + lang + '.ogg').lstrip('\\'))
-            if os.path.normcase(dest) in made or os.path.isfile(dest):
-                continue
-            donor = next((d for d in FALLBACK[lang] if d in present), None)
-            if not donor:
-                continue
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
-            with open(dest + '.part', 'wb') as f:
-                f.write(read_game_file(files[stem + '_' + donor + '.ogg']))
-            os.replace(dest + '.part', dest)
-            filled += 1
-    say('COPIA %d falas sem versao do PS3 (espanhol <- MEX, italiano <- ENG)' % filled)
-
     # localisation.txt: liga Spanish / Italian (o jogo escolhe a lingua do audio por este arquivo)
     entry = files.get(LOCALISATION)
     if not entry:
@@ -317,8 +294,9 @@ TEXT_REFERENCE = os.path.join('textos', 'text.csv')  # o mods.py procura este ar
 WIIU_STORY_DLC = tuple('DLC%d.DAT2' % n for n in range(10, 15))
 WIIU_STORY_PATH = re.compile(r'^\\additionalcontent\\opus_(?:adventuretime|ateam|ghostbusters|harrypotter|missionimpossible)\\', re.IGNORECASE)
 WIIU_LANGUAGEPACK_DLC = 'DLC15.DAT2'
-WIIU_YEAR2_DLC = ('DLC16.DAT', 'DLC21.DAT', 'DLC24.DAT', 'DLC27.DAT', 'DLC30.DAT')
-WIIU_YEAR2_PATH = re.compile(r'^\\additionalcontent\\opus_tagcharswave(?:2|3|3b|4|5)\\', re.IGNORECASE)
+WIIU_CHARACTER_DLC = ('DLC9.DAT', 'DLC16.DAT', 'DLC21.DAT', 'DLC24.DAT', 'DLC27.DAT', 'DLC30.DAT')
+WIIU_CHARACTER_PATH = re.compile(r'^\\additionalcontent\\opus_tagcharswave(?:1|2|3|3b|4|5)\\', re.IGNORECASE)
+WIIU_PATCH_PATH = re.compile(r'^\\audio\\(?:vo\\dx|streams\\cutscenes)\\', re.IGNORECASE)
 
 
 def wiiu_dat_files(path, wanted, tools_7z):
@@ -435,15 +413,19 @@ def wiiu_native_voices(dats, dlcs, path_filter, out, app0, patch, addcont, langs
     return written, already
 
 
-def wiiu_languagepack_year2_voices(dat, out, app0, patch, addcont, langs):
-    """Mapeia nomes de fala da languagepack do Wii U para os raros equivalentes ausentes nos OPUS do Ano 2 PS4."""
+def wiiu_languagepack_voices(dat, out, app0, patch, addcont, langs):
+    """Mapeia nomes da languagepack Wii U para todos os caminhos com uma fala inglesa correspondente no jogo alvo."""
     files = game_files(app0, patch, addcont)
     targets = {}
     for path in files:
         match = DIALOGUE.match(path)
-        if match and match.group(2) == 'eng' and YEAR2.match(path):
-            targets.setdefault(path.rsplit('\\', 1)[1][:-8], []).append(path[:-8])
+        if match and match.group(2) == 'eng':
+            audio = path[path.find('\\audio\\'):]
+            targets.setdefault(audio[:-8], []).append(path[:-8])
     written = {lang: 0 for lang in langs}
+    already = {lang: 0 for lang in langs}
+    replaced_fallback = {lang: 0 for lang in langs}
+    preserved = {lang: 0 for lang in langs}
     for name, usize, zsize, offset, packed in nu2toc.read_toc(dat):
         path = name.lower()
         match = DIALOGUE.match(path)
@@ -452,8 +434,8 @@ def wiiu_languagepack_year2_voices(dat, out, app0, patch, addcont, langs):
         _stem, lang = match.groups()
         if lang not in langs:
             continue
-        basename = path.rsplit('\\', 1)[1][:-8]
-        for stem in targets.get(basename, ()):
+        audio = path[path.find('\\audio\\'):]
+        for stem in targets.get(audio[:-8], ()):
             if stem + '_eng.ogg' not in files:
                 continue
             localized = stem + '_' + lang + '.ogg'
@@ -469,15 +451,32 @@ def wiiu_languagepack_year2_voices(dat, out, app0, patch, addcont, langs):
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             if os.path.exists(dest):
                 with open(dest, 'rb') as f:
-                    if f.read() != data:
-                        raise ValueError('o mod ja tem uma faixa diferente em %s; nao vou sobrescreve-la' % localized)
+                    existing = f.read()
+                if existing == data:
+                    already[lang] += 1
+                    continue
+                donors = ('mex', 'eng') if lang == 'spa' else ('eng',)
+                donor = next((files.get(stem + '_' + code + '.ogg') for code in donors
+                              if files.get(stem + '_' + code + '.ogg')), None)
+                if not donor or existing != read_game_file(donor):
+                    preserved[lang] += 1
+                    continue
+                with open(dest + '.part', 'wb') as f:
+                    f.write(data)
+                os.replace(dest + '.part', dest)
+                replaced_fallback[lang] += 1
+                continue
             else:
                 with open(dest + '.part', 'wb') as f:
                     f.write(data)
                 os.replace(dest + '.part', dest)
-            written[lang] += 1
-    say('VOZES Wii U languagepack Year 2 (novas no mod): %s' %
-        ', '.join('%s=%d' % (lang.upper(), count) for lang, count in sorted(written.items())))
+                written[lang] += 1
+    say('VOZES Wii U languagepack (novas): %s; iguais ja presentes: %s; fallback antigo substituido por faixa nativa: %s; '
+        'outra faixa preexistente preservada: %s' %
+        (', '.join('%s=%d' % (lang.upper(), count) for lang, count in sorted(written.items())),
+         ', '.join('%s=%d' % (lang.upper(), count) for lang, count in sorted(already.items())),
+         ', '.join('%s=%d' % (lang.upper(), count) for lang, count in sorted(replaced_fallback.items())),
+         ', '.join('%s=%d' % (lang.upper(), count) for lang, count in sorted(preserved.items()))))
     return written
 
 
@@ -488,17 +487,20 @@ def build(args):
     code = build_voices(args) if args.pacote else 0
     if args.wiiu:
         tool = find_tool(args.sete_z, ['7z.exe', '7z'], [os.path.join(HERE, '..', '7zip')])
-        dats, work = wiiu_dat_files(args.wiiu, ('PATCH.DAT',) + WIIU_YEAR2_DLC, tool)
+        dats, work = wiiu_dat_files(args.wiiu, ('PATCH.DAT',) + WIIU_CHARACTER_DLC, tool)
         try:
             if 'PATCH.DAT' in dats:
                 wiiu_text(dats['PATCH.DAT'], out)
-            elif not any(dlc in dats for dlc in WIIU_YEAR2_DLC):
+            elif not any(dlc in dats for dlc in WIIU_CHARACTER_DLC):
                 raise ValueError('PATCH.DAT ou DLCs de voz do Ano 2 do Wii U nao encontrados')
             langs = [l.strip().lower() for l in args.linguas.split(',') if l.strip()]
             if any(lang not in ('spa', 'ita') for lang in langs):
                 raise ValueError('linguas sem suporte: use spa,ita')
-            wiiu_native_voices(dats, WIIU_YEAR2_DLC, WIIU_YEAR2_PATH, out, args.app0,
-                               args.patch or find_patch(args.app0), args.addcont, langs, 'Wii U Year 2 character waves')
+            if 'PATCH.DAT' in dats:
+                wiiu_native_voices(dats, ('PATCH.DAT',), WIIU_PATCH_PATH, out, args.app0,
+                                   args.patch or find_patch(args.app0), args.addcont, langs, 'Wii U base PATCH')
+            wiiu_native_voices(dats, WIIU_CHARACTER_DLC, WIIU_CHARACTER_PATH, out, args.app0,
+                               args.patch or find_patch(args.app0), args.addcont, langs, 'Wii U character waves 1-5')
         finally:
             if work:
                 shutil.rmtree(work, ignore_errors=True)
@@ -515,22 +517,22 @@ def build(args):
                 wiiu_native_voices(dats, WIIU_STORY_DLC, WIIU_STORY_PATH, out, args.app0,
                                    args.patch or find_patch(args.app0), args.addcont, langs, 'Wii U Year 2 story packs')
             if WIIU_LANGUAGEPACK_DLC in dats:
-                wiiu_languagepack_year2_voices(dats[WIIU_LANGUAGEPACK_DLC], out, args.app0,
-                                               args.patch or find_patch(args.app0), args.addcont, langs)
+                wiiu_languagepack_voices(dats[WIIU_LANGUAGEPACK_DLC], out, args.app0,
+                                         args.patch or find_patch(args.app0), args.addcont, langs)
         finally:
             if work:
                 shutil.rmtree(work, ignore_errors=True)
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, 'LEIA-ME.txt'), 'w', encoding='utf-8') as f:
-        f.write('Vozes do PS3 (DLC15), textos em castelhano e italiano e faixas nativas do Wii U para as DLCs de historia '
-                '10-14 e dois nomes do LEGO Batman Movie. As DLCs PS4 ja trazem as vozes dos waves de personagens 2, 3, '
-                '3b, 4 e 5; elas nao sao duplicadas no mod. Outros packs sem fonte nativa continuam sem dublagem; nenhum '
-                'idioma e usado como fallback.\n'
+        f.write('Vozes do PS3 (DLC15), textos em castelhano e italiano e faixas nativas do Wii U para a base, waves de '
+                'personagens 1-5, DLCs de historia 10-14 e caminhos de fala correspondentes da languagepack DLC15. '
+                'Faixas que ja existem no jogo alvo nao sao duplicadas. Outros packs sem fonte nativa continuam sem '
+                'dublagem; nenhum idioma e usado como fallback.\n'
                 'Gerado por tools\\setup\\idiomas_ps3.py.\nNo launcher: Configuracoes > Jogo > Idioma = Espanol '
                 '(Castellano) ou Italiano.\nPara desligar, ponha o nome desta pasta no mods\\desligados.txt.\n\n'
                 'PS3 DLC15 voices and native Wii U voices/text, built by tools\\setup\\idiomas_ps3.py. Native audio is '
-                'included for story DLCs 10-14 and two matching LEGO Batman Movie lines. The PS4 DLCs already contain '
-                'character waves 2, 3, 3b, 4 and 5, so the mod does not duplicate them. Other packs without a native source '
+                'included for the base PATCH, character waves 1-5, story DLCs 10-14, and matching paths from the DLC15 '
+                'languagepack. Tracks already present in the target game are not duplicated. Other packs without a native source '
                 'remain undubbed. No other language is used as a fallback. '
                 '\nIn the launcher: Settings > Game > Language = Espanol (Castellano) or '
                 'Italiano.\nTo turn it off, add this folder name to mods\\desligados.txt.\n')
@@ -539,9 +541,9 @@ def build(args):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='LEGO Dimensions PC: vozes (PS3) e textos (Wii U) em castelhano / italiano')
+    parser = argparse.ArgumentParser(description='LEGO Dimensions PC: vozes PS3/Wii U e textos em castelhano / italiano')
     parser.add_argument('--pacote', default='', help='DLC15 do PS3 (.zip ou pasta extraida): as vozes')
-    parser.add_argument('--wiiu', default='', help='atualizacao do Wii U (.rar, pasta ou DAT): textos e vozes nativas do Ano 2')
+    parser.add_argument('--wiiu', default='', help='atualizacao do Wii U (.rar, pasta ou DAT): textos, PATCH e waves 1-5')
     parser.add_argument('--wiiu-dlc', default='', help='DLCs do Wii U: vozes nativas de historia DLC10-DLC15')
     parser.add_argument('--7z', dest='sete_z', default='', help='7z.exe (para abrir o .rar do Wii U)')
     parser.add_argument('--app0', required=True, help='pasta do jogo do PS4 (CUSA01176 / CUSA00935)')

@@ -106,13 +106,13 @@ remain compatible.
 
 The 4.5.2 installer and portable ZIP include the Castilian Spanish and Italian voices and text in `mods\idiomas_ps3_es_it`. Choose **Español (Castellano)** or **Italiano** under **Settings > Game > Language**; no separate language download or manual mod installation is needed. The bundled text reference can restore language columns missing from a fan-translated `text.csv`.
 
-Spanish is **Español (Castellano)** (Spain). The PS3 language pack (`DLC15`, `OPUS_LanguagePack`) supplies many base-game and Year 1 voices. Native Wii U sources add Year 2 voices for Adventure Time, The A-Team, Ghostbusters, Harry Potter and Mission: Impossible, plus two matching LEGO Batman Movie lines. The mod enables Spanish / Italian in `audio\localisation.txt` and is included in the releases. Other Year 2 story packs still lack a matching source and can have missing dialogue; the mod does not substitute English or Mexican Spanish for those tracks.
+Spanish is **Español (Castellano)** (Spain). The PS3 language pack (`DLC15`, `OPUS_LanguagePack`) supplies many base-game voices. Native Wii U sources add base PATCH voices, character waves 1–5, story DLCs Adventure Time, The A-Team, Ghostbusters, Harry Potter and Mission: Impossible, and matching voice names from the Wii U language pack. The mod enables Spanish / Italian in `audio\localisation.txt` and is included in the releases. The Wii U dump has no matching source for the Fantastic Beasts, LEGO Batman Movie story, or Goonies packs, so those packs can still have missing dialogue. The mod does not substitute English or Mexican Spanish for those tracks.
 
 ```
 python tools\setup\idiomas_ps3.py --pacote DLC15.DAT.zip --wiiu <Wii U update part1.rar> --wiiu-dlc <Wii U DLC archive part1.rar> --app0 <game folder> --addcont <PS4 DLC folder> --saida <port>\mods\idiomas_ps3_es_it
 ```
 
-It needs `vgmstream-cli` (for the PS3 `.CBX` voice files; `--vgmstream`) and `ffmpeg` with libvorbis. The Wii U update (v352, EUR) supplies the text reference and character-wave audio; the Wii U DLC archive supplies native tracks for the five story packs listed above. Pass your PS4 DLC folder with `--addcont` so the builder can match paths. Voice coverage depends on the content pack.
+It needs `vgmstream-cli` (for the PS3 `.CBX` voice files; `--vgmstream`) and `ffmpeg` with libvorbis. The Wii U update (v352, EUR) supplies the text reference, native base PATCH voices, and character-wave audio; the Wii U DLC archive supplies native tracks for the five story packs listed above. Pass your PS4 DLC folder with `--addcont` so the builder can match paths. Voice coverage depends on the content pack.
 
 The PS3 pack has no text. The included mod also contains the Castilian and Italian menus and subtitles, plus a full text reference that can restore missing columns in a fan-translated `text.csv`. To rebuild those text assets yourself, add `--wiiu` with your own Wii U update (v352, EUR: the first `.rar` part, its folder or its `content\PATCH.DAT`); the update's `text.csv` has all 13 languages with the PS4 1.24 labels and goes to `<mod>\textos\text.csv`.
 
