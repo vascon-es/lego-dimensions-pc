@@ -17,6 +17,7 @@
 
 #include <timeapi.h>
 
+#include "common/simd.h"
 #include "hle/overrides/hle_radar.h"
 #include "hle/hle_log.h"
 #include "hle/overrides/hle_equeue.h"
@@ -1223,6 +1224,8 @@ int main(int argc, char** argv) {
 
     const std::filesystem::path root = FindRoot(argc, argv);
     hle::videoout::SetGraphicsIniRoot(root);
+    // AVX-512 (opcional): ligado se a CPU tiver; launcher.ini avx512=0 ou --no-avx512 desliga
+    simd::SetAvx512Enabled(GetPrivateProfileIntW(L"launcher", L"avx512", 1, (root / "launcher.ini").wstring().c_str()) != 0);
 
     // Carrega resolucao e tela cheia do launcher.ini como padrao se nao informados na linha de comando
     {
@@ -1376,6 +1379,8 @@ int main(int argc, char** argv) {
             lang::SetFromCode(argv[++i]);
         } else if (!std::strcmp(argv[i], "--background-pad")) {
             hle::SetPadBackgroundInput(true); // Fase 60: o controle vale mesmo com a janela fora de foco
+        } else if (!std::strcmp(argv[i], "--avx512") || !std::strcmp(argv[i], "--no-avx512")) {
+            simd::SetAvx512Enabled(!std::strcmp(argv[i], "--avx512"));
         } else if (!std::strcmp(argv[i], "--aa") && i + 1 < argc) { // 1.9.1: taa | off | fsraa3 | fsraa4 | xessaa
             const char* aa = argv[++i];
             render::SetAntiAliasing(!std::strcmp(aa, "taa") ? 1 : !std::strcmp(aa, "spatial") ? 2 : 0);
@@ -1620,6 +1625,7 @@ int main(int argc, char** argv) {
     if (!selftest) {
         hle::log::StartCapture();
     }
+    std::printf("[CPU] AVX-512: %s\n", simd::Avx512Active() ? "on" : simd::Avx512Supported() ? "off (turned off in the options)" : "not supported by this CPU");
 
     // ---- 0. overrides: precisam estar na tabela antes das relocacoes ------
     const hle::OverrideStats ov = hle::InstallOverrides();

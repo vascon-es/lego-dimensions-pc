@@ -1,4 +1,5 @@
 #include "render/vulkan_backend.h"
+#include "common/simd.h"
 #include "render/fsr1_spv.h" // 1.9.1: AMD FidelityFX FSR 1, TAA e entradas dos upscalers (SPIR-V gerado)
 
 #include <algorithm>
@@ -2337,7 +2338,7 @@ bool g_vk_cache_saved_after_prewarm = false;
 
 struct PipelineCacheFileHeader {
     u32 magic = 0x4350444C; // "LDPC"
-    u32 version = 1;
+    u32 version = 2; // 1: checksum FNV-1a byte a byte (ainda aceito); 2: simd::HashBuffer
     u32 vendor = 0, device = 0, driver = 0, reserved = 0;
     u64 bytes = 0, checksum = 0;
 };
@@ -2373,11 +2374,13 @@ void CreatePipelineCache() {
         return;
     }
     std::vector<u8> data;
+    double check_ms = 0;
     const char* why = "no file";
     if (std::FILE* f = _wfopen(PipelineCachePath().c_str(), L"rb")) {
         PipelineCacheFileHeader header;
-        const PipelineCacheFileHeader expected{0x4350444C, 1, g.properties.vendorID, g.properties.deviceID, g.properties.driverVersion};
-        if (std::fread(&header, sizeof(header), 1, f) != 1 || header.magic != expected.magic || header.version != expected.version) {
+        const PipelineCacheFileHeader expected{0x4350444C, 2, g.properties.vendorID, g.properties.deviceID, g.properties.driverVersion};
+        if (std::fread(&header, sizeof(header), 1, f) != 1 || header.magic != expected.magic ||
+            (header.version != 1 && header.version != expected.version)) {
             why = "unknown format, discarded";
         } else if (header.vendor != expected.vendor || header.device != expected.device || header.driver != expected.driver) {
             why = "from another GPU or driver, discarded";
@@ -2385,7 +2388,12 @@ void CreatePipelineCache() {
             why = "invalid size, discarded";
         } else {
             data.resize(header.bytes);
-            if (std::fread(data.data(), 1, data.size(), f) != data.size() || Fnv1a64(data.data(), data.size()) != header.checksum) {
+            // o arquivo passa de 300 MB: o checksum antigo, byte a byte, custava centenas de ms em cada abertura
+            const bool complete = std::fread(data.data(), 1, data.size(), f) == data.size();
+            const auto check_start = std::chrono::steady_clock::now();
+            const u64 checksum = header.version == 1 ? Fnv1a64(data.data(), data.size()) : simd::HashBuffer(data.data(), data.size());
+            check_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - check_start).count();
+            if (!complete || checksum != header.checksum) {
                 why = "corrupted (checksum mismatch), discarded";
                 data.clear();
             } else {
@@ -2428,7 +2436,8 @@ void CreatePipelineCache() {
     if (why) {
         std::printf("[PIPELINE-CACHE] starting empty: %s\n", why);
     } else {
-        std::printf("[PIPELINE-CACHE] %.1f MB read from %s\n", data.size() / 1048576.0, PipelineCachePath().string().c_str());
+        std::printf("[PIPELINE-CACHE] %.1f MB read from %s (checksum %.1f ms)\n", data.size() / 1048576.0, PipelineCachePath().string().c_str(),
+                    check_ms);
     }
 }
 
@@ -2449,9 +2458,9 @@ bool SavePipelineCacheFile(const char* reason) {
         return false;
     }
     data.resize(size);
-    PipelineCacheFileHeader header{0x4350444C, 1, g.properties.vendorID, g.properties.deviceID, g.properties.driverVersion};
+    PipelineCacheFileHeader header{0x4350444C, 2, g.properties.vendorID, g.properties.deviceID, g.properties.driverVersion};
     header.bytes = data.size();
-    header.checksum = Fnv1a64(data.data(), data.size());
+    header.checksum = simd::HashBuffer(data.data(), data.size());
     const std::filesystem::path path = PipelineCachePath();
     std::filesystem::path temp = path;
     temp += L".novo";

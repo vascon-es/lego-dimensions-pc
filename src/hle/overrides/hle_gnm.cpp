@@ -42,6 +42,7 @@
 #include <psapi.h>
 
 #include "hle/hle_perf.h"
+#include "common/simd.h"
 #include "common/shader_metadata.h"
 #include "hle/overrides/hle_equeue.h"
 #include "hle/overrides/hle_override.h"
@@ -3991,32 +3992,6 @@ __declspec(noinline) u64 RawSample(const u8* p, u64 bytes) {
     return hash;
 }
 
-u64 FullHash(const u8* p, u64 bytes) {
-    // Fase 61: 4 faixas independentes (a CPU faz as 4 multiplicacoes em paralelo; com uma faixa so, cada
-    // passo esperava o anterior). So e comparado com outro FullHash da mesma execucao.
-    u64 lane[4] = {0xC2B2AE3D27D4EB4Full ^ bytes, 0x165667B19E3779F9ull, 0x27D4EB2F165667C5ull, 0x9E3779B97F4A7C15ull};
-    u64 i = 0;
-    for (; i + 32 <= bytes; i += 32) {
-        u64 words[4];
-        std::memcpy(words, p + i, 32);
-        for (u32 k = 0; k < 4; ++k) {
-            lane[k] = (lane[k] ^ words[k]) * 0x9E3779B97F4A7C15ull;
-            lane[k] ^= lane[k] >> 32;
-        }
-    }
-    u64 hash = lane[0] ^ (lane[1] * 0xC2B2AE3D27D4EB4Full) ^ (lane[2] * 0x165667B19E3779F9ull) ^ (lane[3] * 0x27D4EB2F165667C5ull);
-    for (; i + 8 <= bytes; i += 8) {
-        u64 word;
-        std::memcpy(&word, p + i, 8);
-        hash = (hash ^ word) * 0x9E3779B97F4A7C15ull;
-        hash ^= hash >> 32;
-    }
-    for (; i < bytes; ++i) {
-        hash = (hash ^ p[i]) * 0x100000001B3ull;
-    }
-    return hash;
-}
-
 // Fase 61: orcamento de geometria por frame. Uma area nova traz centenas de buffers que completam os 3
 // frames de espera JUNTOS (e depois fazem a conferencia completa juntos, a cada 240 frames): 500 copias +
 // hashes no mesmo frame = 10 a 30 ms. Passou do orcamento, o que pode esperar espera: a promocao ao buffer
@@ -4158,7 +4133,7 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
         if (!SafeCopy(work, address, entry.bytes)) {
             return copy_to_ring();
         }
-        const u64 full = FullHash(work, entry.bytes);
+        const u64 full = simd::HashBuffer(work, entry.bytes);
         if (entry.full == full) {
             entry.sample = sample;
             entry.checked_frame = g_cache_frame;
@@ -4236,7 +4211,7 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
     entry.offset = offset;
     entry.bytes = extent;
     entry.sample = RawSample(work, extent);
-    entry.full = FullHash(work, extent);
+    entry.full = simd::HashBuffer(work, extent);
     entry.checked_frame = g_cache_frame;
     entry.max_index = ~0u;
     *static_offset = offset;
@@ -4788,17 +4763,9 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                 return;
             }
             if (g_index_size_track == 2) {
-                const u16* indices = reinterpret_cast<const u16*>(index_copy.data());
-                for (u32 i = 0; i < count; ++i) {
-                    max_index = std::max<u32>(max_index, indices[i]);
-                    min_index = std::min<u32>(min_index, indices[i]);
-                }
+                simd::IndexRange16(reinterpret_cast<const u16*>(index_copy.data()), count, &min_index, &max_index);
             } else {
-                const u32* indices = reinterpret_cast<const u32*>(index_copy.data());
-                for (u32 i = 0; i < count; ++i) {
-                    max_index = std::max(max_index, indices[i]);
-                    min_index = std::min(min_index, indices[i]);
-                }
+                simd::IndexRange32(reinterpret_cast<const u32*>(index_copy.data()), count, &min_index, &max_index);
             }
             if (entry) {
                 entry->min_index = min_index;
