@@ -10,6 +10,7 @@
 
 #include <windows.h>
 
+#include "hle/overrides/hle_kernel_memory.h"
 #include "hle/overrides/hle_override.h"
 
 namespace {
@@ -35,6 +36,7 @@ struct Mapping {
     u64 size;
     s64 phys_start; // -1 = memoria flexivel / sem lastro direto
     int prot;
+    bool holes = false; // um pedaco ja foi descomprometido (UnmapLocked)
 };
 
 struct DirectMemoryQueryInfo {
@@ -176,6 +178,7 @@ int UnmapLocked(u64 addr, u64 len) {
         VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
         g_mappings.erase(it);
     } else {
+        it->second.holes = true; // antes do VirtualFree: FindGuestMapping nao responde mais por este mapeamento
         VirtualFree(reinterpret_cast<void*>(addr), len, MEM_DECOMMIT);
     }
     return err::OK;
@@ -247,3 +250,22 @@ HLE_IMPL(int, sceKernelDirectMemoryQuery, s64 offset, int flags, DirectMemoryQue
 HLE_OVERRIDE(sceKernelDirectMemoryQuery);
 
 } // namespace
+
+namespace hle::memory {
+
+bool FindGuestMapping(u64 address, u64* begin, u64* end) {
+    std::lock_guard lock(g_mutex);
+    auto it = g_mappings.upper_bound(address);
+    if (it == g_mappings.begin()) {
+        return false;
+    }
+    --it;
+    if (it->second.holes || address >= it->first + it->second.size) {
+        return false;
+    }
+    *begin = it->first;
+    *end = it->first + it->second.size;
+    return true;
+}
+
+} // namespace hle::memory
