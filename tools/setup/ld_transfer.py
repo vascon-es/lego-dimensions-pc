@@ -27,6 +27,7 @@ import re
 import shutil
 import struct
 import sys
+import tempfile
 
 MARK = 0x4DEE7E53
 SENTINEL = 0x075BCD15
@@ -256,21 +257,40 @@ SAVE_NAME = re.compile(r'^(V2GAME|GAME|DLC|Z?OPTSC?|FEOPTS)\d+$', re.IGNORECASE)
 
 
 def backup_existing(dest, backup_root=None):
-    """Move os saves que ja estao no destino para uma pasta de backup (nada e apagado). Sem backup_root ela fica ao
-    lado do destino; o LD PC Transfer passa uma pasta propria, porque o port e o shadPS4 listariam a do lado como save."""
+    """Move os saves do destino para uma pasta exclusiva; restaura o que ja moveu se a operacao falhar."""
     if not os.path.isdir(dest):
         return None
     old = [e for e in os.listdir(dest) if SAVE_NAME.match(e) and os.path.isfile(os.path.join(dest, e))]
     if not old:
         return None
-    stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+    stamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     if backup_root:
-        backup = os.path.join(backup_root, stamp + '_' + os.path.basename(os.path.normpath(dest)))
+        parent = backup_root
+        prefix = stamp + '_' + os.path.basename(os.path.normpath(dest))
     else:
-        backup = os.path.normpath(dest) + '_antes_ldtransfer_' + stamp
-    os.makedirs(backup)
-    for e in old:
-        shutil.move(os.path.join(dest, e), os.path.join(backup, e))
+        parent = os.path.dirname(os.path.normpath(dest))
+        prefix = os.path.basename(os.path.normpath(dest)) + '_antes_ldtransfer_' + stamp
+    os.makedirs(parent, exist_ok=True)
+    backup = None
+    for attempt in range(100):
+        candidate = os.path.join(parent, prefix + ('_' + str(attempt) if attempt else ''))
+        try:
+            os.mkdir(candidate)
+            backup = candidate
+            break
+        except FileExistsError:
+            continue
+    if backup is None:
+        raise OSError('could not create a unique save backup directory')
+    moved = []
+    try:
+        for e in old:
+            shutil.move(os.path.join(dest, e), os.path.join(backup, e))
+            moved.append(e)
+    except OSError:
+        for e in reversed(moved):
+            shutil.move(os.path.join(backup, e), os.path.join(dest, e))
+        raise
     return backup
 
 
@@ -359,10 +379,34 @@ def convert(origin, dest, target_key, backup_root=None):
                 fail('bad_hash', name)
             with open(path, 'rb') as f:
                 outputs.append((name.upper(), f.read()))
+    dest = os.path.abspath(dest)
+    parent = os.path.dirname(dest)
+    os.makedirs(parent, exist_ok=True)
     os.makedirs(dest, exist_ok=True)
-    backup = backup_existing(dest, backup_root)
-    for name, data in outputs:
-        write_file(os.path.join(dest, name), data, fmt.align)
+    staging = tempfile.mkdtemp(prefix='.ld-transfer-', dir=dest)
+    backup = None
+    installed = []
+    try:
+        for name, data in outputs:
+            write_file(os.path.join(staging, name), data, fmt.align)
+        backup = backup_existing(dest, backup_root)
+        try:
+            for name, _ in outputs:
+                staged = os.path.join(staging, name)
+                target = os.path.join(dest, name)
+                os.replace(staged, target)
+                installed.append(target)
+        except OSError as error:
+            backup_names = set(os.listdir(backup)) if backup else set()
+            if backup:
+                for name in backup_names:
+                    os.replace(os.path.join(backup, name), os.path.join(dest, name))
+            for path in reversed(installed):
+                if os.path.basename(path) not in backup_names and os.path.exists(path):
+                    os.remove(path)
+            raise TransferError('conversion failed; previous saves were restored from the backup') from error
+    finally:
+        shutil.rmtree(staging)
     # so avisa depois de gravar tudo: quem le a saida pode fechar o cano sem deixar o save pela metade
     if backup:
         print('BACKUP %s' % backup, flush=True)

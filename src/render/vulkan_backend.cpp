@@ -3027,6 +3027,8 @@ VkBlendFactor BlendFactor(u32 factor) {
     case 8: return VK_BLEND_FACTOR_DST_COLOR;
     case 9: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
     case 10: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+    case 11: return VK_BLEND_FACTOR_SRC_ALPHA; // BOTH_SRC_ALPHA (alias legado)
+    case 12: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA; // BOTH_INV_SRC_ALPHA (alias legado)
     case 13: return VK_BLEND_FACTOR_CONSTANT_COLOR;
     case 14: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
     case 19: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
@@ -6173,6 +6175,7 @@ void DownscaleDraw(VkImageView view, u32 src_w, u32 src_h, float x, float y, flo
 // ---- Controle de imagem em tempo real (painel F3): cor, brilho, contraste, saturacao, vibracao, gama, temperatura, nitidez ----
 std::mutex g_grade_mutex;
 ImageColorSettings g_grade_cfg;
+std::atomic<float> g_videoout_gamma{1.0f};
 
 bool IsColorGradeActive(const ImageColorSettings& s) {
     return std::fabs(s.brightness) > 1e-3f || std::fabs(s.contrast - 1.0f) > 1e-3f ||
@@ -7209,7 +7212,8 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
                            (present_h == out_h || present_h == 2 * out_h);
     const bool down = !fsr && present_pipeline && !exact_box &&
                       (present_w > out_w * 1.01f || present_h > out_h * 1.01f) && EnsureDown();
-    const ImageColorSettings grade_cfg = GetImageColorSettings();
+    ImageColorSettings grade_cfg = GetImageColorSettings();
+    grade_cfg.gamma = std::clamp(grade_cfg.gamma * GetVideoOutGamma(), 0.25f, 4.0f);
     VkImageView grade_view = present_view;
     u32 grade_src_w = present_w ? present_w : (shown ? shown->width : 1);
     u32 grade_src_h = present_h ? present_h : (shown ? shown->height : 1);
@@ -9172,6 +9176,17 @@ void SetImageColorSettings(const ImageColorSettings& settings) {
 ImageColorSettings GetImageColorSettings() {
     std::lock_guard lock(g_grade_mutex);
     return g_grade_cfg;
+}
+
+void SetVideoOutGamma(float gamma) {
+    if (!std::isfinite(gamma)) {
+        gamma = 1.0f;
+    }
+    g_videoout_gamma.store(std::clamp(gamma, 0.1f, 2.0f), std::memory_order_relaxed);
+}
+
+float GetVideoOutGamma() {
+    return g_videoout_gamma.load(std::memory_order_relaxed);
 }
 
 int GetAntiAliasing() {

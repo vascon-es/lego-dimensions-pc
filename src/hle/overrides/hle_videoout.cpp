@@ -79,6 +79,7 @@ constexpr int kHandle = 1;
 constexpr u64 kEventFlip = 0x6; // SCE_VIDEO_OUT_INTERNAL_EVENT_FLIP
 constexpr int kErrorInvalidHandle = static_cast<int>(0x8029000B);
 constexpr int kErrorInvalidValue = static_cast<int>(0x80290001);
+constexpr int kErrorInvalidAddress = static_cast<int>(0x80290002);
 constexpr int kErrorInvalidEventQueue = static_cast<int>(0x8029000C);
 
 std::atomic<bool> g_display_srgb{false}; // formato de pixel do ultimo sceVideoOutSetBufferAttribute
@@ -95,6 +96,12 @@ struct BufferAttribute {
     u64 reserved1;
 };
 static_assert(sizeof(BufferAttribute) == 0x28);
+
+struct VideoOutColorSettings {
+    float gamma;
+    u32 reserved[3];
+};
+static_assert(sizeof(VideoOutColorSettings) == 0x10);
 
 struct PendingFlip {
     int buffer_index;
@@ -3043,16 +3050,30 @@ HLE_IMPL(int, sceVideoOutSetWindowModeMargins, int handle, int top, int bottom) 
 }
 HLE_OVERRIDE(sceVideoOutSetWindowModeMargins);
 
-// Ajustes de cor/gama da saida de video: aceitos e ignorados.
+// Ajustes de gama da saida de video usados pelo jogo.
 HLE_IMPL(int, sceVideoOutColorSettingsSetGamma_, void* settings, float gamma) {
     HLE_TRACE("gama=%g", static_cast<double>(gamma));
+    if (!settings) {
+        return kErrorInvalidAddress;
+    }
+    if (!std::isfinite(gamma) || gamma < 0.1f || gamma > 2.0f) {
+        return kErrorInvalidValue;
+    }
+    static_cast<VideoOutColorSettings*>(settings)->gamma = gamma;
     return err::OK;
 }
 HLE_OVERRIDE(sceVideoOutColorSettingsSetGamma_);
 
 HLE_IMPL(int, sceVideoOutAdjustColor_, int handle, const void* settings) {
     HLE_TRACE("handle=%d", handle);
-    return handle == kHandle ? err::OK : kErrorInvalidHandle;
+    if (handle != kHandle) {
+        return kErrorInvalidHandle;
+    }
+    if (!settings) {
+        return kErrorInvalidAddress;
+    }
+    render::SetVideoOutGamma(static_cast<const VideoOutColorSettings*>(settings)->gamma);
+    return err::OK;
 }
 HLE_OVERRIDE(sceVideoOutAdjustColor_);
 

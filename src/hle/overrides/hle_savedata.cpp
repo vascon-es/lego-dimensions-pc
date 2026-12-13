@@ -30,6 +30,7 @@
 #include <cwchar>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <windows.h>
@@ -162,6 +163,23 @@ std::filesystem::path SavesRoot() {
     return fs::WritableRoot() / g_saves_dir_name;
 }
 
+bool BackupSaveDirectory(const std::string& name, const std::filesystem::path& dir, std::filesystem::path* backup_path) {
+    const auto ticks = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    for (u32 attempt = 0; attempt < 100; ++attempt) {
+        const auto backup = fs::WritableRoot() / ("savedata_backup_novojogo_" + std::to_string(ticks) + "_" + std::to_string(attempt));
+        std::error_code ec;
+        if (!std::filesystem::create_directory(backup, ec)) {
+            if (ec && ec != std::errc::file_exists) return false;
+            continue;
+        }
+        std::filesystem::rename(dir, backup / name, ec);
+        if (ec) return false;
+        if (backup_path) *backup_path = backup / name;
+        return true;
+    }
+    return false;
+}
+
 bool ValidDirName(const DirName* name) {
     if (!name || !name->data[0] || !std::memchr(name->data, 0, sizeof(name->data))) {
         return false;
@@ -263,6 +281,8 @@ HLE_IMPL(int, sceSaveDataMount, const Mount* mount, MountResult* result) {
     int error = err::OK;
     bool created = false;
     std::string point;
+    std::string target_name;
+    bool selected_existing_slot = false;
     const char* name = (mount && ValidDirName(mount->dir_name)) ? mount->dir_name->data : "";
     {
         std::lock_guard lock(g_mutex);
@@ -271,34 +291,33 @@ HLE_IMPL(int, sceSaveDataMount, const Mount* mount, MountResult* result) {
         } else if (!mount || !result || !*name) {
             error = kErrorParameter;
         } else {
-            const std::filesystem::path dir = SavesRoot() / name;
+            target_name = name;
+            const bool wants_create = (mount->mount_mode & (kModeCreate | kModeCreate2)) != 0;
+            if (wants_create && !g_overwrite_slot.empty()) {
+                // The game chooses the first free slot itself and ignores the dialog's dirName.
+                // Redirect this create mount to the slot the player selected instead of shuffling
+                // the other save directories before the new save is written.
+                target_name = std::exchange(g_overwrite_slot, std::string{});
+                selected_existing_slot = true;
+            }
+            const std::filesystem::path dir = SavesRoot() / target_name;
             std::error_code ec;
             bool exists = std::filesystem::is_directory(dir, ec);
-            const bool wants_create = (mount->mount_mode & (kModeCreate | kModeCreate2)) != 0;
-            if (wants_create && exists && g_overwrite_slot == name) {
-                std::time_t now = std::time(nullptr);
-                std::tm local{};
-                localtime_s(&local, &now);
-                char stamp[40];
-                std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &local);
-                const std::filesystem::path backup = fs::WritableRoot() / (std::string("savedata_backup_novojogo_") + stamp);
-                std::filesystem::create_directories(backup, ec);
-                std::filesystem::rename(dir, backup / name, ec);
-                if (!ec) {
-                    exists = false;
-                    log::Tagged("GAME STATE", "New Game in slot %s: previous save MOVED to %s", name, (backup / name).string().c_str());
-                } else {
-                    log::Tagged("GAME STATE", "could not move previous save from %s (%s); slot remains unchanged", name,
-                                ec.message().c_str());
-                }
-                g_overwrite_slot.clear();
-            }
             for (const auto& [mounted_point, mounted_name] : g_mounted) {
-                if (mounted_name == name) {
+                if (mounted_name == target_name) {
                     error = kErrorBusy; // ja montado
                 }
             }
             if (error) {
+            } else if (wants_create && exists && selected_existing_slot) {
+                std::filesystem::path backup_path;
+                if (BackupSaveDirectory(target_name, dir, &backup_path)) {
+                    exists = false;
+                    log::Tagged("GAME STATE", "overwrite slot %s backed up to %s", target_name.c_str(), backup_path.string().c_str());
+                } else {
+                    error = kErrorInternal;
+                    log::Tagged("GAME STATE", "overwrite of slot %s refused: could not create a safe backup", target_name.c_str());
+                }
             } else if (wants_create && exists) {
                 error = kErrorExists;
             } else if (!wants_create && !exists) {
@@ -321,7 +340,7 @@ HLE_IMPL(int, sceSaveDataMount, const Mount* mount, MountResult* result) {
                     error = kErrorBusy;
                 }
                 if (!error) {
-                    g_mounted[point] = name;
+                    g_mounted[point] = target_name;
                     fs::SetMount(point, dir, false);
                     std::memset(result, 0, sizeof(*result));
                     std::strcpy(result->mount_point.data, point.c_str());
@@ -333,8 +352,9 @@ HLE_IMPL(int, sceSaveDataMount, const Mount* mount, MountResult* result) {
     HLE_TRACE("\"%s\" mode=0x%x blocks=%" PRIu64 " -> 0x%x %s%s", name, mount ? mount->mount_mode : 0,
               mount ? mount->blocks : 0, error, point.c_str(), created ? " (created)" : "");
     if (!error) {
-        log::Tagged("GAME STATE", "SAVE %s: \"%s\" mounted at %s  [%s]", created ? "CREATED" : "opened", name,
-                    point.c_str(), (SavesRoot() / name).string().c_str());
+        const std::string requested_note = target_name == name ? "" : " (requested " + std::string(name) + ")";
+        log::Tagged("GAME STATE", "SAVE %s: \"%s\" mounted at %s  [%s]%s", created ? "CREATED" : "opened", target_name.c_str(),
+                    point.c_str(), (SavesRoot() / target_name).string().c_str(), requested_note.c_str());
     } else {
         log::Tagged("GAME STATE", "sceSaveDataMount(\"%s\", mode 0x%x) failed: 0x%x%s", name,
                     mount ? mount->mount_mode : 0, error,
@@ -875,41 +895,6 @@ void SaveDialogThread(DialogUi ui) {
         std::lock_guard lock(g_mutex);
         g_dialog_canceled = ui.canceled || ui.entries.empty();
         g_dialog_choice = g_dialog_canceled ? std::string() : ui.entries[static_cast<size_t>(ui.selected)].dir;
-        // Fase 32, "Novo Jogo": o jogo NAO usa o dirName devolvido - ele mesmo decide onde gravar (o
-        // primeiro slot livre; com todos ocupados, o primeiro da lista). Para a escolha do jogador
-        // valer, as pastas sao reorganizadas antes de o jogo continuar: o save escolhido e MOVIDO
-        // para uma pasta de backup e, se nao era o primeiro, o primeiro passa a ocupar o nome dele.
-        if (g_dialog_disp_type == 1 && !g_dialog_canceled && !g_dialog_choice.empty()) {
-            std::string first;
-            bool has_new = false;
-            for (const DialogEntry& entry : ui.entries) {
-                has_new |= entry.dir.empty();
-                if (first.empty() && !entry.dir.empty()) {
-                    first = entry.dir;
-                }
-            }
-            std::time_t now = std::time(nullptr);
-            std::tm local{};
-            localtime_s(&local, &now);
-            char stamp[40];
-            std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &local);
-            const std::filesystem::path backup = fs::WritableRoot() / (std::string("savedata_backup_novojogo_") + stamp);
-            std::error_code ec;
-            std::filesystem::create_directories(backup, ec);
-            std::filesystem::rename(SavesRoot() / g_dialog_choice, backup / g_dialog_choice, ec);
-            if (ec) {
-                log::Tagged("GAME STATE", "New Game: could not move %s to backup (%s); nothing changed", g_dialog_choice.c_str(),
-                            ec.message().c_str());
-                g_dialog_canceled = true;
-            } else {
-                log::Tagged("GAME STATE", "New Game: save %s MOVED to %s", g_dialog_choice.c_str(), (backup / g_dialog_choice).string().c_str());
-                if (!has_new && first != g_dialog_choice) {
-                    std::filesystem::rename(SavesRoot() / first, SavesRoot() / g_dialog_choice, ec);
-                    log::Tagged("GAME STATE", "New Game: save %s renamed to %s (%s); new game goes in %s", first.c_str(),
-                                g_dialog_choice.c_str(), ec ? ec.message().c_str() : "ok", first.c_str());
-                }
-            }
-        }
     }
     log::Tagged("GAME STATE", "save list: %s", g_dialog_canceled ? "cancelled by player"
                                                      : g_dialog_choice.empty() ? "NEW save selected"
@@ -993,6 +978,9 @@ HLE_IMPL(int, sceSaveDataDialogOpen, const SaveDataDialogParam* param) {
     {
         std::lock_guard lock(g_mutex);
         g_dialog_choice.clear();
+        if (param->mode == 1) {
+            g_overwrite_slot.clear();
+        }
         g_dialog_canceled = false;
         g_dialog_was_list = false;
         g_dialog_disp_type = param->disp_type;
@@ -1034,18 +1022,23 @@ HLE_IMPL(int, sceSaveDataDialogGetResult, SaveDataDialogResult* result) {
     result->result = g_dialog_canceled ? 1 : 0; // 0 = OK, 1 = cancelado pelo usuario
     result->button_id = g_dialog_canceled ? 0 : 1; // OK / SIM
     result->user_data = g_dialog_user_data;
-    // Lista (Fase 31): o dirName escolhido vai para o buffer do chamador ("" = novo salvamento). Nos
-    // outros modos os buffers ficam como estao.
-    // Na lista de "salvar" (Novo Jogo) o dirName fica como o jogo deixou: ele decide o slot sozinho
-    // (ver SaveDialogThread).
-    if (g_save_dialog_mode == 1 && g_save_ui_enabled && !g_dialog_canceled && result->dir_name && g_dialog_disp_type != 1 &&
-        (!g_dialog_choice.empty() || g_dialog_was_list)) {
-        std::memset(result->dir_name, 0, sizeof(DirName));
-        std::memcpy(result->dir_name->data, g_dialog_choice.data(), std::min(g_dialog_choice.size(), sizeof(DirName::data) - 1));
-        if (result->param && !g_dialog_choice.empty()) {
-            *result->param = LoadParam(SavesRoot() / g_dialog_choice);
+    // Return the selected directory for load/save dialogs. On save, keep that choice pending so
+    // the next create mount targets this exact slot even when the game picks its own first-free slot.
+    if (g_save_dialog_mode == 1 && g_save_ui_enabled && g_dialog_was_list) {
+        if (!g_dialog_canceled) {
+            if (result->dir_name) {
+                std::memset(result->dir_name, 0, sizeof(DirName));
+                std::memcpy(result->dir_name->data, g_dialog_choice.data(), std::min(g_dialog_choice.size(), sizeof(DirName::data) - 1));
+            }
+            if (result->param && !g_dialog_choice.empty()) {
+                *result->param = LoadParam(SavesRoot() / g_dialog_choice);
+            }
+            if (g_dialog_disp_type == 1 && !g_dialog_choice.empty()) {
+                g_overwrite_slot = g_dialog_choice;
+            }
+        } else {
+            g_overwrite_slot.clear();
         }
-        g_overwrite_slot.clear();
     }
     return err::OK;
 }

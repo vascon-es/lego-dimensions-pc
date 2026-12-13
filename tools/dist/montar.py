@@ -121,6 +121,15 @@ def stage():
     for f in ('7z.exe', '7z.dll', 'License.txt', 'readme.txt'):
         copy(R('tools', '7zip', f), S('tools', '7zip', f))
     keep(S('mods'))
+    # 4.5.1: ship the completed Castilian Spanish and Italian loose-file mod.
+    localization = R('mods', 'idiomas_ps3_es_it')
+    required_localization_files = ('audio/localisation.txt', 'textos/text.csv')
+    missing_localization_files = [f for f in required_localization_files
+                                  if not os.path.isfile(os.path.join(localization, *f.split('/')))]
+    if missing_localization_files:
+        raise FileNotFoundError('localization assets are missing from %s: %s' %
+                                (localization, ', '.join(missing_localization_files)))
+    copy_tree(localization, S('mods', 'idiomas_ps3_es_it'))
     keep(S('assets', 'buttons'))
     copy(R('tools', 'dist', 'VERSION'), S('version.txt'))  # Fase 61: versao instalada (comparada com a release do GitHub)
     copy_tree(R('tools', 'data', 'dat_index'), S('tools', 'data', 'dat_index'), suffixes=('.tsv',))
