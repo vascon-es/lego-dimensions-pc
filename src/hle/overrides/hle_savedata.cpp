@@ -17,7 +17,9 @@
 // Dialogos: nao ha interface para mostrar. Todo dialogo aberto termina na hora com resultado
 // "OK" e o texto vai para o log.
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
+#include <iterator>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -36,6 +38,7 @@
 #include <windows.h>
 
 #include "hle/overrides/hle_filesystem.h"
+#include "hle/overrides/hle_savedata_mp.h"
 #include "hle/overrides/hle_override.h"
 #include "runtime/lang.h"
 #include "hle/overrides/hle_pad_sdl.h"
@@ -159,7 +162,15 @@ std::map<std::string, std::string> g_mounted; // "/savedata0" -> dirName
 std::string g_overwrite_slot;
 std::string g_saves_dir_name = "savedata0"; // --saves-dir: pasta dos saves dentro de assets (testes usam uma copia)
 
+// 4.5.4: save da campanha do dono (multiplayer). Vazio = saves normais. Uma vez ligado, vale ate o jogo fechar.
+std::filesystem::path g_session_root;     // g_mutex
+std::string g_last_slot;                  // g_mutex: o ultimo slot montado (o que o jogador esta usando)
+std::map<std::string, bool> g_mount_writable; // g_mutex: ponto de montagem -> aberto para escrita
+std::atomic<unsigned> g_save_writes{0};
+std::atomic<bool> g_download_pending{false};
+
 std::filesystem::path SavesRoot() {
+    if (!g_session_root.empty()) return g_session_root;
     return fs::WritableRoot() / g_saves_dir_name;
 }
 
@@ -238,6 +249,15 @@ HLE_IMPL(int, sceSaveDataInitialize, const void* param) {
 HLE_OVERRIDE(sceSaveDataInitialize);
 
 HLE_IMPL(int, sceSaveDataDirNameSearch, const SearchCond* cond, SearchResult* result) {
+    // 4.5.4: o convidado ainda esta baixando o save do dono: a lista de saves da tela inicial espera (ate 20 s no total)
+    static int waited_ms = 0;
+    if (g_download_pending && waited_ms < 20000) {
+        log::Tagged("GAME STATE", "save search waiting for the room owner's campaign save...");
+        while (g_download_pending && waited_ms < 20000) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            waited_ms += 100;
+        }
+    }
     std::lock_guard lock(g_mutex);
     if (!g_initialized) {
         return kErrorNotInitialized;
@@ -341,6 +361,8 @@ HLE_IMPL(int, sceSaveDataMount, const Mount* mount, MountResult* result) {
                 }
                 if (!error) {
                     g_mounted[point] = target_name;
+                    g_last_slot = target_name; // 4.5.4
+                    g_mount_writable[point] = (mount->mount_mode & ~1u) != 0; // tudo menos "so leitura" (1)
                     fs::SetMount(point, dir, false);
                     std::memset(result, 0, sizeof(*result));
                     std::strcpy(result->mount_point.data, point.c_str());
@@ -381,6 +403,8 @@ HLE_IMPL(int, sceSaveDataUmount, const MountPoint* point) {
                 for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
                     files += entry.is_regular_file(ec);
                 }
+                if (g_mount_writable[it->first]) ++g_save_writes; // 4.5.4: o dono reenvia o save da campanha
+                g_mount_writable.erase(it->first);
                 fs::RemoveMount(it->first);
                 g_mounted.erase(it);
                 error = err::OK;
@@ -1103,3 +1127,151 @@ int TestSaveUi() {
     return 0;
 }
 } // namespace hle
+
+// ---- 4.5.4: save da campanha do dono da sala (multiplayer online) -------------------------------------------------
+namespace hle::savedata_mp {
+namespace {
+constexpr const char* kMagic = "LDSV1\n";
+constexpr const char* kFiles[] = {"GAME01", "V2GAME01", "sce_sys/param.bin"};
+
+bool ReadFile(const std::filesystem::path& path, std::string* out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    out->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return true;
+}
+
+bool WriteFile(const std::filesystem::path& path, const std::string& data) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    return out.good();
+}
+
+bool SafeSlotName(const std::string& slot) {
+    if (slot.empty() || slot.size() >= sizeof(DirName::data)) return false;
+    for (const char c : slot) {
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-')) return false;
+    }
+    return true;
+}
+
+std::string SafeRoomName(const std::string& room) {
+    std::string out;
+    for (const char c : room) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-') out += c;
+    }
+    return out.empty() ? std::string("sala") : out.substr(0, 32);
+}
+} // namespace
+
+bool ExportActiveSlot(std::string* blob, std::string* error) {
+    std::filesystem::path root;
+    std::string slot;
+    {
+        std::lock_guard lock(g_mutex);
+        root = SavesRoot();
+        slot = g_last_slot;
+    }
+    std::error_code ec;
+    if (slot.empty()) { // ainda nao montou nenhum: o primeiro slot que tem o save principal
+        std::vector<std::string> names;
+        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+            if (entry.is_directory(ec) && std::filesystem::exists(entry.path() / "GAME01", ec)) {
+                names.push_back(entry.path().filename().string());
+            }
+        }
+        std::sort(names.begin(), names.end());
+        if (!names.empty()) slot = names.front();
+    }
+    if (!SafeSlotName(slot)) {
+        if (error) *error = "nenhum save para enviar";
+        return false;
+    }
+    std::string out = kMagic;
+    for (const char* file : kFiles) {
+        std::string data;
+        if (!ReadFile(root / slot / file, &data)) {
+            if (error) *error = std::string("faltando ") + slot + "/" + file;
+            return false;
+        }
+        out += slot + "/" + file + "\n" + std::to_string(data.size()) + "\n";
+        out += data;
+    }
+    *blob = std::move(out);
+    return true;
+}
+
+bool UseHostSave(const std::string& room, const std::string& blob, std::string* error) {
+    const auto fail = [error](const std::string& text) {
+        if (error) *error = text;
+        return false;
+    };
+    // le e confere tudo ANTES de mexer em qualquer pasta
+    if (blob.compare(0, std::strlen(kMagic), kMagic) != 0) return fail("formato desconhecido");
+    size_t at = std::strlen(kMagic);
+    std::string slot;
+    std::vector<std::pair<std::string, std::string>> files; // caminho relativo ao slot, dados
+    while (at < blob.size()) {
+        const size_t name_end = blob.find('\n', at);
+        const size_t size_end = name_end == std::string::npos ? name_end : blob.find('\n', name_end + 1);
+        if (size_end == std::string::npos) return fail("save cortado");
+        const std::string name = blob.substr(at, name_end - at);
+        const unsigned long long size = std::strtoull(blob.c_str() + name_end + 1, nullptr, 10);
+        at = size_end + 1;
+        if (size > blob.size() - at) return fail("save cortado");
+        const size_t slash = name.find('/');
+        const std::string this_slot = name.substr(0, slash);
+        const std::string rel = slash == std::string::npos ? std::string() : name.substr(slash + 1);
+        if (!SafeSlotName(this_slot) || (!slot.empty() && slot != this_slot) ||
+            std::none_of(std::begin(kFiles), std::end(kFiles), [&](const char* f) { return rel == f; })) {
+            return fail("arquivo inesperado no save");
+        }
+        slot = this_slot;
+        files.emplace_back(rel, blob.substr(at, static_cast<size_t>(size)));
+        at += static_cast<size_t>(size);
+    }
+    if (files.size() != std::size(kFiles)) return fail("save incompleto");
+
+    const std::filesystem::path personal = fs::WritableRoot() / g_saves_dir_name;
+    const std::filesystem::path session = fs::WritableRoot() / "savedata_mp_session" / SafeRoomName(room);
+    std::error_code ec;
+    bool fresh = false;
+    {
+        std::lock_guard lock(g_mutex);
+        fresh = g_session_root != session;
+    }
+    if (fresh) {
+        // copia do save pessoal (DLCs, opcoes, outros slots): o savedata0 so e' LIDO aqui
+        std::filesystem::remove_all(session, ec);
+        std::filesystem::create_directories(session, ec);
+        if (ec) return fail("nao consegui criar " + session.string());
+        if (std::filesystem::is_directory(personal, ec)) {
+            std::filesystem::copy(personal, session,
+                                  std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) return fail("nao consegui copiar os saves para a sessao: " + ec.message());
+        }
+    }
+    for (const auto& [rel, data] : files) {
+        if (!WriteFile(session / slot / rel, data)) return fail("nao consegui gravar " + (session / slot / rel).string());
+    }
+    {
+        std::lock_guard lock(g_mutex);
+        g_session_root = session;
+    }
+    log::Tagged("GAME STATE", "MP: using the room owner's campaign save (slot %s) from %s; personal saves untouched",
+                slot.c_str(), session.string().c_str());
+    return true;
+}
+
+bool SessionActive() {
+    std::lock_guard lock(g_mutex);
+    return !g_session_root.empty();
+}
+
+void SetDownloadPending(bool pending) { g_download_pending = pending; }
+
+unsigned SaveWrites() { return g_save_writes; }
+
+} // namespace hle::savedata_mp

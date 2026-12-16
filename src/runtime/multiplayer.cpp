@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <functional>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -36,6 +37,7 @@
 #include "hle/generated/hle_stub.h"
 #include "hle/overrides/hle_filesystem.h"
 #include "runtime/mp_net.h"
+#include "hle/overrides/hle_savedata_mp.h"
 
 namespace runtime::multiplayer {
 void OnLocalKill(unsigned long long obj, unsigned long long killer); // Fase 80 (no fim do arquivo)
@@ -104,12 +106,15 @@ constexpr int kFirstVehiclePuppet = 8;
 constexpr int kMaxRemoteVehicles = 2;
 const char kAllocTag[] = "MPGHOST";
 
-Config g_config;
-bool g_enabled = false;
+Config g_config;          // g_config_mutex (4.5.4: a janela do F3 escreve, a thread do jogo le)
+std::mutex g_config_mutex;
+// 4.5.4: lido pelos ganchos em varias threads (FIOS2, NuBgProc, jogo) e escrito pela janela do F3
+std::atomic<bool> g_enabled{false};
 u8* g_base = nullptr;
 DWORD g_main_tid = 0;
 // 4.4.5: o motivo da ultima falha de conexao (a janela do F3 mostra isso em vez de so "fora da rede").
-std::string g_last_error;
+std::string g_last_error; // g_error_mutex (4.5.4)
+std::mutex g_error_mutex;
 u64 g_control_fn = 0; // kControlFn resolvido (o dump pode vir com a tabela deslocada)
 
 template <typename T>
@@ -690,7 +695,16 @@ FakeController* FakeControllerFor(int slot_key, u64 inst) {
     const u64 src_owner = At<u64>(src + 0xd0);
     if (!src_holder || !Readable(src_holder, 0x80) || !src_owner || !Readable(src_owner, 0x28)) return nullptr;
     const u64 c = GameAlloc(0x2c0), h = GameAlloc(0x100), owner = GameAlloc(0x30), brain = GameAlloc(0x140);
-    if (!c || !h || !owner || !brain) return nullptr;
+    // 4.5.4: falha parcial devolve o que ja foi alocado (antes vazava a memoria do jogo a cada tentativa)
+    const auto free_all = [&] {
+        for (const u64 block : {c, h, owner, brain}) {
+            if (block) GameFree(block);
+        }
+    };
+    if (!c || !h || !owner || !brain) {
+        free_all();
+        return nullptr;
+    }
     std::memset(reinterpret_cast<void*>(c), 0, 0x2c0);
     std::memset(reinterpret_cast<void*>(h), 0, 0x100);
     std::memset(reinterpret_cast<void*>(owner), 0, 0x30);
@@ -703,7 +717,10 @@ FakeController* FakeControllerFor(int slot_key, u64 inst) {
     At<u64>(owner + 0x18) = 0;
     At<u64>(owner + 0x20) = c;
     Call(kPlayerBrainCtorFn, brain, owner);
-    if (!At<u64>(brain)) return nullptr;
+    if (!At<u64>(brain)) {
+        free_all();
+        return nullptr;
+    }
     std::memset(reinterpret_cast<void*>(h), 0, 0x20);
     std::memset(reinterpret_cast<void*>(h + 0x58), 0x80, 8);
     At<u64>(h + 0x80) = 0; // sem controle fisico em +0x80: eboot+0xd710a2 nao sobrescreve botoes nem analogico
@@ -1604,8 +1621,12 @@ bool RunFlightAddon(u64 inst, bool start) {
     return true;
 }
 
+// 4.5.4: tela de carregamento agora (escrito no Tick): o scan para no meio e descarta o resultado
+std::atomic<bool> g_loading_flag{false};
+
 void ScanGadgets() {
     const unsigned epoch = g_area_epoch;
+    const unsigned level_epoch = g_level_epoch;
     const u64 want_char = reinterpret_cast<u64>(g_base) + kCharacterVtable;
     const u64 want_spawner = reinterpret_cast<u64>(g_base) + kScriptSpawnerVtable;
     const u64 hub_flight = reinterpret_cast<u64>(g_base) + kHubFlightAddonVtable;
@@ -1615,6 +1636,8 @@ void ScanGadgets() {
     std::vector<u64> buf(1 << 17); // 1 MB
     HANDLE self = GetCurrentProcess();
     for (u64 addr = 0x1000000000ull; addr < 0x1100000000ull;) {
+        // 4.5.4: a fase trocou ou entrou carregamento: o mundo que estava sendo listado nao existe mais
+        if (level_epoch != g_level_epoch || g_loading_flag) return;
         MEMORY_BASIC_INFORMATION mbi{};
         if (!VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi))) break;
         const u64 base = reinterpret_cast<u64>(mbi.BaseAddress), end = base + mbi.RegionSize;
@@ -1880,28 +1903,51 @@ HLE_SYSV_ABI u64 MsRequestHook(u64 obj, u64 state, u64 param, u64 force, u64 imm
     return g_ms_request(obj, state, param, force, immediate, f);
 }
 
+// 4.5.4: consoles/menus que abrem uma interface no jogador local (selecao de fase, loja, dicas, portais de mundo).
+// Replicar o "o|" deles abria o menu na tela de quem nem encostou e o jogo dele devolvia o acionamento (ping-pong do
+// LevelSelectConsole no log). A troca de fase de verdade ja vai pelo "L|" / seguir o dono.
+bool IsLocalMenuGadget(const std::string& name) {
+    static const char* kMenus[] = {"LevelSelectConsole", "PortalConsole", "UpgradeConsole", "Shop", "HintStone",
+                                   "Gateway", "LevelSelect"};
+    for (const char* menu : kMenus) {
+        if (name.find(menu) != std::string::npos) return true;
+    }
+    return IsLocalOnlyGadget(name);
+}
+
+// 4.5.4: obstaculos que o OUTRO jogo acionou aqui: o gancho nao devolve o mesmo acionamento em eco por 5 s
+std::mutex g_obstacle_mutex;
+std::unordered_map<u64, double> g_remote_obstacle_mute;
+
 HLE_SYSV_ABI u64 TriggerObstacleHook(u64 unused, u64 ctx, u64 who, u64 a, u64 b, u64 c) {
     const int self = runtime::mp_net::SelfId();
     const bool component = who > 0x370 && IsLocalPlayer(who - 0x370);
     if (!g_applying && self && ValidGadget(ctx) && (IsLocalPlayer(who) || component)) {
         const std::string name = GadgetName(ctx);
-        if (!name.empty()) {
+        if (!name.empty() && !IsLocalMenuGadget(name)) {
             const u64 type = At<u64>(ctx) - reinterpret_cast<u64>(g_base);
             const std::vector<u64> same = GadgetsNamed(name, type);
             const auto it = std::find(same.begin(), same.end(), ctx);
             const int order = it == same.end() ? 0 : static_cast<int>(it - same.begin());
             const char* actor_form = component ? "component" : "character";
             // 4.5: o jogo chama este gancho a CADA quadro enquanto o personagem encosta no objeto (o console de fases
-            // gerava ~7.500 avisos por sessao, cada um com printf + mensagem para a sala). Repete no maximo a cada 2 s.
-            static std::mutex announce_mutex;
-            static std::unordered_map<u64, double> last_announce;
+            // gerava ~7.500 avisos por sessao, cada um com printf + mensagem para a sala).
+            // 4.5.4: so avisa um contato NOVO (o gancho ficou 1 s sem ser chamado para este objeto): parado em cima do
+            // pad nao repete mais a cada 2 s. E nada de eco de um acionamento que veio do outro jogo.
+            static std::unordered_map<u64, double> last_contact;
             {
-                std::lock_guard announce_lock(announce_mutex);
+                std::lock_guard announce_lock(g_obstacle_mutex);
                 const double now = runtime::mp_net::Now();
-                double& last = last_announce[ctx];
-                if (last > 0.0 && now - last < 2.0) return g_trigger_obstacle(unused, ctx, who, a, b, c);
+                if (const auto mute = g_remote_obstacle_mute.find(ctx);
+                    mute != g_remote_obstacle_mute.end() && now < mute->second) {
+                    last_contact[ctx] = now;
+                    return g_trigger_obstacle(unused, ctx, who, a, b, c);
+                }
+                double& last = last_contact[ctx];
+                const bool new_contact = last <= 0.0 || now - last > 1.0;
                 last = now;
-                if (last_announce.size() > 512) last_announce.clear();
+                if (last_contact.size() > 512) last_contact.clear();
+                if (!new_contact) return g_trigger_obstacle(unused, ctx, who, a, b, c);
             }
             Announce("o|" + CurrentArea() + "|" + name + "|" + std::to_string(order) + "|" +
                      std::to_string(type) + "|" + actor_form);
@@ -3062,7 +3108,12 @@ bool PlayableLevel(const std::string& key) {
     const std::string low = Lower(key);
     return !low.empty() && low != "-" && low.find("loadingscreen") == std::string::npos &&
            low.find("loading_screen") == std::string::npos && low.find("titles") == std::string::npos &&
-           low.find("startup") == std::string::npos && low.find("slideways") == std::string::npos;
+           low.find("startup") == std::string::npos && low.find("slideways") == std::string::npos &&
+           // 4.5.4: containers so de cena/creditos (vistos nos logs: Story\CutSceneContainerLevels\..., Story\Credits,
+           // Story\PostCredits, Story\Teaser, Story\OPUS_Credits\...). Com "pular cenas" de um lado so, o seguidor era
+           // puxado para uma fase sem jogador nem spawner e ficava preso.
+           low.find("cutscenecontainerlevels") == std::string::npos && low.find("credits") == std::string::npos &&
+           low.find("teaser") == std::string::npos;
 }
 
 void UpdateLevelKey() {
@@ -3121,6 +3172,10 @@ void StopLocalFall() {
     At<s32>(loc + 0x238) = 3;          // parado
 }
 
+} // namespace
+bool ThisGameInLevel(); // 4.5.4: definida mais abaixo, fora do namespace anonimo
+namespace {
+
 void FollowOwner(double now) {
     const bool off = !g_follow_owner || std::getenv("LD_MP_NOFOLLOW") != nullptr;
     static std::string owner_key, failed_key, pending_key;
@@ -3132,6 +3187,9 @@ void FollowOwner(double now) {
     if (it == g_puppets.end()) return;
     const Remote& r = it->second.cur;
     if (!r.valid || !r.ingame || now - it->second.cur_time > 3.0 || r.level.empty()) return;
+    // 4.5.4: dono numa cena/creditos (CutSceneContainerLevels, Credits, Teaser): espera ele chegar na fase jogavel em vez de
+    // entrar num container sem jogador nem spawner (com "pular cenas" de um lado so, o convidado ficava preso)
+    if (!PlayableLevel(r.level)) return;
     if (r.level != owner_key) {
         owner_key = r.level;
         owner_since = now;
@@ -3141,6 +3199,13 @@ void FollowOwner(double now) {
             pending_key.clear();
             pending_tries = 0;
             g_level_gate_id = ~0ull; // a fase do dono ja e a nossa: o portao volta ao normal
+        } else if (r.level != pending_key && ThisGameInLevel()) {
+            // 4.5.4: o dono ja foi para outra fase e este jogo esta parado numa fase estavel: pede a nova no proximo
+            // quadro em vez de esperar 25 s pela antiga
+            pending_key.clear();
+            pending_tries = 0;
+            g_level_gate_id = ~0ull;
+            cooldown = 0;
         } else if (now - pending_time > 25.0) {
             if (pending_tries < 1 && !r.level.empty()) { // 4.5.1: o jogo pode ter engolido o pedido (missao): pede de novo
                 pending_tries = 1;
@@ -3483,13 +3548,19 @@ void SendLocal(u64 p1, double now) {
         party_list += one;
     }
     const u32 ctx_hash = vehicle.empty() ? ActiveContextHash(p1) : 0;
-    std::snprintf(text, sizeof(text), "%s|%s|%.3f|%.3f|%.3f|%d|%.3f|%.3f|%.3f|%.3f|%x|1|%d|%s|%s|%s|%x", area.c_str(),
-                  sent_chr.c_str(), At<float>(pos), At<float>(pos + 4), At<float>(pos + 8),
-                  loc ? At<s32>(loc + 0x238) : 3, loc ? At<float>(loc + 0x80) : 0.0f,
-                  loc ? At<float>(loc + 0x88) : 0.0f, At<float>(p1 + 0x170), At<float>(p1 + 0x178),
-                  sent_buttons, runtime::mp_net::RttMs(), g_level_key.c_str(), LocalRegion().c_str(),
-                  party_list.c_str(), ctx_hash);
-    std::string packet = text;
+    const auto format_state = [&](const std::string& party) {
+        std::snprintf(text, sizeof(text), "%s|%s|%.3f|%.3f|%.3f|%d|%.3f|%.3f|%.3f|%.3f|%x|1|%d|%s|%s|%s|%x", area.c_str(),
+                      sent_chr.c_str(), At<float>(pos), At<float>(pos + 4), At<float>(pos + 8),
+                      loc ? At<s32>(loc + 0x238) : 3, loc ? At<float>(loc + 0x80) : 0.0f,
+                      loc ? At<float>(loc + 0x88) : 0.0f, At<float>(p1 + 0x170), At<float>(p1 + 0x178),
+                      sent_buttons, runtime::mp_net::RttMs(), g_level_key.c_str(), LocalRegion().c_str(),
+                      party.c_str(), ctx_hash);
+        return std::string(text);
+    };
+    std::string packet = format_state(party_list);
+    // 4.5.4: o servidor publico descarta "s|" com mais de 600 bytes SEM avisar (o jogador sumia para os outros). Com
+    // fase de caminho longo + party cheia a parte fixa ja passava disso: tira a party (opcional) para caber com folga.
+    if (packet.size() > 580 && !party_list.empty()) packet = format_state({});
     const std::string vehicles = LocalVehicles(driven);
     const std::string vehicle_header = "|" + vehicle + "|";
     // O relay aceita 600 bytes incluindo "s|". Preserve o estado antigo se os dados opcionais nao couberem.
@@ -3510,8 +3581,16 @@ void Log(const char* fmt, const std::string& a, const std::string& b) {
 
 } // namespace
 
+Config ConfigCopy() { // 4.5.4
+    std::lock_guard lock(g_config_mutex);
+    return g_config;
+}
+
 void Configure(const Config& config) {
-    g_config = config;
+    {
+        std::lock_guard lock(g_config_mutex);
+        g_config = config;
+    }
     g_enabled = !config.server.empty() && !config.room.empty();
 }
 
@@ -3544,7 +3623,10 @@ u64 FnAt(u64 offset) {
 // guardado (g_last_error) para a janela do F3 mostrar - antes so aparecia "fora da rede", sem pista nenhuma.
 // 4.4.5: `again` refaz a conferencia (o F3 chama assim quando o jogo ja esta aberto).
 void RememberError(const char* text) {
-    g_last_error = text;
+    {
+        std::lock_guard lock(g_error_mutex);
+        g_last_error = text;
+    }
     std::printf("[MP] %s\n", text);
     std::fflush(stdout);
 }
@@ -3667,7 +3749,7 @@ bool ResolveFunctions(bool again = false) {
                     static_cast<unsigned long long>(g_main_camera_ptr));
         std::fflush(stdout);
     }
-    g_last_error.clear();
+    ClearLastError(); // 4.5.4: com o mutex
     s_ok = 1;
     return true;
 }
@@ -3760,12 +3842,13 @@ void Install(std::uint8_t* eboot_base) {
         g_enabled = false;
         return;
     }
-    if (!runtime::mp_net::Start(g_config.server, g_config.room, g_config.name, g_config.password)) {
-        std::printf("[MP] endereco do servidor invalido: %s\n", g_config.server.c_str());
+    const Config config = ConfigCopy();
+    if (!runtime::mp_net::Start(config.server, config.room, config.name, config.password)) {
+        std::printf("[MP] endereco do servidor invalido: %s\n", config.server.c_str());
         g_enabled = false;
         return;
     }
-    std::printf("[MP] multiplayer online ligado: sala %s, servidor %s\n", g_config.room.c_str(), g_config.server.c_str());
+    std::printf("[MP] multiplayer online ligado: sala %s, servidor %s\n", config.room.c_str(), config.server.c_str());
 }
 
 // Fase 83: sair da sala pelo painel. A rede para; os fantasmas somem no proximo Tick (os pares da sala ficam
@@ -3774,7 +3857,7 @@ std::atomic<bool> g_leaving{false};
 
 void Disconnect() {
     if (!g_enabled) return;
-    std::printf("[MP] saindo da sala %s\n", g_config.room.c_str());
+    std::printf("[MP] saindo da sala %s\n", ConfigCopy().room.c_str());
     std::fflush(stdout);
     runtime::mp_net::Stop();
     if (!g_control) { // ganchos ainda nao instalados: nao ha fantasma nenhum
@@ -3788,10 +3871,13 @@ bool Leaving() { return g_leaving; }
 
 bool Connect(const std::string& server, const std::string& room, const std::string& name, const std::string& password) {
     g_leaving = false;
-    g_config.server = server;
-    g_config.room = room;
-    g_config.name = name;
-    g_config.password = password;
+    {
+        std::lock_guard lock(g_config_mutex);
+        g_config.server = server;
+        g_config.room = room;
+        g_config.name = name;
+        g_config.password = password;
+    }
     g_enabled = false;
     runtime::mp_net::Stop();
     if (server.empty() || room.empty()) {
@@ -3807,21 +3893,27 @@ bool Connect(const std::string& server, const std::string& room, const std::stri
     if (!g_hooks_installed) g_hooks_wanted = true; // o Tick instala na thread do jogo
     g_enabled = true;
     ++g_world_session;
-    if (!runtime::mp_net::Start(g_config.server, g_config.room, g_config.name, g_config.password)) {
+    if (!runtime::mp_net::Start(server, room, name, password)) {
         RememberError("endereco do servidor invalido (use wss://...) ou codigo da sala vazio");
         g_enabled = false;
         return false;
     }
-    g_last_error.clear();
-    std::printf("[MP] multiplayer online conectado: sala %s, servidor %s\n", g_config.room.c_str(), g_config.server.c_str());
+    ClearLastError();
+    std::printf("[MP] multiplayer online conectado: sala %s, servidor %s\n", room.c_str(), server.c_str());
     return true;
 }
 
 bool InWorld() { return g_enabled && g_in_world; }
 
 // 4.4.5: texto do ultimo erro de conexao (a janela do F3 mostra isso em vez de so "fora da rede").
-std::string LastError() { return g_last_error; }
-void ClearLastError() { g_last_error.clear(); } // 4.4.6: abrir o F3 comeca uma tentativa nova (sem erro velho na tela)
+std::string LastError() {
+    std::lock_guard lock(g_error_mutex);
+    return g_last_error;
+}
+void ClearLastError() {
+    std::lock_guard lock(g_error_mutex);
+    g_last_error.clear();
+} // 4.4.6: abrir o F3 comeca uma tentativa nova (sem erro velho na tela)
 void SetFollowOwner(bool on) { g_follow_owner = on; }
 bool FollowOwnerEnabled() { return g_follow_owner; }
 void SetPlayerMode(bool on) { g_player_mode = on; }
@@ -3858,7 +3950,17 @@ std::vector<u64> CharactersNamed(const std::string& name) {
 
 // O nosso jogador derrubou um personagem (capanga...): avisa a sala ("k|area|nome|ordem")
 void OnLocalKill(u64 obj, u64 killer) {
-    if (g_applying || !g_enabled || !IsLocalPlayer(killer) || !Readable(obj, 0x500)) return;
+    if (g_applying || !g_enabled || !Readable(obj, 0x500)) return;
+    // 4.5.4: atropelamento/tiro do veiculo do jogador local tambem conta (o motor passa o veiculo como autor).
+    // Projeteis/magias passam o projetil ou 0: sem dados de quem e' o dono do projetil, ficam de fora por enquanto
+    // (avisar mortes sem autor faria o outro jogo derrubar o inimigo errado de mesmo nome por perto).
+    bool by_local_vehicle = false;
+    if (killer && !IsLocalPlayer(killer)) {
+        std::lock_guard lock(g_local_vehicle_mutex);
+        by_local_vehicle = std::any_of(g_local_vehicles.begin(), g_local_vehicles.end(),
+                                       [killer](const LocalVehicle& v) { return v.inst == killer; });
+    }
+    if (!IsLocalPlayer(killer) && !by_local_vehicle) return;
     if (At<u64>(obj) != reinterpret_cast<u64>(g_base) + kCharacterVtable || IsLocalPlayer(obj) || IsPuppet(obj)) return;
     const std::string name = LocalCharacter(obj);
     if (name.empty()) return;
@@ -4077,9 +4179,18 @@ bool ThisGameInLevel() {
 // Aviso de fase do outro jogador, aplicado na hora (o jogo troca de fase). So deve ser chamado com ThisGameInLevel().
 void GoToLevelNow(const std::string& key, double now) {
     if (key.empty() || key == g_level_key) return;
-    if (now - g_level_request_time < 25.0) { // 4.4.11: ja estamos carregando uma fase (pedido duplo = tela branca)
-        std::printf("[MP] aviso da fase %s ignorado: este jogo ja esta trocando de fase\n", key.c_str());
-        std::fflush(stdout);
+    // 4.4.11: ja estamos carregando uma fase (pedido duplo = tela branca). 4.5.4: a trava so vale enquanto a fase pedida
+    // ainda nao chegou; e uma fase DIFERENTE nunca e' descartada: fica guardada e entra assim que esta carga terminar
+    // (o dono passa por "Story\CutSceneContainerLevels\..._GameIntro" e segundos depois entra na fase de verdade).
+    const bool previous_done = !g_push_target.empty() && g_level_key == g_push_target && ThisGameInLevel();
+    if (now - g_level_request_time < 25.0 && !previous_done) {
+        if (key == g_push_target) return; // o mesmo pedido de novo: ja esta a caminho
+        if (g_deferred_level != key) {
+            std::printf("[MP] fase %s guardada: este jogo ainda esta carregando %s\n", key.c_str(), g_push_target.c_str());
+            std::fflush(stdout);
+        }
+        g_deferred_level = key;
+        g_deferred_time = now;
         return;
     }
     const int id = LevelIdForKey(key);
@@ -4115,7 +4226,10 @@ void ApplyDeferredLevel(double now) {
         g_deferred_level.clear();
         return;
     }
-    if (!ThisGameInLevel() || now - g_level_request_time < 25.0) return;
+    if (!ThisGameInLevel()) return;
+    // 4.5.4: a carga anterior ja terminou (a fase pedida chegou e o mundo esta estavel): nao precisa esperar os 25 s
+    const bool previous_done = !g_push_target.empty() && g_level_key == g_push_target;
+    if (now - g_level_request_time < 25.0 && !previous_done) return;
     const std::string target = std::move(g_deferred_level);
     g_deferred_level.clear();
     std::printf("[MP] entrando na fase %s que ficou guardada\n", target.c_str());
@@ -4252,10 +4366,19 @@ bool ApplyWorldEvent(const PendingEvent& event, const std::string& area, double 
     const std::string& kind = f[0];
     if (kind != "b" && kind != "k" && kind != "o" && kind != "m" && kind != "r" &&
         kind != "c" && kind != "q" && kind != "g" && kind != "n" && kind != "a" && kind != "h") return true;
-    // 4.5.3: a sub-area do aviso so precisa estar carregada nesta fase (antes: igual a ULTIMA sub-area lida aqui, o que
-    // no hub quase nunca batia e o aviso expirava em 20 s)
-    if (!ThisGameInLevel() || (!event.level.empty() && event.level != g_level_key) ||
-        (f[1] != area && kind != "a" && !AreaInLevel(f[1]))) return false;
+    if (!ThisGameInLevel() || (!event.level.empty() && event.level != g_level_key)) return false;
+    // 4.5.3: a sub-area do aviso so precisa estar carregada nesta fase. 4.5.4: na MESMA fase, nem isso: o campo e' so a
+    // ultima sub-area que o OUTRO jogo leu, e o objeto pode ja estar na memoria daqui (Rock4_INST47 com a pedra carregada
+    // e o aviso expirando em 20 s). Sem a sub-area, os alvos por nome so valem se o nome for unico entre os carregados
+    // (os INST se repetem entre sub-areas); os por posicao (montagem, inimigo, Shift) valem sempre. Spawner de onda e
+    // cena por nome continuam exigindo a sub-area.
+    const bool area_ok = kind == "a" || f[1] == area || AreaInLevel(f[1]);
+    if (!area_ok && (event.level.empty() || kind == "n" || kind == "g")) return false;
+    const auto event_gadget = [area_ok](const std::string& name, int order, u64 type) -> u64 {
+        if (area_ok) return EventGadget(name, order, type);
+        const std::vector<u64> objects = GadgetsNamed(name, type);
+        return objects.size() == 1 ? objects[0] : 0;
+    };
 
     if (kind == "a") {
         const u32 action = static_cast<u32>(std::strtoul(f[3].c_str(), nullptr, 10));
@@ -4368,7 +4491,7 @@ bool ApplyWorldEvent(const PendingEvent& event, const std::string& area, double 
                     victim = candidate;
                 }
             }
-        } else if (order >= 0 && static_cast<size_t>(order) < actors.size()) {
+        } else if (area_ok && order >= 0 && static_cast<size_t>(order) < actors.size()) {
             victim = actors[order]; // pacote antigo
         }
         if (!victim) return false;
@@ -4390,7 +4513,7 @@ bool ApplyWorldEvent(const PendingEvent& event, const std::string& area, double 
         const size_t type_field = kind == "q" ? 5 : 6;
         const u64 type = f.size() > type_field ? std::strtoull(f[type_field].c_str(), nullptr, 10)
                                                 : kMultiStateVtable;
-        const u64 obj = EventGadget(name, instance, type);
+        const u64 obj = event_gadget(name, instance, type);
         if (!obj || !Readable(obj, 0x460)) return false;
         const int state = kind == "q" ? order : std::atoi(f[4].c_str());
         const int param = f.size() >= type_field ? std::atoi(f[type_field - 1].c_str()) : 0;
@@ -4404,7 +4527,7 @@ bool ApplyWorldEvent(const PendingEvent& event, const std::string& area, double 
     }
     const u64 type = kind == "b" ? kBlowUpVtable :
                      kind == "o" && f.size() > 4 ? std::strtoull(f[4].c_str(), nullptr, 10) : 0;
-    const u64 obj = EventGadget(f[2], order, type);
+    const u64 obj = event_gadget(f[2], order, type);
     if (!obj) return false;
     if (kind == "r") {
         if (f.size() < 5 || !IsReform(obj)) return true;
@@ -4424,6 +4547,14 @@ bool ApplyWorldEvent(const PendingEvent& event, const std::string& area, double 
     if (!actor || !Readable(actor, 0x500)) return false;
     WorldReplay replay;
     if (kind == "o") {
+        if (IsLocalMenuGadget(f[2])) return true; // 4.5.4: versao antiga mandou um console de menu: nao abre aqui
+        {
+            std::lock_guard lock(g_obstacle_mutex);
+            g_remote_obstacle_mute[obj] = now + 5.0;
+            if (g_remote_obstacle_mute.size() > 256) {
+                std::erase_if(g_remote_obstacle_mute, [now](const auto& m) { return m.second < now; });
+            }
+        }
         const std::string form = f.size() > 5 ? f[5] : "character";
         const u64 source = form == "none" ? 0 : form == "component" ? actor + 0x370 : actor;
         Call(kTriggerObstacleFn, 0, obj, source);
@@ -4434,6 +4565,8 @@ bool ApplyWorldEvent(const PendingEvent& event, const std::string& area, double 
     }
     return true;
 }
+
+bool g_rescan_reset = true; // 4.5.4: fila de avisos esvaziou: o proximo rescan volta ao intervalo curto
 
 void ReceiveEvents(const std::string& area, double now) {
     std::erase_if(g_shift_replays, [=](const auto& replay) { return now - replay.second.time > 20.0; });
@@ -4468,9 +4601,24 @@ void ReceiveEvents(const std::string& area, double now) {
     }
 
     static double last_retry = -100;
-    if (g_pending_events.empty() || now - last_retry < 0.15) return;
+    if (g_pending_events.empty()) {
+        g_rescan_reset = true;
+        return;
+    }
+    if (now - last_retry < 0.15) return;
     last_retry = now;
-    if (!g_gadget_scan_busy && now - g_gadget_scan_time > 1.0) StartGadgetScan(now);
+    // 4.5.4: cada scan varre a janela de 4 GB do jogo (engasgos [STALL-STACKS]). Com aviso esperando o objeto carregar,
+    // repete com intervalo crescente (1,5 s -> 4 s -> 8 s) em vez de a cada 1 s durante os 20 s do aviso.
+    static int rescans = 0;
+    static const double kRescan[] = {1.5, 4.0, 8.0};
+    if (g_rescan_reset) {
+        g_rescan_reset = false;
+        rescans = 0;
+    }
+    if (!g_gadget_scan_busy && now - g_gadget_scan_time > kRescan[std::min(rescans, 2)]) {
+        ++rescans;
+        StartGadgetScan(now);
+    }
     std::erase_if(g_pending_events, [&](const auto& event) {
         if (ApplyWorldEvent(event, area, now)) return true;
         if (now - event.time < 20.0) return false;
@@ -4521,10 +4669,177 @@ void LoadPuppetSlot(Puppet& p, double now, u64 dedicated, bool vehicle) {
     Log("[MP] carregando %s para %s", p.cur.chr, p.name);
 }
 
+// ---- 4.5.4: save da campanha do dono da sala ---------------------------------------------------------------------
+// O dono envia o slot que esta usando para o servidor da sala (/save, so na memoria do servidor) ao entrar e depois de
+// cada save do jogo. O convidado com "usar o save do dono" ligado baixa e monta uma COPIA em
+// assets/savedata_mp_session/<sala> (o assets/savedata0 dele so e' lido). So troca de save na tela inicial: no meio de
+// uma fase o progresso da memoria iria parar no save errado.
+std::atomic<bool> g_use_host_save{true};
+std::atomic<bool> g_room_creator{false};
+std::mutex g_save_sync_mutex;
+std::string g_save_sync_status; // g_save_sync_mutex
+std::atomic<bool> g_save_busy{false};
+std::string g_save_sync_blob;   // g_save_sync_mutex: baixado pela thread de rede, ainda nao visto pela thread do jogo
+std::string g_save_sync_later;  // so a thread do jogo: save do dono esperando a tela inicial
+bool g_save_told_in_level = false;
+
+struct SaveWorker { // nunca termina o processo com a thread ainda ligada (std::terminate)
+    std::thread thread;
+    ~SaveWorker() {
+        if (thread.joinable()) thread.detach();
+    }
+} g_save_worker;
+
+void SetSaveSyncStatus(const std::string& text) {
+    {
+        std::lock_guard lock(g_save_sync_mutex);
+        g_save_sync_status = text;
+    }
+    std::printf("[MP] save do dono: %s\n", text.c_str());
+    std::fflush(stdout);
+}
+
+void StartSaveJob(std::function<void()> job) {
+    if (g_save_worker.thread.joinable()) g_save_worker.thread.join(); // o anterior ja terminou (g_save_busy == false)
+    g_save_busy = true;
+    g_save_worker.thread = std::thread([job = std::move(job)] {
+        job();
+        g_save_busy = false;
+    });
+}
+
+bool AtTitleScreen() {
+    if (!g_seen_world) return true;
+    const std::string key = Lower(g_level_key);
+    return !g_in_world && key.find("titles") != std::string::npos;
+}
+
+void SaveSyncTick(double now) {
+    static double last = -100;
+    if (now - last < 1.0 || g_save_busy) return;
+    last = now;
+    static std::string token_done;   // conexao (chave) em que este jogo ja enviou/baixou
+    static unsigned writes_sent = ~0u, notice_done = 0;
+    static double writes_changed = 0;
+    static unsigned writes_seen = ~0u;
+    const std::string token = runtime::mp_net::SaveToken();
+    const int self = runtime::mp_net::SelfId(), owner = runtime::mp_net::OwnerId();
+    if (token.empty() || !self || !owner) {
+        hle::savedata_mp::SetDownloadPending(false);
+        return;
+    }
+    const std::string room = ConfigCopy().room;
+    if (self == owner) { // dono: envia ao entrar e depois de cada save (3 s depois do ultimo, para juntar os arquivos)
+        hle::savedata_mp::SetDownloadPending(false);
+        const unsigned writes = hle::savedata_mp::SaveWrites();
+        if (writes != writes_seen) {
+            writes_seen = writes;
+            writes_changed = now;
+        }
+        const bool fresh_link = token != token_done;
+        if (!fresh_link && (writes == writes_sent || now - writes_changed < 3.0)) return;
+        std::string blob, error;
+        if (!hle::savedata_mp::ExportActiveSlot(&blob, &error)) {
+            if (fresh_link) SetSaveSyncStatus("nada para enviar (" + error + ")");
+            token_done = token;
+            writes_sent = writes;
+            return;
+        }
+        token_done = token;
+        writes_sent = writes;
+        StartSaveJob([blob = std::move(blob)] {
+            std::string reply, err;
+            if (runtime::mp_net::SaveTransfer(true, blob, &reply, &err)) {
+                SetSaveSyncStatus("enviado para a sala (" + std::to_string(blob.size() / 1024) + " KB)");
+            } else {
+                SetSaveSyncStatus("falhou ao enviar: " + err);
+            }
+        });
+        return;
+    }
+    // convidado
+    if (!g_use_host_save || g_room_creator) {
+        hle::savedata_mp::SetDownloadPending(false);
+        return;
+    }
+    if (!g_save_sync_later.empty()) { // ja baixou: espera a tela inicial para trocar
+        if (!AtTitleScreen()) {
+            if (!g_save_told_in_level) {
+                g_save_told_in_level = true;
+                SetSaveSyncStatus("chegou com voce dentro de uma fase: volte a tela inicial e carregue o jogo para usar o save do dono");
+            }
+            return;
+        }
+        std::string blob = std::move(g_save_sync_later);
+        g_save_sync_later.clear();
+        StartSaveJob([blob = std::move(blob), room] {
+            std::string err;
+            if (hle::savedata_mp::UseHostSave(room, blob, &err)) {
+                SetSaveSyncStatus("usando o save do dono (seus saves continuam intactos)");
+            } else {
+                SetSaveSyncStatus("nao deu para usar: " + err);
+            }
+        });
+        return;
+    }
+    const unsigned notice = runtime::mp_net::SaveNotice();
+    if (token == token_done && notice == notice_done) return;
+    const bool first = token != token_done;
+    token_done = token;
+    notice_done = notice;
+    g_save_told_in_level = false;
+    if (first && !g_seen_world) hle::savedata_mp::SetDownloadPending(true); // a lista de saves espera (ate 20 s)
+    StartSaveJob([room] {
+        std::string blob, err;
+        const bool ok = runtime::mp_net::SaveTransfer(false, {}, &blob, &err);
+        if (!ok) {
+            hle::savedata_mp::SetDownloadPending(false);
+            SetSaveSyncStatus("ainda nao veio (" + err + ")");
+            return;
+        }
+        std::lock_guard lock(g_save_sync_mutex);
+        g_save_sync_blob = std::move(blob);
+    });
+}
+
+void SaveSyncCollect() { // thread do jogo: pega o que a thread de rede baixou
+    std::string blob;
+    {
+        std::lock_guard lock(g_save_sync_mutex);
+        blob = std::move(g_save_sync_blob);
+        g_save_sync_blob.clear();
+    }
+    if (blob.empty()) return;
+    // aplica ja se estiver na tela inicial (a lista de saves esta esperando); senao guarda para depois
+    std::string room = ConfigCopy().room;
+    if (AtTitleScreen()) {
+        std::string err;
+        if (hle::savedata_mp::UseHostSave(room, blob, &err)) {
+            SetSaveSyncStatus("usando o save do dono (seus saves continuam intactos)");
+        } else {
+            SetSaveSyncStatus("nao deu para usar: " + err);
+        }
+        hle::savedata_mp::SetDownloadPending(false);
+        return;
+    }
+    hle::savedata_mp::SetDownloadPending(false);
+    g_save_sync_later = std::move(blob);
+}
+
+void SetUseHostSave(bool on) { g_use_host_save = on; }   // 4.5.4
+bool UseHostSaveEnabled() { return g_use_host_save; }
+void SetRoomCreator(bool creator) { g_room_creator = creator; }
+std::string HostSaveStatus() {
+    std::lock_guard lock(g_save_sync_mutex);
+    return g_save_sync_status;
+}
+
 void Tick() {
     if (!g_enabled) return;
     if (!g_main_tid) g_main_tid = GetCurrentThreadId();
     if (GetCurrentThreadId() != g_main_tid) return;
+    SaveSyncCollect(); // 4.5.4: save da campanha do dono (tambem na tela inicial, antes dos ganchos)
+    SaveSyncTick(runtime::mp_net::Now());
     if (g_hooks_wanted.exchange(false) && !InstallHooks()) {
         runtime::mp_net::Stop();
         return;
@@ -4579,6 +4894,10 @@ void Tick() {
             }
             for (auto& [id, p] : g_puppets) ReleasePuppet(p);
             g_drive_count = 0;
+            // 4.5.4: os controles falsos sao copias do PlayerParty do P1 DESTA fase (ponteiros para holder/owner/camera
+            // dela). Na fase nova sao refeitos a partir do P1 novo. Nao libera: a memoria pode ja ter ido com a fase.
+            g_fake_ctrl.clear();
+            for (auto& e : g_fake_ctrls) e.store(0, std::memory_order_relaxed);
             if (PlayableLevel(g_level_key)) {
                 // chegamos numa fase de verdade: nao ha mais pedido pendente nem fase autorizada de antes (um portao
                 // velho autorizava o numero de outra fase depois do fim da missao)
@@ -4592,6 +4911,7 @@ void Tick() {
     // 4.4.11: numa troca de fase o mundo esta sendo desmontado: nao escreve em personagem nenhum (era daqui que
     // vinham travadas, tela branca e crash ao entrar em missao).
     const bool loading_now = Lower(g_level_key).find("loading") != std::string::npos || g_level_key == "-" || g_level_key.empty();
+    g_loading_flag = loading_now;
     if (loading_now) {
         if (!g_was_loading) { // entrou agora: desfaz os fantasmas uma vez
             g_was_loading = true;
@@ -4615,6 +4935,10 @@ void Tick() {
     // fantasmas que o jogo desfez sozinho
     for (auto& [id, p] : g_puppets) {
         if ((p.stage == Stage::kSpawning || p.stage == Stage::kActive) && !LiveHas(p.request)) {
+            // 4.5.4: deixa rastro no log (antes era silencioso e nao dava para separar do desfazer por troca de area)
+            std::printf("[MP] o jogo desfez o fantasma de %s (spawner %llx, area %s)\n", p.name.c_str(),
+                        static_cast<unsigned long long>(p.spawner), area.c_str());
+            std::fflush(stdout);
             LiveInstDrop(p.inst);
             p.request = p.inst = p.inst_name = 0;
             p.stage = Stage::kNone;
@@ -4760,7 +5084,13 @@ void Tick() {
         std::vector<int> indices{0};
         const std::string active_figure = Lower(main.cur.chr);
         // A reserva que coincide com uma figura deste jogador ganha sua propria replica.
-        for (size_t i = 0; i < main.cur.party.size(); ++i) {
+        // 4.5.4: desligado por padrao (LD_MP_PARTY_CLONES=1 liga). Com 1 amigo na sala nasciam 2 bonecos dele (o ativo
+        // andando e a figura da reserva parada a 0,55 m), parecendo bug e gastando slot e instancia.
+        static const bool party_clones = [] {
+            const char* v = std::getenv("LD_MP_PARTY_CLONES");
+            return v && *v == '1';
+        }();
+        for (size_t i = 0; party_clones && i < main.cur.party.size(); ++i) {
             const std::string figure = Lower(main.cur.party[i]);
             if (figure != active_figure && LocalPlayerUses(figure + ".cd")) {
                 indices.push_back(static_cast<int>(i) + 1);
@@ -4928,11 +5258,19 @@ void Tick() {
             }
             break;
         case Stage::kReady:
-            if (now - g_last_spawn < 0.5 || !spawn_ok) break;
+            // 4.5.4: hub que le sub-areas sem parar nunca ficava 2 s quieto: depois de 6 s querendo aparecer, nasce mesmo
+            if (now - g_last_spawn < 0.5 || (!spawn_ok && (!settled || now - p.want_since < 6.0))) break;
             if (!p.slot || !Readable(p.slot + 0x2c8, 4) || At<s32>(p.slot + 0x2c8) != 1) {
                 p.stage = Stage::kNone;
                 break;
             }
+            // 4.5.4: estado 1 com a carga de fundo do slot ainda rodando (slot+0x88) = o modelo ainda nao esta pronto e
+            // o fantasma nascia com o personagem do spawner ("apareceu como LBM_Batgirl" antes do Finn). Espera ate 5 s.
+            if (!SlotJobDone(p.slot) && Readable(p.slot + 0x88 + 0x18, 8)) {
+                if (!p.ready_time) p.ready_time = now;
+                if (now - p.ready_time < 5.0) break;
+            }
+            p.ready_time = 0;
             if (Spawn(p)) {
                 g_last_spawn = now;
                 p.stage = Stage::kSpawning;

@@ -149,9 +149,9 @@ void SetLocalIndexDir(const std::filesystem::path& dir) {
 }
 
 void OnRead(const std::string& guest_path, s64 offset, u64 size) {
-    if (!g_log) {
-        return;
-    }
+    // 4.5.4: sem o arquivo de log o radar continua achando as areas (o multiplayer depende delas); so as linhas
+    // "SCREEN RADAR" e o radar_arquivos.log dependem do log. Antes, um log que nao abria (pasta sem permissao de
+    // escrita) desligava a deteccao de area do multiplayer inteira.
     const std::string name = PackName(guest_path);
     if (name.empty() || offset < 0 || !size) {
         return;
@@ -206,7 +206,7 @@ void OnRead(const std::string& guest_path, s64 offset, u64 size) {
             if (g_log) {
                 std::fprintf(g_log, "%8.2f\t%s\t%s\t%s\n", now, screen ? "TELA" : "-", name.c_str(), entry->name.c_str());
             }
-            if (screen) {
+            if (screen && g_log) {
                 ++g_screen_files;
                 const s64 second = static_cast<s64>(now);
                 if (second != g_burst_second) {
