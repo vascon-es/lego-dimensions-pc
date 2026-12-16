@@ -221,6 +221,18 @@ std::string g_area;
 std::atomic<unsigned> g_area_epoch{0};
 std::atomic<unsigned> g_world_session{0};
 double g_area_time = 0;
+// 4.5.3: nos mundos abertos (hubs) o jogo carrega sub-areas por streaming a cada poucos segundos sem trocar de fase:
+// "area" e' so a ULTIMA sub-area lida. Estas guardam todas as sub-areas lidas desde que a fase atual comecou (sob
+// g_area_mutex) e uma epoca que so muda na troca de FASE. Antes cada sub-area nova desfazia os fantasmas (o boneco do
+// amigo entrava e saia do portal), descartava os avisos do mundo e so aceitava avisos da mesma sub-area exata.
+std::map<std::string, double> g_level_areas; // sub-area -> quando foi lida
+double g_level_first_area_time = 0;          // primeira sub-area desta fase (0 = nenhuma ainda)
+std::atomic<unsigned> g_level_epoch{0};
+
+bool AreaInLevel(const std::string& name) {
+    std::lock_guard lock(g_area_mutex);
+    return !name.empty() && g_level_areas.count(name) != 0;
+}
 
 // ---- spawners vistos nesta area (o jogo cria os personagens da party por eles) ----------------------------------
 struct SpawnerSeen {
@@ -1847,7 +1859,7 @@ HLE_SYSV_ABI u64 ReformTriggerHook(u64 unused, u64 obj, u64 who, u64 a, u64 b, u
     }
     if (!g_applying && g_enabled && Readable(obj, 0x300) && !GadgetName(obj).empty()) {
         std::lock_guard lock(g_ms_mutex);
-        if (g_reform_changes.size() < 128) g_reform_changes.push_back({obj, GadgetState(obj), g_area_epoch.load()});
+        if (g_reform_changes.size() < 128) g_reform_changes.push_back({obj, GadgetState(obj), g_level_epoch.load()});
     }
     return g_reform_trigger(unused, obj, who, a, b, c);
 }
@@ -1863,7 +1875,7 @@ HLE_SYSV_ABI u64 MsRequestHook(u64 obj, u64 state, u64 param, u64 force, u64 imm
     }
     if (!g_applying && g_enabled && Readable(obj, 0x460) && ValidGadget(obj)) {
         std::lock_guard lock(g_ms_mutex);
-        if (g_ms_changes.size() < 256) g_ms_changes.push_back({obj, static_cast<int>(state), static_cast<int>(param), g_area_epoch.load()});
+        if (g_ms_changes.size() < 256) g_ms_changes.push_back({obj, static_cast<int>(state), static_cast<int>(param), g_level_epoch.load()});
     }
     return g_ms_request(obj, state, param, force, immediate, f);
 }
@@ -3824,6 +3836,10 @@ void OnArea(const std::string& area) {
     }
     g_area = area;
     g_area_time = now;
+    if (g_level_areas.size() < 512 || g_level_areas.count(area)) {
+        g_level_areas[area] = now;
+        if (!g_level_first_area_time) g_level_first_area_time = now;
+    }
 }
 
 bool IsPuppet(u64 inst) { return IsPuppetFast(inst); }
@@ -3912,7 +3928,7 @@ void SendWorldEvent(const std::string& payload, int to = 0) {
 void Announce(const std::string& payload) {
     if (!runtime::mp_net::SelfId()) return;
     std::lock_guard lock(g_outgoing_world_mutex);
-    if (g_outgoing_world.size() < 256) g_outgoing_world.emplace_back(g_area_epoch.load(), payload);
+    if (g_outgoing_world.size() < 256) g_outgoing_world.emplace_back(g_level_epoch.load(), payload);
 }
 
 void FlushWorldEvents(unsigned epoch) {
@@ -3980,7 +3996,7 @@ void SendStateChanges(double now, double area_time) {
         reforms.swap(g_reform_changes);
     }
     for (const ReformChange& r : reforms) { // montagens: sempre de alguem (nao ha montagem no comeco da area)
-        if (r.epoch != g_area_epoch || !Readable(r.obj, 0x300)) continue;
+        if (r.epoch != g_level_epoch || !Readable(r.obj, 0x300)) continue;
         const std::string name = GadgetName(r.obj);
         if (name.empty()) continue;
         const std::vector<u64> same = GadgetsNamed(name);
@@ -3990,9 +4006,25 @@ void SendStateChanges(double now, double area_time) {
         std::printf("[MP] montei %s (estado antes %d): avisando a sala\n", name.c_str(), r.before);
         std::fflush(stdout);
     }
-    if (changes.empty() || now - area_time < 5.0) return; // estados iniciais da area: nao sao de ninguem
+    if (changes.empty()) return;
+    // estados iniciais da area nao sao de ninguem. 4.5.3: nos primeiros 5 s da FASE tudo fica de fora (como antes); depois,
+    // logo apos uma sub-area nova (streaming do hub), so ficam de fora os objetos que o ultimo scan ainda nao conhecia
+    // (os recem-carregados). Antes qualquer sub-area nova descartava 5 s de alavancas/quebra-cabecas de verdade.
+    double level_first_area_time = 0;
+    {
+        std::lock_guard lock(g_area_mutex);
+        level_first_area_time = g_level_first_area_time;
+    }
+    if (!level_first_area_time || now - level_first_area_time < 5.0) return;
+    const bool fresh_area = now - area_time < 5.0;
+    std::set<u64> known;
+    if (fresh_area) {
+        std::lock_guard lock(g_gadget_mutex);
+        known.insert(g_gadgets.begin(), g_gadgets.end());
+    }
     for (const MsChange& c : changes) {
-        if (c.epoch != g_area_epoch || !Readable(c.obj, 0x460) || !ValidGadget(c.obj)) continue;
+        if (c.epoch != g_level_epoch || !Readable(c.obj, 0x460) || !ValidGadget(c.obj)) continue;
+        if (fresh_area && !known.count(c.obj)) continue;
         const std::string name = GadgetName(c.obj);
         if (name.empty() || name.rfind("VFX_", 0) == 0 || g_ms_noisy.count(name)) continue;
         auto& times = g_ms_times[name];
@@ -4220,8 +4252,10 @@ bool ApplyWorldEvent(const PendingEvent& event, const std::string& area, double 
     const std::string& kind = f[0];
     if (kind != "b" && kind != "k" && kind != "o" && kind != "m" && kind != "r" &&
         kind != "c" && kind != "q" && kind != "g" && kind != "n" && kind != "a" && kind != "h") return true;
+    // 4.5.3: a sub-area do aviso so precisa estar carregada nesta fase (antes: igual a ULTIMA sub-area lida aqui, o que
+    // no hub quase nunca batia e o aviso expirava em 20 s)
     if (!ThisGameInLevel() || (!event.level.empty() && event.level != g_level_key) ||
-        (f[1] != area && kind != "a")) return false;
+        (f[1] != area && kind != "a" && !AreaInLevel(f[1]))) return false;
 
     if (kind == "a") {
         const u32 action = static_cast<u32>(std::strtoul(f[3].c_str(), nullptr, 10));
@@ -4519,6 +4553,24 @@ void Tick() {
         static std::string last_level_here;
         if (g_level_key != last_level_here) {
             last_level_here = g_level_key;
+            {
+                // 4.5.3: fase nova = mundo novo. Tela de carregamento/menu: o mundo foi desmontado, limpa tudo. Fase
+                // jogavel: ficam as sub-areas lidas durante a carga (o jogo le as sub-areas ANTES de a fase trocar de
+                // nome); vindo direto de outra fase jogavel, so as lidas nos ultimos 10 s.
+                static bool previous_playable = false;
+                const bool playable = PlayableLevel(g_level_key);
+                const double cut = playable ? (previous_playable ? now - 10.0 : -1.0) : 1e300;
+                previous_playable = playable;
+                std::lock_guard lock(g_area_mutex);
+                std::erase_if(g_level_areas, [cut](const auto& entry) { return entry.second < cut; });
+                g_level_first_area_time = 0;
+                for (const auto& entry : g_level_areas) {
+                    if (!g_level_first_area_time || entry.second < g_level_first_area_time) {
+                        g_level_first_area_time = entry.second;
+                    }
+                }
+            }
+            ++g_level_epoch;
             g_shift_replays.clear();
             g_shift_arrivals.clear();
             if (PlayableLevel(g_level_key) && g_world_log_level != g_level_key) {
@@ -4580,8 +4632,10 @@ void Tick() {
             g_forced_builds.clear();
         }
         for (auto& [id, p] : g_puppets) {
-            p.replayed = false;
-            p.same_area_since = 0;
+            // 4.5.3: sub-area nova na mesma fase (streaming do hub) nao desmonta o mundo: o fantasma que continua vivo
+            // fica. A troca de fase e a tela de carregamento ja soltam todos acima; se o jogo desfizer o personagem, o
+            // gancho do destrutor tira o pedido da lista e o bloco "desfez sozinho" refaz.
+            if (p.stage == Stage::kActive && p.inst && PuppetAlive(p)) continue;
             if (p.stage == Stage::kSpawning || p.stage == Stage::kActive) Despawn(p);
             p.stage = Stage::kNone;
         }
@@ -4608,11 +4662,20 @@ void Tick() {
     }
     ReceiveEvents(area, now);
     SendStateChanges(now, area_time);
-    FlushWorldEvents(epoch);
+    FlushWorldEvents(g_level_epoch.load()); // 4.5.3: a epoca da FASE (sub-area nova nao descarta avisos)
     TrackState2(now);
     SlotMaintenance(now);
     ReclaimReserve(now);
-    const bool settled = p1 && !area.empty() && now - area_time > 3.0;
+    // 4.5.3: "assentado" = a FASE esta carregada ha 3 s (antes: a ultima sub-area, que no hub muda a cada 1-5 s e
+    // fazia o fantasma ser desfeito sem parar). Fantasma novo so nasce com a sub-area atual parada ha 2 s (spawn_ok).
+    double level_first_area_time = 0;
+    {
+        std::lock_guard lock(g_area_mutex);
+        level_first_area_time = g_level_first_area_time;
+    }
+    const bool settled = p1 && !area.empty() && level_first_area_time > 0 && now - level_first_area_time > 3.0 &&
+                         now - g_level_request_time > 3.0;
+    const bool spawn_ok = settled && now - area_time > 2.0;
 
     // pares atuais da sala
     const auto peers = runtime::mp_net::Peers();
@@ -4763,8 +4826,8 @@ void Tick() {
                           p.cur.chr != "-" && !p.cur.chr.empty() && show_actor;
         p.want = want;
         // 4.2: chegou na nossa area ha 6 s (a lista de objetos dele ja esta pronta): o dono reenvia o que ja mudou aqui
-        const bool here = settled && p.cur.valid && p.cur.ingame && same_world && p.cur.area == area &&
-                          now - p.cur_time < 10.0;
+        const bool here = settled && p.cur.valid && p.cur.ingame && same_world &&
+                          (p.cur.area == area || AreaInLevel(p.cur.area)) && now - p.cur_time < 10.0;
         if (!p.cur.region.empty() && p.cur.region != "?" && p.cur.region != LocalRegion()) {
             static std::set<std::string> warned;
             if (warned.insert(p.cur.region).second) {
@@ -4782,8 +4845,10 @@ void Tick() {
             p.replayed = true;
             const int self = runtime::mp_net::SelfId(), owner = runtime::mp_net::OwnerId();
             if (self && owner == self && g_world_log_level == g_level_key) {
-                if (const auto log = g_world_log.find(area); log != g_world_log.end()) {
-                    for (const std::string& event : log->second) SendWorldEvent(event, p.peer);
+                // 4.5.3: todas as sub-areas desta fase (o registro e' limpo na troca de fase); quem recebe aplica as que
+                // tem carregadas
+                for (const auto& [log_area, events] : g_world_log) {
+                    for (const std::string& event : events) SendWorldEvent(event, p.peer);
                 }
             }
         }
@@ -4863,7 +4928,7 @@ void Tick() {
             }
             break;
         case Stage::kReady:
-            if (now - g_last_spawn < 0.5) break;
+            if (now - g_last_spawn < 0.5 || !spawn_ok) break;
             if (!p.slot || !Readable(p.slot + 0x2c8, 4) || At<s32>(p.slot + 0x2c8) != 1) {
                 p.stage = Stage::kNone;
                 break;
