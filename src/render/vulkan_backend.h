@@ -475,6 +475,9 @@ struct ImageColorSettings {
 };
 void SetImageColorSettings(const ImageColorSettings& settings);
 ImageColorSettings GetImageColorSettings();
+// Gamma de saida definido pelo jogo via libSceVideoOut.
+void SetVideoOutGamma(float gamma);
+float GetVideoOutGamma();
 
 // Pasta com os .spv recompilados do jogo (assets/shaders_spv), conferidos na inicializacao.
 void SetGameSpirvDirectory(const std::string& directory);

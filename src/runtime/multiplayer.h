@@ -39,6 +39,11 @@ std::string DebugSummary();
 // 4.1.1: campanha junto: os outros jogadores vao para a fase em que o dono da sala esta (padrao: ligado)
 void SetFollowOwner(bool on);
 bool FollowOwnerEnabled();
+// 4.5.4: convidado usa o save da campanha do dono (copia numa pasta de sessao; os saves dele nao mudam)
+void SetUseHostSave(bool on);
+bool UseHostSaveEnabled();
+void SetRoomCreator(bool creator); // quem criou a sala pelo F4 nunca troca de save
+std::string HostSaveStatus();
 
 // 4.4.23: controle real de jogador nos fantasmas (soco, pulo, voo e quebra de objetos; padrao: ligado)
 void SetPlayerMode(bool on);

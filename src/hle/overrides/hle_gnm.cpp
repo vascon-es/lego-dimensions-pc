@@ -377,7 +377,8 @@ struct TextureInfo {
     u32 format = 0, num_format = 0, tiling = 0, type = 0, levels = 0;
     u32 swizzle = 0; // dst_sel x/y/z/w (3 bits cada): 0 = zero, 1 = um, 4 = R, 5 = G, 6 = B, 7 = A
     bool operator<(const TextureInfo& o) const {
-        return std::tie(address, width, height, format) < std::tie(o.address, o.width, o.height, o.format);
+        return std::tie(address, width, height, pitch, depth, format, num_format, tiling, type, levels, swizzle) <
+               std::tie(o.address, o.width, o.height, o.pitch, o.depth, o.format, o.num_format, o.tiling, o.type, o.levels, o.swizzle);
     }
 };
 
@@ -1909,6 +1910,45 @@ std::atomic<bool> g_texture_refresh{true}; // --no-texture-refresh
 // texturas le e destila; o envio para a GPU (curto) e feito no comeco dos frames seguintes, dentro
 // de um orcamento de tempo. Enquanto a textura nao chega, os draws que a usam ficam de fora.
 constexpr u64 kTexturePending = ~0ull;
+u64 TextureCacheKey(const GuestTexture& texture, u64 salt = 0) {
+    // The previous XOR packing overlapped width/format/depth bits and omitted pitch, tiling,
+    // mip count, swizzle, and numeric format. Distinct T# descriptors could therefore reuse an
+    // unrelated Vulkan image. Hash each descriptor field independently before mixing the result.
+    u64 hash = 14695981039346656037ull;
+    auto append = [&](u64 value) {
+        for (u32 shift = 0; shift < 64; shift += 8) {
+            hash = (hash ^ ((value >> shift) & 0xFF)) * 1099511628211ull;
+        }
+    };
+    append(texture.address);
+    append(texture.width);
+    append(texture.height);
+    append(texture.pitch);
+    append(texture.format);
+    append(texture.tiling);
+    append(texture.levels);
+    append(texture.swizzle);
+    append(texture.depth);
+    append(texture.cube);
+    append(texture.srgb);
+    append(texture.pow2);
+    append(texture.number);
+    append(salt);
+    hash ^= hash >> 33;
+    hash *= 0xff51afd7ed558ccdull;
+    hash ^= hash >> 33;
+    hash *= 0xc4ceb9fe1a85ec53ull;
+    hash ^= hash >> 33;
+    if (!hash) return 1;
+    return hash == kTexturePending ? kTexturePending - 1 : hash;
+}
+
+bool SameTextureDescriptor(const GuestTexture& a, const GuestTexture& b) {
+    return std::tie(a.address, a.width, a.height, a.pitch, a.format, a.tiling, a.levels, a.swizzle, a.depth, a.cube, a.srgb, a.pow2,
+                    a.number) ==
+           std::tie(b.address, b.width, b.height, b.pitch, b.format, b.tiling, b.levels, b.swizzle, b.depth, b.cube, b.srgb, b.pow2,
+                    b.number);
+}
 struct TexTracked {
     u64 sample = 0, next_frame = 0;
     u32 rewrites = 0; // conferencias seguidas em que o conteudo tinha mudado
@@ -2094,9 +2134,19 @@ double g_tex_sync_ms = 0, g_tex_sync_worst_ms = 0, g_tex_sync_worst_frame_ms = 0
 
 u64 EnsureGuestTexture(const GuestTexture& texture) {
     auto& renderer = render::VulkanRenderer::Instance();
-    const u64 key = texture.address ^ (static_cast<u64>(texture.width) << 48) ^ (static_cast<u64>(texture.height) << 36) ^
-                    (static_cast<u64>(texture.format) << 58) ^ (static_cast<u64>(texture.depth) << 24) ^
-                    (texture.cube ? 0x40000ull : 0) ^ (texture.srgb ? 0x80000ull : 0) ^ 1; // nunca 0
+    static std::unordered_map<u64, GuestTexture> descriptors;
+    u64 key = 0;
+    for (u64 salt = 0;; ++salt) {
+        key = TextureCacheKey(texture, salt);
+        const auto found = descriptors.find(key);
+        if (found == descriptors.end()) {
+            descriptors.emplace(key, texture);
+            break;
+        }
+        if (SameTextureDescriptor(found->second, texture)) {
+            break;
+        }
+    }
     // Fase 25: texturas lineares pequenas (tiling 8: exposicao 4x4, tabela de materiais 256x1, LUT
     // 3D de cor, rampas) sao reescritas pela CPU do jogo. O conteudo e conferido uma vez por frame
     // e reenviado quando muda; antes ficava para sempre o que havia no primeiro uso.

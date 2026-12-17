@@ -7,6 +7,8 @@
 #include <winhttp.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cwchar>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -43,9 +45,37 @@ std::string g_password;
 std::atomic<bool> g_in_session{false}; // conectado (Stop espera o "q" sair)
 std::atomic<bool> g_end_session{false}; // o servidor recusou: encerra (o proxy do Render nao repassa o fechamento)
 std::atomic<bool> g_stop{false};
-bool g_started = false; // a thread fica solta (detach): no fim do processo nao ha join
+std::atomic<bool> g_started{false};
+// 4.5.4: a thread da conexao e' guardada (join de verdade) e os handles do WinHTTP que podem estar bloqueados ficam
+// registrados para o Stop fechar na hora. Antes a thread era solta (detach) e o Stop so esperava 0,5 s: com o servidor
+// acordando (ate 60 s em WinHttpReceiveResponse), um Connect novo lancava uma SEGUNDA thread Run em paralelo, as duas
+// mexendo em g_udp, g_peers e no P2P.
+std::thread g_run_thread;
+std::atomic<bool> g_run_active{false};
+std::mutex g_handle_mutex;
+HINTERNET g_live_request = nullptr; // g_handle_mutex
+HINTERNET g_live_ws = nullptr;      // g_handle_mutex
+std::atomic<double> g_last_rx{0};   // 4.5.4: ultimo quadro recebido do servidor (watchdog)
+
+void TrackHandle(HINTERNET* slot, HINTERNET handle) {
+    std::lock_guard lock(g_handle_mutex);
+    *slot = handle;
+}
+
+// Fecha o handle uma vez so: quem chegar primeiro (a sessao ou o Stop) fecha, o outro nao faz nada.
+void CloseTracked(HINTERNET* slot) {
+    HINTERNET handle = nullptr;
+    {
+        std::lock_guard lock(g_handle_mutex);
+        handle = *slot;
+        *slot = nullptr;
+    }
+    if (handle) WinHttpCloseHandle(handle);
+}
 Url g_url;
 std::string g_room, g_name;
+std::string g_save_token;              // 4.5.4: chave do /save desta conexao (g_mutex); vazio = servidor antigo
+std::atomic<unsigned> g_save_notice{0}; // 4.5.4: cresce quando o dono avisa que enviou um save novo ("V|")
 const auto g_epoch = std::chrono::steady_clock::now();
 
 // ---- Fase 82: conexao direta (P2P) ----
@@ -561,6 +591,15 @@ void Handle(const std::string& msg) {
         g_owner = std::atoi(rest.c_str());
         return;
     }
+    if (kind == "T") { // 4.5.4: chave para o save da campanha do dono (/save)
+        std::lock_guard lock(g_mutex);
+        g_save_token = rest.substr(0, 64);
+        return;
+    }
+    if (kind == "V") { // 4.5.4: o dono enviou um save novo
+        ++g_save_notice;
+        return;
+    }
     if (kind == "L") {
         g_locked = rest == "1";
         return;
@@ -645,6 +684,7 @@ void Receiver(HINTERNET ws, std::atomic<bool>* alive) {
         WINHTTP_WEB_SOCKET_BUFFER_TYPE type{};
         if (WinHttpWebSocketReceive(ws, buffer, sizeof(buffer), &read, &type) != NO_ERROR) break;
         if (type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) break;
+        g_last_rx = Now();
         message.append(buffer, read);
         if (type == WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE || type == WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE) {
             if (message.size() > (1u << 20)) message.clear();
@@ -666,6 +706,8 @@ void Session(HINTERNET session) {
     HINTERNET request = WinHttpOpenRequest(connect, L"GET", g_url.path.c_str(), nullptr, WINHTTP_NO_REFERER,
                                            WINHTTP_DEFAULT_ACCEPT_TYPES, g_url.secure ? WINHTTP_FLAG_SECURE : 0);
     HINTERNET ws = nullptr;
+    TrackHandle(&g_live_request, request); // 4.5.4: o Stop fecha este handle e destrava o WinHttpReceiveResponse
+    if (g_stop) CloseTracked(&g_live_request);
     if (request && WinHttpSetOption(request, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0) &&
         WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) &&
         WinHttpReceiveResponse(request, nullptr)) {
@@ -680,8 +722,13 @@ void Session(HINTERNET session) {
     } else {
         SetStatus("sem conexao com o servidor (erro " + std::to_string(GetLastError()) + ")");
     }
-    if (request) WinHttpCloseHandle(request);
-    if (!ws) {
+    CloseTracked(&g_live_request); // (se o Stop ja fechou, nao fecha de novo)
+    if (ws) {
+        TrackHandle(&g_live_ws, ws);
+        if (g_stop) CloseTracked(&g_live_ws);
+    }
+    if (!ws || g_stop) {
+        CloseTracked(&g_live_ws);
         WinHttpCloseHandle(connect);
         return;
     }
@@ -694,8 +741,15 @@ void Session(HINTERNET session) {
     auto last_keepalive = std::chrono::steady_clock::now();
     auto last_ping = last_keepalive - std::chrono::seconds(2);
     auto last_state = last_keepalive;
+    g_last_rx = Now();
     while (!g_stop && alive && !g_end_session) {
         P2PTick(Now());
+        // 4.5.4: conexao zumbi. O recebimento nao tem tempo limite (WinHttpSetTimeouts ..., 0) e o servidor devolve o
+        // "t" que mandamos a cada 1 s: 12 s sem NENHUM quadro = caiu sem avisar. Sai e o Run reconecta.
+        if (Now() - g_last_rx > 12.0) {
+            SetStatus("servidor sem resposta ha 12 s; reconectando");
+            break;
+        }
         std::string state;
         std::vector<std::string> commands;
         const auto now = std::chrono::steady_clock::now();
@@ -730,13 +784,19 @@ void Session(HINTERNET session) {
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(33)); // ~30 estados por segundo
     }
-    SendText(ws, "q"); // saindo: o servidor tira da sala na hora (o fechamento da conexao nao chega pelo proxy)
+    {
+        std::lock_guard lock(g_handle_mutex);
+        if (g_live_ws == ws) { // 4.5.4: o Stop pode ja ter fechado o handle
+            SendText(ws, "q"); // saindo: o servidor tira da sala na hora (o fechamento da conexao nao chega pelo proxy)
+            WinHttpWebSocketClose(ws, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
+        }
+    }
     g_in_session = false;
-    WinHttpWebSocketClose(ws, WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS, nullptr, 0);
-    WinHttpCloseHandle(ws); // destrava o Receive
+    CloseTracked(&g_live_ws); // destrava o Receive (se o Stop ja fechou, nao fecha de novo)
     receiver.join();
     WinHttpCloseHandle(connect);
     g_self = 0;
+    { std::lock_guard lock(g_mutex); g_save_token.clear(); } // 4.5.4: a chave vale so para esta conexao
     g_owner = 0;
     {
         std::lock_guard lock(g_mutex);
@@ -748,6 +808,10 @@ void Session(HINTERNET session) {
 }
 
 void Run() {
+    struct ActiveFlag {
+        ActiveFlag() { g_run_active = true; }
+        ~ActiveFlag() { g_run_active = false; }
+    } active;
     HINTERNET session = WinHttpOpen(L"LegoDimensionsPC-MP/1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                                     WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session) {
@@ -787,8 +851,12 @@ void Run() {
 double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - g_epoch).count(); }
 
 bool Start(const std::string& url, const std::string& room, const std::string& name, const std::string& password) {
-    if (g_started) {
+    if (g_started || g_run_active || g_run_thread.joinable()) {
         Stop();
+    }
+    if (g_run_active) { // 4.5.4: a conexao antiga ainda nao saiu: nunca roda duas ao mesmo tempo
+        SetStatus("a conexao anterior ainda esta fechando; tente de novo em alguns segundos");
+        return false;
     }
     if (!ParseUrl(url, &g_url) || room.empty()) {
         return false;
@@ -810,7 +878,8 @@ bool Start(const std::string& url, const std::string& room, const std::string& n
         g_left.clear();
         g_pings.clear();
     }
-    std::thread(Run).detach();
+    g_run_active = true; // ja conta como ativa antes de a thread comecar (um Start logo em seguida espera por ela)
+    g_run_thread = std::thread(Run);
     static bool atexit_set = false;
     if (!atexit_set) {
         std::atexit([] { Stop(); }); // fechar o jogo: avisa o servidor (senao os outros so veem a saida 12 s depois)
@@ -821,7 +890,20 @@ bool Start(const std::string& url, const std::string& room, const std::string& n
 
 void Stop() {
     g_stop = true;
-    for (int i = 0; i < 25 && (g_in_session || g_started); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20)); // o "q"
+    for (int i = 0; i < 25 && g_in_session; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20)); // o "q"
+    // 4.5.4: destrava na hora uma chamada bloqueada (servidor acordando, recebimento sem tempo limite)
+    CloseTracked(&g_live_request);
+    CloseTracked(&g_live_ws);
+    for (int i = 0; i < 150 && g_run_active; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(20)); // ate 3 s
+    if (g_run_thread.joinable()) {
+        if (g_run_thread.get_id() == std::this_thread::get_id()) {
+            g_run_thread.detach();
+        } else if (!g_run_active) {
+            g_run_thread.join();
+        } else {
+            g_run_thread.detach(); // presa no sistema (DNS/TLS): segue sozinha ate o g_stop; o Start espera g_run_active
+        }
+    }
 }
 
 void SetLocalState(const std::string& state) {
@@ -996,6 +1078,86 @@ double LatencySeconds(int peer, int their_server_rtt_ms) {
         }
     }
     return (g_rtt_ms.load() + their_server_rtt_ms) * 0.5e-3; // pelo servidor: nossa metade + a dele
+}
+
+// ---- 4.5.4: save da campanha do dono (HTTP no mesmo servidor da sala) ----
+std::string SaveToken() {
+    std::lock_guard lock(g_mutex);
+    return g_save_token;
+}
+
+unsigned SaveNotice() { return g_save_notice; }
+
+bool SaveTransfer(bool upload, const std::string& body, std::string* reply, std::string* error) {
+    Url url;
+    std::string room, token;
+    {
+        std::lock_guard lock(g_mutex);
+        url = g_url;
+        room = g_room;
+        token = g_save_token;
+    }
+    if (url.host.empty() || room.empty() || token.empty()) {
+        if (error) *error = "servidor sem suporte a save (atualize o servidor)";
+        return false;
+    }
+    std::wstring path = L"/save?room=";
+    for (const char c : room) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_') path += static_cast<wchar_t>(c);
+        else {
+            wchar_t hex[4];
+            std::swprintf(hex, 4, L"%%%02X", static_cast<unsigned char>(c));
+            path += hex;
+        }
+    }
+    path += L"&t=" + std::wstring(token.begin(), token.end());
+    bool ok = false;
+    DWORD status = 0;
+    HINTERNET session = WinHttpOpen(L"LegoDimensionsPC-MP/1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+                                    WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session) {
+        session = WinHttpOpen(L"LegoDimensionsPC-MP/1", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+                              WINHTTP_NO_PROXY_BYPASS, 0);
+    }
+    HINTERNET connect = session ? WinHttpConnect(session, url.host.c_str(), url.port, 0) : nullptr;
+    HINTERNET request = connect ? WinHttpOpenRequest(connect, upload ? L"POST" : L"GET", path.c_str(), nullptr,
+                                                     WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                     url.secure ? WINHTTP_FLAG_SECURE : 0)
+                                : nullptr;
+    if (request) {
+        WinHttpSetTimeouts(request, 10000, 10000, 30000, 60000);
+        const void* data = upload ? body.data() : WINHTTP_NO_REQUEST_DATA;
+        const DWORD size = upload ? static_cast<DWORD>(body.size()) : 0;
+        if (WinHttpSendRequest(request, upload ? L"Content-Type: application/octet-stream\r\n" : WINHTTP_NO_ADDITIONAL_HEADERS,
+                               upload ? static_cast<DWORD>(-1L) : 0, const_cast<void*>(data), size, size, 0) &&
+            WinHttpReceiveResponse(request, nullptr)) {
+            DWORD len = sizeof(status);
+            WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                                &status, &len, WINHTTP_NO_HEADER_INDEX);
+            std::string out;
+            for (;;) {
+                DWORD available = 0;
+                if (!WinHttpQueryDataAvailable(request, &available) || available == 0) break;
+                if (out.size() + available > 4u * 1024 * 1024) break; // nunca mais que 4 MB
+                const size_t old = out.size();
+                out.resize(old + available);
+                DWORD got = 0;
+                if (!WinHttpReadData(request, out.data() + old, available, &got)) break;
+                out.resize(old + got);
+            }
+            ok = status == 200;
+            if (ok && reply) *reply = std::move(out);
+            if (!ok && error) *error = "servidor respondeu " + std::to_string(status) + ": " + out.substr(0, 80);
+        } else if (error) {
+            *error = "sem resposta do servidor (" + std::to_string(GetLastError()) + ")";
+        }
+    } else if (error) {
+        *error = "nao consegui abrir a conexao";
+    }
+    if (request) WinHttpCloseHandle(request);
+    if (connect) WinHttpCloseHandle(connect);
+    if (session) WinHttpCloseHandle(session);
+    return ok;
 }
 
 } // namespace runtime::mp_net

@@ -43,6 +43,10 @@ std::string RefusedCode();
 void SendEvent(const std::string& payload);                // vai dentro do "s" ("s|!payload"): o servidor so repassa
 std::vector<std::pair<int, std::string>> TakeEvents();     // (id de quem mandou, payload) chegados desde a ultima vez
 double Now();
+// 4.5.4: save da campanha do dono da sala (HTTP /save no servidor da sala). Bloqueia: chamar fora da thread do jogo.
+std::string SaveToken();   // vazio = servidor antigo (sem /save)
+unsigned SaveNotice();     // cresce quando o dono avisa que enviou um save novo
+bool SaveTransfer(bool upload, const std::string& body, std::string* reply, std::string* error);
 // Fase 82: conexao direta (P2P) por UDP. O servidor continua achando os jogadores e levando os eventos; o estado de
 // cada jogador vai direto quando a NAT deixa (STUN + abertura dos dois lados), senao continua pelo servidor.
 void SetP2P(bool on);
