@@ -180,6 +180,9 @@ bool g_opt_fps = true, g_opt_console = false, g_opt_fullscreen = false, g_opt_sk
 bool g_toypad_catalog = false;
 // 4.0 (Fase 79): multiplayer online. Desligado por padrao: sem isso o jogo nao recebe nenhuma opcao --mp-*.
 bool g_opt_mp = false;
+// Profundidade de campo (launcher.ini profundidade_campo, mesma chave do menu de graficos do jogo): desligada tira o
+// desfoque do cenario distante
+bool g_opt_dof = true;
 void WakeMpServer(); // 4.0 (abaixo)
 std::wstring g_mp_server, g_mp_room, g_mp_name, g_mp_pass; // 4.0 (senha: so a sala que voce cria a usa)
 const wchar_t kDefaultMpServer[] = L"wss://lego-dimensions-mp-server.onrender.com"; // servidor publico (Render, gratis)
@@ -435,6 +438,7 @@ void SaveSettings() {
     WriteIni(L"escala", g_scale_value);                     // 1.9.1
     WriteIni(L"upscaler", g_upscaler_value);                // 1.9.1
     WriteIni(L"antialiasing", g_aa_value);                  // 1.9.1
+    WriteIni(L"profundidade_campo", g_opt_dof ? L"1" : L"0");
     WriteIni(L"resolucao_alvo", g_target_res_value);        // 2.0
     WriteIni(L"proporcao", g_aspect_value);                 // 1.9.1
     WriteIni(L"console", g_opt_console ? L"1" : L"0");
@@ -2829,6 +2833,10 @@ std::vector<Row> Rows() {
                         g_aspect_value = Step(kAspectModes, g_aspect_value, step, [](const wchar_t* r) { return std::wstring(r); });
                         SaveSettings();
                     }});
+    rows.push_back({kTabGraphics, RowKind::kChoice, ui::T(L"Profundidade de campo", L"Depth of field"),
+                    ui::T(L"Desligada: o cenário distante fica tão nítido quanto o que está perto.",
+                          L"Off: distant scenery stays as sharp as what is up close."),
+                    OnOff(g_opt_dof), toggle(g_opt_dof)});
     rows.push_back({kTabGraphics, RowKind::kChoice, L"Anti-aliasing",
                     ui::T(L"TAA: leve. FSR 3/4 AA ou Intel XeSS AA: anti-aliasing temporal em escala nativa.",
                           L"TAA: light. FSR 3/4 AA or Intel XeSS AA: temporal anti-aliasing at native scale."),
@@ -3710,6 +3718,7 @@ void LoadGraphicsSettings() {
         g_target_res_value = L"auto";
     }
     g_aa_value = ReadIni(L"antialiasing", L"off");
+    g_opt_dof = ReadIni(L"profundidade_campo", L"1") != L"0";
     if (std::find(std::begin(kAntiAliasing), std::end(kAntiAliasing), g_aa_value) == std::end(kAntiAliasing)) {
         g_aa_value = L"off";
     }
