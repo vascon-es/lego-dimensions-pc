@@ -133,6 +133,7 @@ const Language kLanguages[] = {
 std::wstring g_res_value = L"1920x1080", g_lang_value = L"en";
 std::wstring g_fps_value = L"60", g_scale_value = L"100", g_upscaler_value = L"fsr1"; // 1.9.1
 std::wstring g_anisotropy_value = L"16";
+bool g_opt_avx512 = true; // launcher.ini avx512: so tem efeito (e so aparece) em CPUs com AVX-512
 std::wstring g_aa_value = L"off", g_aspect_value = L"encher", g_target_res_value = L"auto"; // 1.9.1
 // Fase 62: icones dos botoes (--button-icons): pelo controle ligado ou fixos numa plataforma
 struct IconChoice {
@@ -452,6 +453,7 @@ void SaveSettings() {
     WriteIni(L"hdr_branco_papel", std::to_wstring(g_hdr_paper_white));
     WriteIni(L"filtro_anisotropico", g_anisotropy_value);
     WriteIni(L"profundidade_campo", g_opt_dof ? L"1" : L"0");
+    WriteIni(L"avx512", g_opt_avx512 ? L"1" : L"0");
     WriteIni(L"resolucao_alvo", g_target_res_value);        // 2.0
     WriteIni(L"proporcao", g_aspect_value);                 // 1.9.1
     WriteIni(L"console", g_opt_console ? L"1" : L"0");
@@ -3044,6 +3046,12 @@ std::vector<Row> Rows() {
     rows.push_back({kTabAdvanced, RowKind::kChoice, ui::T(L"Contador de desempenho (F10)", L"Performance overlay (F10)"),
                     ui::T(L"FPS, tempo de quadro, CPU / GPU e memória no jogo.", L"FPS, frame time, CPU / GPU and memory in game."), OnOff(g_opt_overlay),
                     toggle(g_opt_overlay)});
+    if (IsProcessorFeaturePresent(41)) { // PF_AVX512F_INSTRUCTIONS_AVAILABLE
+        rows.push_back({kTabAdvanced, RowKind::kChoice, ui::T(L"Otimizações AVX-512", L"AVX-512 optimizations"),
+                        ui::T(L"Usa as instruções AVX-512 da sua CPU ao carregar áreas e abrir o jogo.",
+                              L"Uses your CPU's AVX-512 instructions when loading areas and starting the game."),
+                        OnOff(g_opt_avx512), toggle(g_opt_avx512)});
+    }
     rows.push_back({kTabAdvanced, RowKind::kChoice, ui::T(L"Mostrar o console", L"Show console"),
                     ui::T(L"Desligado: o log vai para build\\logs\\sessao_*.log.", L"Off: the log goes to build\\logs\\sessao_*.log."), OnOff(g_opt_console),
                     toggle(g_opt_console)});
@@ -3764,6 +3772,7 @@ void LoadGraphicsSettings() {
     if (std::find(std::begin(kTargetResolutions), std::end(kTargetResolutions), g_target_res_value) == std::end(kTargetResolutions)) {
         g_target_res_value = L"auto";
     }
+    g_opt_avx512 = ReadIni(L"avx512", L"1") != L"0";
     g_anisotropy_value = ReadIni(L"filtro_anisotropico", L"16");
     if (std::find(std::begin(kAnisotropyLevels), std::end(kAnisotropyLevels), g_anisotropy_value) == std::end(kAnisotropyLevels)) {
         g_anisotropy_value = L"16";

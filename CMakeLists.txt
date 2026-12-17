@@ -61,6 +61,7 @@ endif()
 add_executable(lego_dimensions
     src/main.cpp
     ${LD_ICON_RESOURCE}
+    src/common/simd.cpp
     src/loader/elf_pie_loader.cpp
     src/patcher/fs_tls_patcher.cpp
     src/runtime/orbis_tls.cpp
@@ -164,6 +165,10 @@ if(BUILD_TESTING)
     add_executable(shader_metadata_test tools/shader_metadata_test.cpp)
     target_include_directories(shader_metadata_test PRIVATE src)
     add_test(NAME shader_metadata_test COMMAND shader_metadata_test)
+    add_executable(simd_test tools/simd_test.cpp src/common/simd.cpp)
+    target_compile_definitions(simd_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_include_directories(simd_test PRIVATE src)
+    add_test(NAME simd_test COMMAND simd_test)
     add_executable(region_patch_test tools/region_patch_test.cpp)
     target_include_directories(region_patch_test PRIVATE src)
     add_test(NAME region_patch_test COMMAND region_patch_test)
