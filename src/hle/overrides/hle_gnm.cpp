@@ -45,6 +45,7 @@
 #include "common/simd.h"
 #include "common/shader_metadata.h"
 #include "hle/overrides/hle_equeue.h"
+#include "hle/overrides/hle_kernel_memory.h"
 #include "hle/overrides/hle_override.h"
 #include "hle/overrides/hle_videoout.h"
 #include "runtime/multiplayer.h"
@@ -244,6 +245,14 @@ bool Readable(u64 address, u64 size) {
             }
         }
     }
+    // Os mapeamentos do jogo estao na tabela do port: um VirtualQuery numa regiao de 1 GB leva ~0,5 ms (o kernel percorre
+    // as paginas) e o cache acima so vale dentro de um submit.
+    if (u64 begin = 0, end = 0; memory::FindGuestMapping(address, &begin, &end)) {
+        if (t_region_cache_depth && t_region_cache.size() < 4096) {
+            t_region_cache.push_back({begin, end, true, true});
+        }
+        return address + size <= end;
+    }
     MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi))) {
         return false;
@@ -270,6 +279,12 @@ bool Writable(u64 address, u64 size) {
                 return region.writable && address + size <= region.end;
             }
         }
+    }
+    if (u64 begin = 0, end = 0; memory::FindGuestMapping(address, &begin, &end)) {
+        if (t_region_cache_depth && t_region_cache.size() < 4096) {
+            t_region_cache.push_back({begin, end, true, true});
+        }
+        return address + size <= end;
     }
     MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery(reinterpret_cast<void*>(address), &mbi, sizeof(mbi))) {
@@ -5695,15 +5710,30 @@ bool OcclusionQueriesEnabled() {
     return on;
 }
 
-void WriteDepthSampleDump(u64 address, u64 samples) {
+__declspec(noinline) void RawWriteDepthSamples(u64 address, u64 samples) {
     constexpr u64 kValid = 1ull << 63;
     constexpr u32 kRenderBackends = 8;
-    if (!Writable(address, kRenderBackends * 16)) return;
     auto* results = reinterpret_cast<u64*>(address);
     for (u32 i = kRenderBackends; i-- > 0;) {
         // Os oito DBs somam o acumulado, sem multiplicar o resultado do Vulkan.
         std::atomic_ref<u64>(results[i * 2]).store(kValid | ((samples + i) / kRenderBackends), std::memory_order_release);
     }
+}
+
+void WriteDepthSamplesInner(u64 address, u64 samples) {
+    __try {
+        RawWriteDepthSamples(address, samples);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Escreve direto, protegido por __try, sem perguntar antes ao Windows (Writable): sao centenas de resultados por quadro,
+// fora do cache de regioes, e o VirtualQuery de cada um somava ~20% da thread de render. Memoria desmapeada depois do
+// pedido: o resultado se perde, sem derrubar o jogo.
+void WriteDepthSampleDump(u64 address, u64 samples) {
+    if (address < 0x10000) return;
+    const runtime::GuardedReadScope guard;
+    WriteDepthSamplesInner(address, samples);
 }
 
 void ResolveDepthSampleDump(u64 address, u64 samples) {
