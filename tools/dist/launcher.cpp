@@ -85,7 +85,8 @@ std::wstring g_version, g_new_version, g_notes;
 const wchar_t* const kResolutions[] = {
     L"nativa",
     // 16:9
-    L"1280x720", L"1366x768", L"1600x900", L"1920x1080", L"2560x1440", L"3200x1800", L"3840x2160", L"5120x2880", L"7680x4320",
+    L"1280x720", L"1366x768", L"1600x900", L"1920x1080", L"2560x1440", L"3200x1800", L"3840x2160", L"5120x2880", L"6144x3456",
+    L"7680x4320",
     // 16:10
     L"1280x800", L"1440x900", L"1680x1050", L"1920x1200", L"2560x1600", L"2880x1800", L"3840x2400",
     // 21:9 e 32:9 (ultrawide)
@@ -100,8 +101,12 @@ const wchar_t* const kFpsModes[] = {L"30", L"60", L"livre", L"livre_sem_vsync"};
 // FSR 1 = espacial; FSR 2 / 3 / 4 = temporais (AMD FFX API 4.1.2); xess = Intel XeSS 3.0.2 (Vulkan).
 const wchar_t* const kUpscalers[] = {L"off", L"fsr1", L"fsr2", L"fsr3", L"fsr4", L"xess"};
 // 1.9.1: anti-aliasing (TAA = 16 posicoes de deslocamento por quadro + nitidez RCAS)
+// Filtro anisotropico das texturas (launcher.ini filtro_anisotropico; o jogo le direto): 0 = o que o jogo pede
+const wchar_t* const kAnisotropyLevels[] = {L"0", L"2", L"4", L"8", L"16"};
 const wchar_t* const kAntiAliasing[] = {L"off", L"taa", L"fsraa", L"fsraa4", L"xessaa", L"spatial"}; // fsraa = FSR 3; fsraa4 = FSR 4; xessaa = XeSS Native AA
-const wchar_t* const kTargetResolutions[] = {L"auto", L"1280x720", L"1600x900", L"1920x1080", L"2560x1080", L"2560x1440", L"3440x1440", L"3840x2160"};
+// 8K: ate 7680x4320 (o renderer escala os alvos da tela ate 4x o 1080p do jogo)
+const wchar_t* const kTargetResolutions[] = {L"auto", L"1280x720", L"1600x900", L"1920x1080", L"2560x1080", L"2560x1440", L"3440x1440",
+                                             L"3840x2160", L"5120x2880", L"6144x3456", L"7680x4320"};
 // 1.9.1: tela que nao e 16:9: imagem inteira (camera corrigida) ou 16:9 com faixas
 const wchar_t* const kAspectModes[] = {L"encher", L"16x9"};
 
@@ -117,7 +122,8 @@ const Language kLanguages[] = {
     {L"auto", L"Autom\u00e1tico (Windows)", L"Automatic (Windows)"},
     {L"pt", L"Portugu\u00eas (Brasil)", L"Portugu\u00eas (Brasil)"},
     {L"en", L"English", L"English"},
-    {L"es", L"Espa\u00f1ol", L"Espa\u00f1ol"},
+    // 4.5.1: castelhano (codigo 3 do PS4); as vozes vem do pacote de idioma do PS3 (mods\idiomas_ps3_es_it)
+    {L"es", L"Espa\u00f1ol (Castellano)", L"Espa\u00f1ol (Castellano)"},
     {L"fr", L"Fran\u00e7ais", L"Fran\u00e7ais"},
     {L"de", L"Deutsch", L"Deutsch"},
     {L"it", L"Italiano", L"Italiano"},
@@ -126,6 +132,7 @@ const Language kLanguages[] = {
 };
 std::wstring g_res_value = L"1920x1080", g_lang_value = L"en";
 std::wstring g_fps_value = L"60", g_scale_value = L"100", g_upscaler_value = L"fsr1"; // 1.9.1
+std::wstring g_anisotropy_value = L"16";
 bool g_opt_avx512 = true; // launcher.ini avx512: so tem efeito (e so aparece) em CPUs com AVX-512
 std::wstring g_aa_value = L"off", g_aspect_value = L"encher", g_target_res_value = L"auto"; // 1.9.1
 // Fase 62: icones dos botoes (--button-icons): pelo controle ligado ou fixos numa plataforma
@@ -176,10 +183,16 @@ struct Status {
 
 // As pastas e as opcoes (launcher.ini)
 std::wstring g_game_dir, g_patch_dir, g_dlc_dir;
+// HDR nativo: as mesmas chaves que o menu Graficos do jogo le e grava (hdr, hdr_brilho_maximo, hdr_branco_papel)
+bool g_opt_hdr = false;
+int g_hdr_peak = 1000, g_hdr_paper_white = 200;
 bool g_opt_fps = true, g_opt_console = false, g_opt_fullscreen = false, g_opt_skip = false, g_opt_overlay = false, g_opt_toypad = false;
 bool g_toypad_catalog = false;
 // 4.0 (Fase 79): multiplayer online. Desligado por padrao: sem isso o jogo nao recebe nenhuma opcao --mp-*.
 bool g_opt_mp = false;
+// Profundidade de campo (launcher.ini profundidade_campo, mesma chave do menu de graficos do jogo): desligada tira o
+// desfoque do cenario distante
+bool g_opt_dof = true;
 void WakeMpServer(); // 4.0 (abaixo)
 std::wstring g_mp_server, g_mp_room, g_mp_name, g_mp_pass; // 4.0 (senha: so a sala que voce cria a usa)
 const wchar_t kDefaultMpServer[] = L"wss://lego-dimensions-mp-server.onrender.com"; // servidor publico (Render, gratis)
@@ -435,6 +448,11 @@ void SaveSettings() {
     WriteIni(L"escala", g_scale_value);                     // 1.9.1
     WriteIni(L"upscaler", g_upscaler_value);                // 1.9.1
     WriteIni(L"antialiasing", g_aa_value);                  // 1.9.1
+    WriteIni(L"hdr", g_opt_hdr ? L"1" : L"0");                 // HDR nativo
+    WriteIni(L"hdr_brilho_maximo", std::to_wstring(g_hdr_peak));
+    WriteIni(L"hdr_branco_papel", std::to_wstring(g_hdr_paper_white));
+    WriteIni(L"filtro_anisotropico", g_anisotropy_value);
+    WriteIni(L"profundidade_campo", g_opt_dof ? L"1" : L"0");
     WriteIni(L"avx512", g_opt_avx512 ? L"1" : L"0");
     WriteIni(L"resolucao_alvo", g_target_res_value);        // 2.0
     WriteIni(L"proporcao", g_aspect_value);                 // 1.9.1
@@ -1669,6 +1687,9 @@ void RunGame() {
         command += L" --target-resolution " + g_target_res_value;
     }
     command += L" --aa " + (g_aa_value == L"fsraa" ? std::wstring(L"fsraa3") : g_aa_value); // 1.9.1 (FSR AA = FSR 3: o 4 pesa ~5 ms na RX 6600)
+    // HDR nativo (o jogo tambem le o launcher.ini; a linha de comando deixa a escolha explicita no log)
+    command += g_opt_hdr ? L" --hdr --hdr-peak " + std::to_wstring(g_hdr_peak) + L" --hdr-paper-white " + std::to_wstring(g_hdr_paper_white)
+                         : std::wstring(L" --no-hdr");
     if (g_aspect_value == L"16x9") {
         command += L" --keep-16x9"; // 1.9.1: faixas em vez de ampliar o campo de visao
     }
@@ -2830,6 +2851,10 @@ std::vector<Row> Rows() {
                         g_aspect_value = Step(kAspectModes, g_aspect_value, step, [](const wchar_t* r) { return std::wstring(r); });
                         SaveSettings();
                     }});
+    rows.push_back({kTabGraphics, RowKind::kChoice, ui::T(L"Profundidade de campo", L"Depth of field"),
+                    ui::T(L"Desligada: o cenário distante fica tão nítido quanto o que está perto.",
+                          L"Off: distant scenery stays as sharp as what is up close."),
+                    OnOff(g_opt_dof), toggle(g_opt_dof)});
     rows.push_back({kTabGraphics, RowKind::kChoice, L"Anti-aliasing",
                     ui::T(L"TAA: leve. FSR 3/4 AA ou Intel XeSS AA: anti-aliasing temporal em escala nativa.",
                           L"TAA: light. FSR 3/4 AA or Intel XeSS AA: temporal anti-aliasing at native scale."),
@@ -2843,6 +2868,37 @@ std::vector<Row> Rows() {
                         g_aa_value = Step(kAntiAliasing, g_aa_value, step, [](const wchar_t* r) { return std::wstring(r); });
                         SaveSettings();
                     }});
+    rows.push_back({kTabGraphics, RowKind::kChoice, ui::T(L"Filtro de texturas", L"Texture filtering"),
+                    ui::T(L"Anisotrópico: texturas nítidas de longe e de lado (chão, paredes, cenário distante).",
+                          L"Anisotropic: sharp textures at a distance and at angles (floors, walls, far scenery)."),
+                    g_anisotropy_value == L"0" ? ui::T(L"Padrão do jogo", L"Game default")
+                                               : ui::T(L"Anisotrópico ", L"Anisotropic ") + g_anisotropy_value + L"x",
+                    [](int step) {
+                        g_anisotropy_value = Step(kAnisotropyLevels, g_anisotropy_value, step, [](const wchar_t* r) { return std::wstring(r); });
+                        SaveSettings();
+                    }});
+    // HDR nativo: precisa do HDR do Windows ligado na tela do jogo (Win+Alt+B); sem ele o jogo fica em SDR
+    rows.push_back({kTabGraphics, RowKind::kChoice, L"HDR",
+                    ui::T(L"Precisa do HDR do Windows (Win+Alt+B). Luzes além do SDR; interface no branco.",
+                          L"Needs Windows HDR (Win+Alt+B). Lights shine past SDR; UI stays at paper white."),
+                    OnOff(g_opt_hdr), toggle(g_opt_hdr)});
+    if (g_opt_hdr) {
+        rows.push_back({kTabGraphics, RowKind::kChoice, ui::T(L"HDR: brilho máximo", L"HDR peak brightness"),
+                        ui::T(L"O pico da sua tela, em nits (ex. 1000). As luzes mais fortes chegam até aqui.",
+                              L"Your display's peak, in nits (e.g. 1000). The brightest lights reach this."),
+                        std::to_wstring(g_hdr_peak) + L" nits", [](int step) {
+                            const int size = (step > 0 ? g_hdr_peak >= 2000 : g_hdr_peak > 2000) ? 250 : 50; // 50 ate 2000, depois 250
+                            g_hdr_peak = std::clamp((g_hdr_peak + step * size) / 50 * 50, 400, 10000);
+                            SaveSettings();
+                        }});
+        rows.push_back({kTabGraphics, RowKind::kChoice, ui::T(L"HDR: branco do papel", L"HDR paper white"),
+                        ui::T(L"Brilho da interface, dos textos e do branco do SDR, em nits (200 é o comum).",
+                              L"Brightness of the UI, text and SDR white, in nits (200 is typical)."),
+                        std::to_wstring(g_hdr_paper_white) + L" nits", [](int step) {
+                            g_hdr_paper_white = std::clamp((g_hdr_paper_white + step * 10) / 10 * 10, 80, 500);
+                            SaveSettings();
+                        }});
+    }
     rows.push_back({kTabDisplay, RowKind::kChoice, ui::T(L"Tela cheia", L"Fullscreen"),
                     ui::T(L"Sem bordas. F11 alterna dentro do jogo.", L"Borderless. F11 switches in game."), OnOff(g_opt_fullscreen), toggle(g_opt_fullscreen)});
     rows.push_back({kTabDisplay, RowKind::kChoice, ui::T(L"Taxa de quadros", L"Frame rate"),
@@ -3717,7 +3773,12 @@ void LoadGraphicsSettings() {
         g_target_res_value = L"auto";
     }
     g_opt_avx512 = ReadIni(L"avx512", L"1") != L"0";
+    g_anisotropy_value = ReadIni(L"filtro_anisotropico", L"16");
+    if (std::find(std::begin(kAnisotropyLevels), std::end(kAnisotropyLevels), g_anisotropy_value) == std::end(kAnisotropyLevels)) {
+        g_anisotropy_value = L"16";
+    }
     g_aa_value = ReadIni(L"antialiasing", L"off");
+    g_opt_dof = ReadIni(L"profundidade_campo", L"1") != L"0";
     if (std::find(std::begin(kAntiAliasing), std::end(kAntiAliasing), g_aa_value) == std::end(kAntiAliasing)) {
         g_aa_value = L"off";
     }
@@ -3727,6 +3788,9 @@ void LoadGraphicsSettings() {
     }
     g_opt_fullscreen = ReadIni(L"telacheia", L"0") == L"1";
     g_opt_overlay = ReadIni(L"contador", L"0") == L"1"; // Fase 65
+    g_opt_hdr = ReadIni(L"hdr", L"0") == L"1"; // HDR nativo (limites iguais aos do jogo)
+    g_hdr_peak = std::clamp(_wtoi(ReadIni(L"hdr_brilho_maximo", L"1000").c_str()), 400, 10000);
+    g_hdr_paper_white = std::clamp(_wtoi(ReadIni(L"hdr_branco_papel", L"200").c_str()), 80, 500);
     g_res_value = ReadIni(L"resolucao", L"1920x1080");
     if (std::find(std::begin(kResolutions), std::end(kResolutions), g_res_value) == std::end(kResolutions)) {
         g_res_value = L"1920x1080";

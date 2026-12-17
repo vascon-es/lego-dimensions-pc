@@ -3,6 +3,8 @@ LEGO Dimensions PC - unofficial port of the PS4 LEGO Dimensions to Windows
 
 WHAT IS INCLUDED
   The port (build\lego_dimensions.exe), the launcher, the preparation tools and a portable Python.
+  The Castilian Spanish and Italian localization mod is included under mods\idiomas_ps3_es_it. Native voice tracks
+  are included for five Year 2 packs: Adventure Time, The A-Team, Ghostbusters, Harry Potter and Mission: Impossible.
   The game and the DLCs are NOT included: you need YOUR OWN dump of the PS4 LEGO Dimensions.
 
 LANGUAGE
@@ -11,9 +13,11 @@ LANGUAGE
   (English, French, German, Spanish, Italian, Dutch, Danish and Portuguese); any other language
   falls back to English.
   The launcher's "Language" selector picks one by hand (the launcher reopens when its own text language
-  changes). The languages other than Portuguese and English read the game's original text: a dump with a
-  fan translation (a replaced text.csv with a single column) closes the game in those languages. Use
-  Portugues or English in that case.
+  changes). The bundled mod provides Castilian Spanish and Italian voices and text. Choose "Espanol
+  (Castellano)" or "Italiano" under Settings > Game > Language; no separate download or manual mod
+  installation is needed. Other Year 2 packs still lack matching Spanish / Italian audio sources, so some dialogue
+  can be missing in those packs. No English or Mexican Spanish audio is substituted for them. Its text reference can
+  restore language columns missing from a fan-translated text.csv.
 
 WHAT YOU NEED
   - Windows 10 (1803 or newer) or Windows 11, 64-bit.

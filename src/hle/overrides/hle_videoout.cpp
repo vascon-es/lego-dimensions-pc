@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
@@ -79,6 +80,7 @@ constexpr int kHandle = 1;
 constexpr u64 kEventFlip = 0x6; // SCE_VIDEO_OUT_INTERNAL_EVENT_FLIP
 constexpr int kErrorInvalidHandle = static_cast<int>(0x8029000B);
 constexpr int kErrorInvalidValue = static_cast<int>(0x80290001);
+constexpr int kErrorInvalidAddress = static_cast<int>(0x80290002);
 constexpr int kErrorInvalidEventQueue = static_cast<int>(0x8029000C);
 
 std::atomic<bool> g_display_srgb{false}; // formato de pixel do ultimo sceVideoOutSetBufferAttribute
@@ -95,6 +97,12 @@ struct BufferAttribute {
     u64 reserved1;
 };
 static_assert(sizeof(BufferAttribute) == 0x28);
+
+struct VideoOutColorSettings {
+    float gamma;
+    u32 reserved[3];
+};
+static_assert(sizeof(VideoOutColorSettings) == 0x10);
 
 struct PendingFlip {
     int buffer_index;
@@ -325,11 +333,15 @@ enum MenuIdx {
     kMenuDepthOfField,
     kMenuSceneDistance,
     kMenuPropsDistance,
+    kMenuAnisotropy, // filtro anisotropico das texturas: padrao do jogo / 2x..16x
     kMenuDisplayMode,
     kMenuFps,
     kMenuFpsCounter,
     kMenuGamma,
     kMenuSharpness,
+    kMenuHdr,           // HDR nativo: desligado / ligado
+    kMenuHdrPeak,       // brilho maximo da tela (nits)
+    kMenuHdrPaperWhite, // paper white: brilho da interface e do branco do SDR (nits)
     kMenuIcons,
     kMenuTrophySound,
     kMenuResetTrophies,
@@ -340,21 +352,54 @@ enum MenuIdx {
     kMenuCount
 };
 
+// 8K: resolucoes da janela e do alvo ate 7680x4320 (o renderer escala os alvos da tela ate 4x o 1080p do jogo). Um valor
+// do launcher.ini fora da lista (ex. 3840x1600, escolhido no launcher) entra no fim dela: salvar o menu nao o troca mais
+// por 1920x1080.
+struct MenuRes {
+    u32 w, h;
+};
+static std::vector<MenuRes> g_res_list = {{1280, 720},  {1600, 900},  {1920, 1080}, {2560, 1080}, {2560, 1440},
+                                          {3440, 1440}, {3840, 2160}, {5120, 2880}, {6144, 3456}, {7680, 4320}};
+static std::vector<MenuRes> g_target_list = {{0, 0},       {1280, 720},  {1600, 900},  {1920, 1080}, {2560, 1080}, {2560, 1440},
+                                             {3440, 1440}, {3840, 2160}, {5120, 2880}, {6144, 3456}, {7680, 4320}};
+constexpr int kMenuResDefault = 2; // 1920x1080
+
+static std::wstring ResIniValue(const MenuRes& r) {
+    return r.w ? std::to_wstring(r.w) + L"x" + std::to_wstring(r.h) : std::wstring(L"auto");
+}
+
+// indice de "LxA" na lista (acrescenta se faltar); -1 se o texto nao for uma resolucao
+static int FindOrAddRes(std::vector<MenuRes>& list, const wchar_t* text) {
+    unsigned w = 0, h = 0;
+    if (std::swscanf(text, L"%ux%u", &w, &h) != 2 || w < 320 || h < 200 || w > 16384 || h > 16384) {
+        return -1;
+    }
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (list[i].w == w && list[i].h == h) return static_cast<int>(i);
+    }
+    list.push_back({w, h});
+    return static_cast<int>(list.size()) - 1;
+}
+
 // F1 / L3+R3 menu
 static std::array<MenuItem, kMenuCount> g_menu_items{{
-    {"WINDOW RES (RESTART)", {"1280X720", "1600X900", "1920X1080", "2560X1080", "2560X1440", "3440X1440", "3840X2160"}, 2},
-    {"TARGET UPSCALE RES", {"AUTO (WINDOW)", "1280X720", "1600X900", "1920X1080", "2560X1080", "2560X1440", "3440X1440", "3840X2160"}, 0},
+    {"WINDOW RES (RESTART)", {}, kMenuResDefault}, // opcoes: g_res_list (InitMenuDefaults)
+    {"TARGET UPSCALE RES", {}, 0},                    // opcoes: g_target_list
     {"RENDER SCALE (RESTART)", {"50%", "67%", "75%", "85%", "100%", "125%", "150%", "200%"}, 4},
     {"UPSCALER", {"OFF", "FSR 1.0", "FSR 2", "FSR 3", "FSR 4", "INTEL XESS 3.0"}, 1},
     {"ANTI-ALIASING", {"OFF", "TAA X16", "FSR 3 AA", "FSR 4 AA", "XESS NATIVE AA", "SPATIAL AA"}, 0},
     {"DEPTH OF FIELD", {"GAME DEFAULT", "OFF"}, 0},
     {"VEGETATION DISTANCE", {"100%", "85%", "70%", "125%", "150%", "200%"}, 0},
     {"PROP DISTANCE", {"100%", "125%", "150%", "200%"}, 0},
+    {"TEXTURE FILTERING", {"GAME DEFAULT", "2X ANISOTROPIC", "4X ANISOTROPIC", "8X ANISOTROPIC", "16X ANISOTROPIC"}, 4},
     {"DISPLAY MODE", {"FULLSCREEN", "WINDOWED"}, 0},
     {"FRAME RATE (RESTART)", {"30 FPS", "60 FPS", "UNLOCKED", "UNLOCKED NO VSYNC"}, 1},
     {"FPS COUNTER (F10)", {"OFF", "ON"}, 0},
     {"GAMMA", {}, 100},
     {"SHARPNESS", {}, 0},
+    {"HDR", {"OFF", "ON"}, 0},
+    {"HDR PEAK BRIGHTNESS", {}, 1000},
+    {"HDR PAPER WHITE", {}, 200},
     {"CONTROLLER ICONS", {"AUTO", "PS4", "XBOX", "SWITCH", "KEYBOARD"}, 0},
     {"TROPHY SOUND", {"AUTO (POPUP STYLE)", "PLAYSTATION", "XBOX", "STEAM", "OFF"}, 0}, // 3.0: auto = o som do console do pop-up
     {"RESET TROPHIES", {"< PRESS ENTER >", "TROPHIES RESET!"}, 0},
@@ -363,7 +408,21 @@ static std::array<MenuItem, kMenuCount> g_menu_items{{
     {"MULTIPLAYER ROOM (F4)", {"< PRESS ENTER >"}, 0},
     {"JOIN/CONFIG ROOM (F3)", {"< PRESS ENTER >"}, 0}
 }};
-std::array<std::atomic<int>, kMenuSharpness + 1> g_graphics_saved{};
+constexpr int kMenuGraphicsLast = kMenuHdrPaperWhite; // ultima linha da pagina Graficos (Opcoes do jogo)
+std::array<std::atomic<int>, kMenuGraphicsLast + 1> g_graphics_saved{};
+
+// HDR nativo: limites dos niveis (nits), iguais aos do renderer
+constexpr int kHdrPeakMin = 400, kHdrPeakMax = 10000, kHdrWhiteMin = 80, kHdrWhiteMax = 500;
+
+static void ApplyHdrFromMenu() {
+    render::HdrSettings hdr;
+    hdr.enabled = g_menu_items[kMenuHdr].selected == 1;
+    hdr.peak_nits = static_cast<float>(g_menu_items[kMenuHdrPeak].selected.load());
+    hdr.paper_white_nits = static_cast<float>(g_menu_items[kMenuHdrPaperWhite].selected.load());
+    render::SetHdrSettings(hdr);
+}
+// Filtro anisotropico: indice do menu -> nivel (0 = o que o jogo pede). launcher.ini: filtro_anisotropico = 0 / 2 / 4 / 8 / 16
+constexpr std::array<int, 5> kAnisotropyLevels{0, 2, 4, 8, 16};
 
 static std::filesystem::path GetLauncherIniPath() {
     if (!g_launcher_ini_path.empty()) return g_launcher_ini_path;
@@ -599,6 +658,15 @@ void SetGraphicsIniRoot(const std::filesystem::path& root) {
     g_scene_distance = kSceneDistances[std::clamp(distance, 0, static_cast<int>(kSceneDistances.size()) - 1)];
     const auto props = GetPrivateProfileIntW(L"launcher", L"distancia_objetos", 0, ini.c_str());
     g_props_distance_squared = kPropDistanceSquared[std::min<size_t>(props, kPropDistanceSquared.size() - 1)];
+    // HDR nativo (menu Graficos): hdr=0/1, hdr_brilho_maximo e hdr_branco_papel em nits
+    render::HdrSettings hdr;
+    hdr.enabled = GetPrivateProfileIntW(L"launcher", L"hdr", 0, ini.c_str()) != 0;
+    hdr.peak_nits = static_cast<float>(std::clamp<int>(GetPrivateProfileIntW(L"launcher", L"hdr_brilho_maximo", 1000, ini.c_str()),
+                                                       kHdrPeakMin, kHdrPeakMax));
+    hdr.paper_white_nits = static_cast<float>(std::clamp<int>(GetPrivateProfileIntW(L"launcher", L"hdr_branco_papel", 200, ini.c_str()),
+                                                              kHdrWhiteMin, kHdrWhiteMax));
+    render::SetHdrSettings(hdr);
+    render::SetAnisotropy(static_cast<int>(GetPrivateProfileIntW(L"launcher", L"filtro_anisotropico", 16, ini.c_str())));
 }
 
 void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
@@ -708,10 +776,20 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
             std::memcpy(elf.base() + (paused ? 0x19a3c10 : 0x19a42b0), code.data(), code.size());
         }
     }
-    constexpr u64 kDofFlagsRead = 0x6dede5;
-    constexpr std::array<u8, 19> dof_code{0x49, 0x8b, 0x44, 0x24, 0x08, 0xa8, 0x08, 0x0f, 0x84, 0x90, 0x01, 0, 0,
-        0x41, 0x80, 0x7c, 0x24, 0x18, 0};
-    const bool patch_dof = matches(kDofFlagsRead, dof_code);
+    // Profundidade de campo: o bit 0x8 das flags do pos-processamento ([r12+8]) e lido em quatro pontos. O primeiro decide
+    // ProcessDepthOfField; os outros tres montam o filtro principal (mainFilter_df: mistura a cena com uma imagem borrada
+    // pela distancia). Limpar so o primeiro tirava o passe de DoF, mas o filtro principal continuava misturando o fundo com
+    // uma imagem borrada: o cenario distante ficava desfocado com a opcao desligada. Os quatro sao instrucoes de 5 bytes.
+    struct DofSite { u64 offset; std::array<u8, 5> bytes; };
+    constexpr DofSite dof_sites[]{
+        {0x6dede5, {0x49, 0x8b, 0x44, 0x24, 0x08}}, // mov rax,[r12+8]; test al,8 -> ProcessDepthOfField
+        {0x6df1dc, {0x49, 0x8b, 0x44, 0x24, 0x08}}, // mov rax,[r12+8]; (rax >> 3) & 1 -> filtro principal com DoF
+        {0x6df871, {0x49, 0x8b, 0x44, 0x24, 0x08}}, // mov rax,[r12+8]; test ax,0x5008
+        {0x6dfcda, {0x49, 0x23, 0x44, 0x24, 0x08}}, // and rax,[r12+8] (rax = 0x5008); je / cmp rax,8
+    };
+    constexpr std::array<u8, 14> dof_context{0xa8, 0x08, 0x0f, 0x84, 0x90, 0x01, 0, 0, 0x41, 0x80, 0x7c, 0x24, 0x18, 0};
+    const bool patch_dof = matches(dof_sites[0].offset + 5, dof_context) &&
+                           std::ranges::all_of(dof_sites, [&matches](const DofSite& site) { return matches(site.offset, site.bytes); });
 
     // A vegetacao usa m_farClipDistance. Objetos interativos usam o limite ao quadrado de special_draw_distance.
     struct SceneSite { u64 offset; std::array<u8, 9> bytes; size_t size = 9; };
@@ -762,19 +840,21 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
             for (size_t i = 0; patch_props && i < std::size(props_sites); ++i) {
                 make_scale_thunk(props_thunks + i * kThunkBytes, props_sites[i], &g_props_distance_squared);
             }
-            auto* dof_thunk = props_thunks + std::size(props_sites) * kThunkBytes;
+            auto* dof_thunks = props_thunks + std::size(props_sites) * kThunkBytes;
             constexpr size_t kDofLoadBytes = 5;
-            if (patch_dof) {
-                // Limpa apenas no registrador o bit que habilita ProcessDepthOfField. Assim a cadeia usa a propria
-                // rota sem desfoque e a camera continua guardando sua configuracao original.
-                std::memcpy(dof_thunk, dof_code.data(), kDofLoadBytes);
-                constexpr std::array<u8, 21> select{0x51, 0x48, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0,
-                    0x80, 0x39, 0x00, 0x74, 0x04, 0x48, 0x83, 0xe0, 0xf7, 0x59};
-                auto* extra = dof_thunk + kDofLoadBytes;
+            for (size_t i = 0; patch_dof && i < std::size(dof_sites); ++i) {
+                // Limpa apenas no registrador o bit 0x8 (DoF). Assim a cadeia usa a propria rota sem desfoque e a camera
+                // continua guardando sua configuracao original. O "test rax,rax" final refaz as flags da CPU: no quarto
+                // ponto (and rax,[r12+8]) o "je" seguinte depende delas.
+                auto* thunk = dof_thunks + i * kThunkBytes;
+                std::memcpy(thunk, dof_sites[i].bytes.data(), kDofLoadBytes);
+                constexpr std::array<u8, 24> select{0x51, 0x48, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0x80, 0x39, 0x00, 0x74, 0x04, 0x48, 0x83, 0xe0, 0xf7, 0x59, 0x48, 0x85, 0xc0};
+                auto* extra = thunk + kDofLoadBytes;
                 std::memcpy(extra, select.data(), select.size());
                 const auto disabled = reinterpret_cast<u64>(&g_disable_dof);
                 std::memcpy(extra + 3, &disabled, sizeof(disabled));
-                write_jump(extra + select.size(), elf.base() + kDofFlagsRead + kDofLoadBytes);
+                write_jump(extra + select.size(), elf.base() + dof_sites[i].offset + kDofLoadBytes);
             }
             DWORD old = 0;
             if (VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old)) {
@@ -790,10 +870,10 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
                 for (size_t i = 0; patch_props && i < std::size(props_sites); ++i) {
                     install_jump(props_sites[i].offset, props_sites[i].size, props_thunks + i * kThunkBytes);
                 }
-                if (patch_dof) {
-                    install_jump(kDofFlagsRead, kDofLoadBytes, dof_thunk);
-                    g_dof_supported = true;
+                for (size_t i = 0; patch_dof && i < std::size(dof_sites); ++i) {
+                    install_jump(dof_sites[i].offset, kDofLoadBytes, dof_thunks + i * kThunkBytes);
                 }
+                g_dof_supported = patch_dof;
                 g_scene_distance_supported = patch_distance;
                 g_props_distance_supported = patch_props;
             } else {
@@ -839,23 +919,19 @@ static void ApplyAndSaveVideoSettings() {
     HWND hwnd = static_cast<HWND>(WindowHandle());
 
     // Resolution: the window changes now; the game is drawn at the new resolution from the next start
-    static const u32 kResW[] = {1280, 1600, 1920, 2560, 2560, 3440, 3840};
-    static const u32 kResH[] = {720, 900, 1080, 1080, 1440, 1440, 2160};
-    static const wchar_t* const kResStr[] = {L"1280x720", L"1600x900", L"1920x1080", L"2560x1080", L"2560x1440", L"3440x1440", L"3840x2160"};
     const int r = g_menu_items[kMenuRes].selected;
-    if (r >= 0 && r < 7) {
-        WriteLauncherIni(L"resolucao", kResStr[r]);
-        if (kResW[r] != g_window_width || kResH[r] != g_window_height) SetWindowResolution(kResW[r], kResH[r]);
+    if (r >= 0 && r < static_cast<int>(g_res_list.size())) {
+        const MenuRes res = g_res_list[r];
+        WriteLauncherIni(L"resolucao", ResIniValue(res).c_str());
+        if (res.w != g_window_width || res.h != g_window_height) SetWindowResolution(res.w, res.h);
     }
 
     // Target upscale resolution (applies live!)
-    static const u32 kTargetW[] = {0, 1280, 1600, 1920, 2560, 2560, 3440, 3840};
-    static const u32 kTargetH[] = {0, 720, 900, 1080, 1080, 1440, 1440, 2160};
-    static const wchar_t* const kTargetStr[] = {L"auto", L"1280x720", L"1600x900", L"1920x1080", L"2560x1080", L"2560x1440", L"3440x1440", L"3840x2160"};
     const int tr = g_menu_items[kMenuTargetRes].selected;
-    if (tr >= 0 && tr < 8) {
-        WriteLauncherIni(L"resolucao_alvo", kTargetStr[tr]);
-        render::VulkanRenderer::Instance().SetTargetUpscaleResolution(kTargetW[tr], kTargetH[tr]);
+    if (tr >= 0 && tr < static_cast<int>(g_target_list.size())) {
+        const MenuRes target = g_target_list[tr];
+        WriteLauncherIni(L"resolucao_alvo", ResIniValue(target).c_str());
+        render::VulkanRenderer::Instance().SetTargetUpscaleResolution(target.w, target.h);
     }
 
     // Upscaler + Anti-aliasing (both apply live!)
@@ -869,8 +945,9 @@ static void ApplyAndSaveVideoSettings() {
     static constexpr int kScales[] = {50, 67, 75, 85, 100, 125, 150, 200};
     int rs = g_menu_items[kMenuRenderScale].selected;
     auto& renderer = render::VulkanRenderer::Instance();
-    const u32 target_w = tr ? kTargetW[tr] : g_window_width.load();
-    const u32 target_h = tr ? kTargetH[tr] : g_window_height.load();
+    const bool fixed_target = tr > 0 && tr < static_cast<int>(g_target_list.size());
+    const u32 target_w = fixed_target ? g_target_list[tr].w : g_window_width.load();
+    const u32 target_h = fixed_target ? g_target_list[tr].h : g_window_height.load();
     u32 render_w = 0, render_h = 0;
     renderer.GetConfiguredRenderResolution(&render_w, &render_h);
     if (up && up != g_graphics_saved[kMenuUpscaler] && rs == 4 && rs == g_graphics_saved[kMenuRenderScale] &&
@@ -910,6 +987,12 @@ static void ApplyAndSaveVideoSettings() {
         g_props_distance_squared = kPropDistanceSquared[index];
         WriteLauncherIni(L"distancia_objetos", std::to_wstring(index).c_str());
     }
+    {
+        const int level = kAnisotropyLevels[std::clamp(g_menu_items[kMenuAnisotropy].selected.load(), 0,
+                                                       static_cast<int>(kAnisotropyLevels.size()) - 1)];
+        render::SetAnisotropy(level);
+        WriteLauncherIni(L"filtro_anisotropico", std::to_wstring(level).c_str());
+    }
     for (const auto& [menu, slider] : {std::pair{kMenuGamma, kImgGamma}, std::pair{kMenuSharpness, kImgSharpness}}) {
         const int value = g_menu_items[menu].selected;
         if (g_graphics_saved[menu] != value) {
@@ -920,6 +1003,12 @@ static void ApplyAndSaveVideoSettings() {
             SyncImageSettingsToRenderer();
         }
     }
+
+    // HDR nativo: ligar / desligar refaz o swapchain; os niveis valem no quadro seguinte
+    WriteLauncherIni(L"hdr", g_menu_items[kMenuHdr].selected == 1 ? L"1" : L"0");
+    WriteLauncherIni(L"hdr_brilho_maximo", std::to_wstring(g_menu_items[kMenuHdrPeak].selected.load()).c_str());
+    WriteLauncherIni(L"hdr_branco_papel", std::to_wstring(g_menu_items[kMenuHdrPaperWhite].selected.load()).c_str());
+    ApplyHdrFromMenu();
 
     // Display mode
     const bool want_full = g_menu_items[kMenuDisplayMode].selected == 0;
@@ -1015,7 +1104,6 @@ static void InitMenuDefaults() {
     if (lang::Pt()) {
         g_menu_items[kMenuRes].label = "RESOLUCAO JANELA (REINICIAR)";
         g_menu_items[kMenuTargetRes].label = "RESOLUCAO ALVO (UPSCALE)";
-        g_menu_items[kMenuTargetRes].options = {"AUTO (JANELA)", "1280X720", "1600X900", "1920X1080", "2560X1080", "2560X1440", "3440X1440", "3840X2160"};
         g_menu_items[kMenuRenderScale].label = "ESCALA DE RENDER (REINICIAR)";
         g_menu_items[kMenuUpscaler].label = "UPSCALER";
         g_menu_items[kMenuUpscaler].options = {"DESLIGADO", "FSR 1.0", "FSR 2", "FSR 3", "FSR 4", "INTEL XESS 3.0"};
@@ -1025,6 +1113,9 @@ static void InitMenuDefaults() {
         g_menu_items[kMenuDepthOfField].options = {"PADRAO DO JOGO", "DESLIGADA"};
         g_menu_items[kMenuSceneDistance].label = "DISTANCIA DA VEGETACAO";
         g_menu_items[kMenuPropsDistance].label = "DISTANCIA DOS OBJETOS";
+        g_menu_items[kMenuAnisotropy].label = "FILTRO DE TEXTURAS";
+        g_menu_items[kMenuAnisotropy].options = {"PADRAO DO JOGO", "ANISOTROPICO 2X", "ANISOTROPICO 4X", "ANISOTROPICO 8X",
+                                                 "ANISOTROPICO 16X"};
         g_menu_items[kMenuDisplayMode].label = "MODO DE TELA";
         g_menu_items[kMenuDisplayMode].options = {"TELA CHEIA", "JANELA"};
         g_menu_items[kMenuFps].label = "TAXA DE QUADROS";
@@ -1033,6 +1124,10 @@ static void InitMenuDefaults() {
         g_menu_items[kMenuFpsCounter].options = {"DESLIGADO", "LIGADO"};
         g_menu_items[kMenuGamma].label = "GAMA";
         g_menu_items[kMenuSharpness].label = "NITIDEZ";
+        g_menu_items[kMenuHdr].label = "HDR";
+        g_menu_items[kMenuHdr].options = {"DESLIGADO", "LIGADO"};
+        g_menu_items[kMenuHdrPeak].label = "HDR BRILHO MAXIMO";
+        g_menu_items[kMenuHdrPaperWhite].label = "HDR BRANCO DO PAPEL";
         g_menu_items[kMenuIcons].label = "ICONES DE CONTROLE";
         g_menu_items[kMenuIcons].options = {"AUTO", "PS4", "XBOX", "SWITCH", "TECLADO"};
         g_menu_items[kMenuTrophySound].label = "SOM DE CONQUISTA";
@@ -1053,25 +1148,15 @@ static void InitMenuDefaults() {
         wchar_t buf[64]{};
 
         GetPrivateProfileStringW(L"launcher", L"resolucao", L"1920x1080", buf, 64, ini.wstring().c_str());
-        static const wchar_t* const kRes[] = {L"1280x720", L"1600x900", L"1920x1080", L"2560x1080", L"2560x1440", L"3440x1440", L"3840x2160"};
-        g_menu_items[kMenuRes].selected = 2;
-        for (int i = 0; i < 7; ++i) {
-            if (!_wcsicmp(buf, kRes[i])) {
-                g_menu_items[kMenuRes].selected = i;
-            }
-        }
+        const int res = FindOrAddRes(g_res_list, buf);
+        g_menu_items[kMenuRes].selected = res >= 0 ? res : kMenuResDefault;
 
-        static const wchar_t* const kTarget[] = {L"auto", L"1280x720", L"1600x900", L"1920x1080", L"2560x1080", L"2560x1440", L"3440x1440", L"3840x2160"};
         GetPrivateProfileStringW(L"launcher", L"resolucao_alvo", L"auto", buf, 64, ini.wstring().c_str());
-        g_menu_items[kMenuTargetRes].selected = 0;
         u32 tw = 0, th = 0;
         render::VulkanRenderer::Instance().GetTargetUpscaleResolution(&tw, &th);
-        std::wstring target_wstr = (tw && th) ? (std::to_wstring(tw) + L"x" + std::to_wstring(th)) : std::wstring(buf);
-        for (int i = 0; i < 8; ++i) {
-            if (!_wcsicmp(target_wstr.c_str(), kTarget[i])) {
-                g_menu_items[kMenuTargetRes].selected = i;
-            }
-        }
+        const std::wstring target_wstr = (tw && th) ? ResIniValue({tw, th}) : std::wstring(buf);
+        const int target = FindOrAddRes(g_target_list, target_wstr.c_str());
+        g_menu_items[kMenuTargetRes].selected = target >= 0 ? target : 0;
 
         static const wchar_t* const kScale[] = {L"50", L"67", L"75", L"85", L"100", L"125", L"150", L"200"};
         GetPrivateProfileStringW(L"launcher", L"escala", L"100", buf, 64, ini.wstring().c_str());
@@ -1118,6 +1203,13 @@ static void InitMenuDefaults() {
         else g_menu_items[kMenuBlankFreq].selected = 0;
         SetBlankFrequency(bf);
     }
+    for (const MenuRes& r : g_res_list) {
+        g_menu_items[kMenuRes].options.push_back(std::to_string(r.w) + "X" + std::to_string(r.h));
+    }
+    for (const MenuRes& r : g_target_list) {
+        g_menu_items[kMenuTargetRes].options.push_back(r.w ? std::to_string(r.w) + "X" + std::to_string(r.h)
+                                                           : std::string(lang::Pt() ? "AUTO (JANELA)" : "AUTO (WINDOW)"));
+    }
     g_menu_items[kMenuDisplayMode].selected = g_start_fullscreen.load() || g_fullscreen ? 0 : 1;
     int major = 0;
     bool native = false;
@@ -1136,8 +1228,14 @@ static void InitMenuDefaults() {
     g_menu_items[kMenuSceneDistance].selected = dist == kSceneDistances.end() ? 0 : static_cast<int>(dist - kSceneDistances.begin());
     const auto prop = std::ranges::find(kPropDistanceSquared, g_props_distance_squared.load());
     g_menu_items[kMenuPropsDistance].selected = prop == kPropDistanceSquared.end() ? 0 : static_cast<int>(prop - kPropDistanceSquared.begin());
+    const auto aniso = std::ranges::find(kAnisotropyLevels, render::GetAnisotropy());
+    g_menu_items[kMenuAnisotropy].selected = aniso == kAnisotropyLevels.end() ? 4 : static_cast<int>(aniso - kAnisotropyLevels.begin());
     g_menu_items[kMenuGamma].selected = g_img_vals[kImgGamma - kImgBrightness];
     g_menu_items[kMenuSharpness].selected = g_img_vals[kImgSharpness - kImgBrightness];
+    const render::HdrSettings hdr = render::GetHdrSettings();
+    g_menu_items[kMenuHdr].selected = hdr.enabled ? 1 : 0;
+    g_menu_items[kMenuHdrPeak].selected = static_cast<int>(hdr.peak_nits + 0.5f);
+    g_menu_items[kMenuHdrPaperWhite].selected = static_cast<int>(hdr.paper_white_nits + 0.5f);
     for (size_t i = 0; i < g_graphics_saved.size(); ++i) g_graphics_saved[i] = g_menu_items[i].selected.load();
 }
 
@@ -1207,7 +1305,7 @@ static void PreviewCurrentTrophySound() {
 }
 
 static int VideoMenuItemCount() {
-    return g_graphics_from_options.load() ? kMenuSharpness + 1 : kMenuCount;
+    return g_graphics_from_options.load() ? kMenuGraphicsLast + 1 : kMenuCount;
 }
 
 std::string VideoMenuValue(int index, bool pt) {
@@ -1216,6 +1314,13 @@ std::string VideoMenuValue(int index, bool pt) {
         return pt ? "Indisponível" : "Unavailable";
     }
     const auto& item = g_menu_items[index];
+    if (index == kMenuHdrPeak || index == kMenuHdrPaperWhite) {
+        return "< " + std::to_string(item.selected.load()) + " NITS >";
+    }
+    if (index == kMenuHdr && item.selected == 1 && render::GetHdrState() == render::HdrState::kUnsupported) {
+        // ligado, mas o Windows esta em SDR nesta tela (ou o driver nao oferece HDR)
+        return pt ? "< LIGADO (TELA EM SDR) >" : "< ON (DISPLAY IN SDR) >";
+    }
     const std::string option = (index == kMenuGamma || index == kMenuSharpness)
         ? std::to_string(item.selected.load()) + "%" : item.options[item.selected];
     return "< " + option + " >";
@@ -1230,6 +1335,16 @@ static void StepVideoMenuOption(int delta) {
     if (g_menu_selected == kMenuGamma || g_menu_selected == kMenuSharpness) {
         const auto& slider = kImageSliders[(g_menu_selected == kMenuGamma ? kImgGamma : kImgSharpness) - kImgBrightness];
         item.selected = std::clamp(item.selected.load() + delta * slider.step, slider.min_val, slider.max_val);
+        return;
+    }
+    if (g_menu_selected == kMenuHdrPeak) { // passos de 50 nits ate 2000, depois de 250
+        const int value = item.selected.load();
+        const int step = (delta > 0 ? value >= 2000 : value > 2000) ? 250 : 50;
+        item.selected = std::clamp((value + delta * step) / 50 * 50, kHdrPeakMin, kHdrPeakMax);
+        return;
+    }
+    if (g_menu_selected == kMenuHdrPaperWhite) {
+        item.selected = std::clamp((item.selected.load() + delta * 10) / 10 * 10, kHdrWhiteMin, kHdrWhiteMax);
         return;
     }
     const int count = static_cast<int>(item.options.size());
@@ -1284,11 +1399,14 @@ enum MpOption {
     kMpOptLeave = -6,
     kMpOptChat = -7,
     kMpOptPlayerMode = -8,
+    kMpOptHostSave = -9, // 4.5.4: usar o save da campanha do dono
     kMpLeftBase = -100,
 };
 
 bool MpIsOption(int id) { return id <= 0 && id > kMpLeftBase; }
-bool MpIsToggle(int id) { return id == kMpOptLock || id == kMpOptFollow || id == kMpOptP2P || id == kMpOptPlayerMode; }
+bool MpIsToggle(int id) {
+    return id == kMpOptLock || id == kMpOptFollow || id == kMpOptP2P || id == kMpOptPlayerMode || id == kMpOptHostSave;
+}
 
 
 void MpLoadOptions() { // 4.1.1 / Fase 82 / 4.4.23: opcoes guardadas no launcher.ini
@@ -1298,6 +1416,7 @@ void MpLoadOptions() { // 4.1.1 / Fase 82 / 4.4.23: opcoes guardadas no launcher
     const std::filesystem::path ini = GetLauncherIniPath();
     if (!ini.empty()) {
         runtime::multiplayer::SetFollowOwner(GetPrivateProfileIntW(L"launcher", L"mp_seguir", 1, ini.wstring().c_str()) != 0);
+        runtime::multiplayer::SetUseHostSave(GetPrivateProfileIntW(L"launcher", L"mp_save_dono", 1, ini.wstring().c_str()) != 0);
         runtime::mp_net::SetP2P(GetPrivateProfileIntW(L"launcher", L"mp_p2p", 1, ini.wstring().c_str()) != 0);
         if (!std::getenv("LD_MP_PLAYERMODE")) {
             runtime::multiplayer::SetPlayerMode(GetPrivateProfileIntW(L"launcher", L"mp_playermode", 1, ini.wstring().c_str()) != 0);
@@ -1331,6 +1450,7 @@ std::vector<MpRow> MpRows() {
     }
     rows.push_back({kMpOptP2P, pt ? "CONEXAO DIRETA (P2P)" : "DIRECT CONNECTION (P2P)", false});
     rows.push_back({kMpOptFollow, pt ? "SEGUIR O DONO (CAMPANHA JUNTO)" : "FOLLOW THE OWNER (CAMPAIGN)", false});
+    rows.push_back({kMpOptHostSave, pt ? "USAR SAVE DA CAMPANHA DO DONO" : "USE THE OWNER'S CAMPAIGN SAVE", false});
     rows.push_back({kMpOptPlayerMode, pt ? "CONTROLE DE JOGADOR (PLAYERMODE)" : "PLAYER CONTROL (PLAYERMODE)", false});
     if (online && MpIsOwner()) rows.push_back({kMpOptLock, pt ? "TRANCAR A REDE" : "LOCK THE NETWORK", false});
     rows.push_back({kMpOptCreate, pt ? "CRIAR REDE NOVA" : "CREATE A NEW NETWORK", false});
@@ -1346,6 +1466,12 @@ void MpToggleFollow() {
     const bool next = !runtime::multiplayer::FollowOwnerEnabled();
     runtime::multiplayer::SetFollowOwner(next);
     WriteLauncherIni(L"mp_seguir", next ? L"1" : L"0");
+}
+
+void MpToggleHostSave() { // 4.5.4
+    const bool next = !runtime::multiplayer::UseHostSaveEnabled();
+    runtime::multiplayer::SetUseHostSave(next);
+    WriteLauncherIni(L"mp_save_dono", next ? L"1" : L"0");
 }
 
 void MpTogglePlayerMode() { // 4.4.23
@@ -1447,6 +1573,9 @@ void MpActivate(bool kick = false) {
     case kMpOptPlayerMode:
         MpTogglePlayerMode();
         return;
+    case kMpOptHostSave:
+        MpToggleHostSave();
+        return;
     case kMpOptP2P:
         MpToggleP2P();
         return;
@@ -1524,6 +1653,7 @@ std::string MpRefusedText() {
 // ---- Dialogo Win32 de configuracao / entrada de sala (F3) ----
 static HWND s_mp_dialog = nullptr;
 static HWND s_mp_edits[4] = {}; // servidor, sala, nome, senha
+static bool s_mp_dialog_new = false; // 4.5.4: a janela aberta e "criar rede nova"
 static HBRUSH s_mp_bg_brush = nullptr;
 static HBRUSH s_mp_field_brush = nullptr;
 static HFONT s_mp_font = nullptr;
@@ -1721,6 +1851,7 @@ static LRESULT CALLBACK InGameMpProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             const std::string s_name = Narrow(name);
             const std::string s_pass = Narrow(pass);
 
+            runtime::multiplayer::SetRoomCreator(s_mp_dialog_new); // 4.5.4: quem criou a sala nunca troca de save
             if (!runtime::multiplayer::Connect(s_server, s_room, s_name, s_pass)) {
                 // 4.4.5: nao fecha a janela em silencio: mostra o motivo (antes o F4 so dizia "fora da rede")
                 bool bad = false;
@@ -1769,6 +1900,7 @@ static LRESULT CALLBACK InGameMpProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 } // namespace
 
 void OpenMpRoomDialog(bool new_network) {
+    s_mp_dialog_new = new_network;
     if (s_mp_dialog && IsWindow(s_mp_dialog)) {
         SetForegroundWindow(s_mp_dialog);
         return;
@@ -2017,6 +2149,98 @@ bool OpenGraphicsFromOptions() {
     return true;
 }
 } // namespace
+
+// Ultrawide (Hor+) na propria camera do jogo. Os parametros da camera ficam em camera+0x350 (fov, largura orto, 1 / proporcao
+// em +8, perto, longe...) e o jogo monta a projecao em 0x5f7ee0 (rsi = parametros): P00 = cot(fov / 2) * (1 / proporcao).
+// Antes so a copia da matriz que vai para a GPU era alargada (hle_gnm, PatchProjection): o jogo continuava descartando o que
+// fica fora do campo 16:9: o culling da CPU e o vs_frustum_params dos shaders (o jogo
+// tira da proporcao da camera; a copia da GPU nao o corrigia). Aqui, na entrada de 0x5f7ee0, uma camera em perspectiva com 1 / proporcao
+// = 0.5625 (16:9) passa a guardar a proporcao da tela: projecao, frustum, culling e o que mais o jogo tira da proporcao da
+// camera ja saem na proporcao da tela. O PatchProjection reconhece essas matrizes sem alarga-las de novo.
+namespace {
+// Lido pelo thunk: [0] = 1 / proporcao desejada (bits do float); [1..4] = valores ja aplicados antes (mudanca de resolucao:
+// a camera que ficou com um deles volta a ser ajustada).
+alignas(16) u32 g_wide_aspect[5] = {0x3f100000u, ~0u, ~0u, ~0u, ~0u};
+bool g_wide_camera_installed = false;
+}
+
+void InstallWideCamera(const loader::ElfPieLoader& elf) {
+    constexpr u64 kSite = 0x5f7ee0; // inicio de 0x5f7ee0 (montagem da projecao)
+    constexpr std::array<u8, 13> kCode{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x53, 0x48, 0x83, 0xec, 0x58};
+    constexpr std::array<u8, 8> kUse{0xc5, 0xfa, 0x59, 0x4b, 0x08, 0xc4, 0xc1, 0x7a}; // 0x5f7fdd: vmulss xmm1, xmm0, [rbx+8]
+    if (kSite + kCode.size() > elf.image_size() || std::memcmp(elf.base() + kSite, kCode.data(), kCode.size()) != 0 ||
+        std::memcmp(elf.base() + 0x5f7fdd, kUse.data(), kUse.size()) != 0) {
+        std::printf("[CAMERA] different eboot: ultrawide culling not installed\n");
+        return;
+    }
+    // A pagina do thunk precisa ficar a menos de 2 GB do codigo do jogo (jmp rel32)
+    const auto near_base = elf.base_address() + loader::ElfPieLoader::kReserveSize;
+    u8* page = nullptr;
+    for (u64 gap = 0x10000; !page && gap < 0x400000; gap += 0x10000) {
+        page = static_cast<u8*>(VirtualAlloc(reinterpret_cast<void*>(near_base + gap), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    }
+    if (!page) {
+        std::printf("[CAMERA] no memory near the eboot: ultrawide culling not installed\n");
+        return;
+    }
+    // rax e r11 sao livres na entrada (nao sao argumentos); as flags tambem.
+    std::array<u8, 70> thunk{
+        0x55, 0x48, 0x89, 0xe5, 0x41, 0x57,       // push rbp; mov rbp, rsp; push r15 (as instrucoes trocadas pelo jmp)
+        0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0,       // mov r11, &g_wide_aspect
+        0x83, 0x7e, 0x04, 0x00,                   // cmp dword ptr [rsi + 4], 0      (largura orto > 0: camera ortografica)
+        0x7f, 0x2b,                               // jg fim
+        0x8b, 0x46, 0x08,                         // mov eax, dword ptr [rsi + 8]     (1 / proporcao)
+        0x41, 0x3b, 0x43, 0x04, 0x74, 0x1c,       // cmp eax, [r11 + 4]; je ajusta
+        0x41, 0x3b, 0x43, 0x08, 0x74, 0x16,       // cmp eax, [r11 + 8]; je ajusta
+        0x41, 0x3b, 0x43, 0x0c, 0x74, 0x10,       // cmp eax, [r11 + 12]; je ajusta
+        0x41, 0x3b, 0x43, 0x10, 0x74, 0x0a,       // cmp eax, [r11 + 16]; je ajusta
+        0x2d, 0xf0, 0xff, 0x0f, 0x3f,             // sub eax, 0x3f0ffff0   (0.5625 = 0x3f100000, +-16 ulp)
+        0x83, 0xf8, 0x20,                         // cmp eax, 0x20
+        0x77, 0x06,                               // ja fim
+        0x41, 0x8b, 0x03,                         // ajusta: mov eax, [r11]
+        0x89, 0x46, 0x08,                         // mov dword ptr [rsi + 8], eax
+        0xe9, 0, 0, 0, 0};                        // fim: jmp 0x5f7ee6
+    const u64 table = reinterpret_cast<u64>(g_wide_aspect);
+    std::memcpy(thunk.data() + 8, &table, sizeof(table));
+    u8* at = elf.base() + kSite;
+    const auto back = static_cast<s32>(reinterpret_cast<s64>(at + 6) - reinterpret_cast<s64>(page + thunk.size()));
+    std::memcpy(thunk.data() + thunk.size() - 4, &back, sizeof(back));
+    std::memcpy(page, thunk.data(), thunk.size());
+    DWORD old = 0;
+    if (!VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old)) {
+        VirtualFree(page, 0, MEM_RELEASE);
+        return;
+    }
+    FlushInstructionCache(GetCurrentProcess(), page, 4096);
+    // O eboot ainda nao foi protegido (elf.Protect vem depois): o codigo esta gravavel aqui
+    at[0] = 0xe9;
+    const auto jump = static_cast<s32>(reinterpret_cast<s64>(page) - reinterpret_cast<s64>(at + 5));
+    std::memcpy(at + 1, &jump, sizeof(jump));
+    at[5] = 0x90;
+    g_wide_camera_installed = true;
+    UpdateWideCamera();
+    std::printf("[CAMERA] ultrawide culling installed (1 / aspect %.4f)\n", std::bit_cast<float>(g_wide_aspect[0]));
+}
+
+void UpdateWideCamera() {
+    if (!g_wide_camera_installed) {
+        return;
+    }
+    float x = 1.0f, y = 1.0f;
+    render::CameraAspectScale(&x, &y);
+    // So Hor+ (tela mais larga que 16:9). Telas mais estreitas (Vert-) continuam so na copia da GPU: o campo vertical a
+    // mais nao tira nada do frustum 16:9 que o jogo ja usa.
+    const u32 wanted = std::bit_cast<u32>(0.5625f * (x < 1.0f ? x : 1.0f));
+    const u32 current = g_wide_aspect[0];
+    if (wanted == current) {
+        return;
+    }
+    if (current != 0x3f100000u) { // a camera que ficou com o valor anterior volta a ser ajustada
+        for (int i = 4; i > 1; --i) g_wide_aspect[i] = g_wide_aspect[i - 1];
+        g_wide_aspect[1] = current;
+    }
+    g_wide_aspect[0] = wanted;
+}
 
 void ToggleVideoSettingsMenu() {
     InitMenuDefaults();
@@ -3043,16 +3267,30 @@ HLE_IMPL(int, sceVideoOutSetWindowModeMargins, int handle, int top, int bottom) 
 }
 HLE_OVERRIDE(sceVideoOutSetWindowModeMargins);
 
-// Ajustes de cor/gama da saida de video: aceitos e ignorados.
+// Ajustes de gama da saida de video usados pelo jogo.
 HLE_IMPL(int, sceVideoOutColorSettingsSetGamma_, void* settings, float gamma) {
     HLE_TRACE("gama=%g", static_cast<double>(gamma));
+    if (!settings) {
+        return kErrorInvalidAddress;
+    }
+    if (!std::isfinite(gamma) || gamma < 0.1f || gamma > 2.0f) {
+        return kErrorInvalidValue;
+    }
+    static_cast<VideoOutColorSettings*>(settings)->gamma = gamma;
     return err::OK;
 }
 HLE_OVERRIDE(sceVideoOutColorSettingsSetGamma_);
 
 HLE_IMPL(int, sceVideoOutAdjustColor_, int handle, const void* settings) {
     HLE_TRACE("handle=%d", handle);
-    return handle == kHandle ? err::OK : kErrorInvalidHandle;
+    if (handle != kHandle) {
+        return kErrorInvalidHandle;
+    }
+    if (!settings) {
+        return kErrorInvalidAddress;
+    }
+    render::SetVideoOutGamma(static_cast<const VideoOutColorSettings*>(settings)->gamma);
+    return err::OK;
 }
 HLE_OVERRIDE(sceVideoOutAdjustColor_);
 
@@ -4127,17 +4365,22 @@ bool DrawNativeGraphicsPage(OverlayCanvas& canvas) {
                         aa[std::clamp(renderer.ActiveAntiAliasing(), 0, 5)];
     text(status, cx, cy - 287 * scale, 29 * scale, selected, 1);
     const char* const labels_pt[] = {"Resolução base", "Resolução alvo", "Escala interna", "Upscaler", "Antisserrilhado",
-        "Profundidade de campo", "Distância da vegetação", "Distância dos objetos", "Modo de tela", "Taxa de quadros", "Contador de FPS", "Gama", "Nitidez"};
+        "Profundidade de campo", "Distância da vegetação", "Distância dos objetos", "Filtro de texturas", "Modo de tela", "Taxa de quadros",
+        "Contador de FPS", "Gama", "Nitidez", "HDR", "HDR: brilho máximo", "HDR: branco do papel"};
     const char* const labels_en[] = {"Base resolution", "Target resolution", "Render scale", "Upscaler", "Anti-aliasing",
-        "Depth of field", "Vegetation distance", "Prop distance", "Display mode", "Frame rate", "FPS counter", "Gamma", "Sharpness"};
-    static_assert(std::size(labels_pt) == kMenuSharpness + 1 && std::size(labels_en) == kMenuSharpness + 1);
+        "Depth of field", "Vegetation distance", "Prop distance", "Texture filtering", "Display mode", "Frame rate", "FPS counter", "Gamma",
+        "Sharpness", "HDR", "HDR peak brightness", "HDR paper white"};
+    static_assert(std::size(labels_pt) == kMenuGraphicsLast + 1 && std::size(labels_en) == kMenuGraphicsLast + 1);
+    // as linhas dividem o espaco entre o status e o rodape (eram 13 linhas de 42; com o filtro de texturas e o HDR, 17)
+    const float row = std::min(42.0f, 535.0f / (kMenuGraphicsLast + 1)) * scale;
+    const float row_text = row * (39.0f / 42.0f);
     float y = cy - 241.0f * scale;
-    for (int i = 0; i <= kMenuSharpness; ++i) {
+    for (int i = 0; i <= kMenuGraphicsLast; ++i) {
         const u32 color = i == g_menu_selected ? selected : yellow;
         const std::string value = VideoMenuValue(i, pt);
-        text(pt ? labels_pt[i] : labels_en[i], left, y, 39.0f * scale, color, 0);
-        text(value, right, y, 39.0f * scale, color, 2);
-        y += 42.0f * scale;
+        text(pt ? labels_pt[i] : labels_en[i], left, y, row_text, color, 0);
+        text(value, right, y, row_text, color, 2);
+        y += row;
     }
     if (g_save_confirm_timer > 0) {
         --g_save_confirm_timer;
@@ -4382,10 +4625,12 @@ void QueueStatsOverlay() {
         constexpr u32 kWhite = 0xFFFFFFFF, kGray = 0xFFA0A0A0, kCyan = 0xFFE0C040;
 
         float scale_ui = client.bottom >= 1400 ? 1.5f : (client.bottom >= 1000 ? 1.0f : 0.75f);
-        scale_ui = std::min(scale_ui, std::min(client.right / 820.0f, client.bottom / 700.0f));
-        float box_w = 780.0f * scale_ui;
         const bool native_graphics = g_graphics_from_options.load();
-        float box_h = (native_graphics ? 560.0f : 668.0f) * scale_ui;
+        // altura pelas linhas: cabecalho (104) + linhas + rodape (~62); com o HDR sao 3 linhas a mais
+        const float box_units = 104.0f + VideoMenuItemCount() * (native_graphics ? 37.0f : 29.0f) + 62.0f;
+        scale_ui = std::min(scale_ui, std::min(client.right / 820.0f, client.bottom / (box_units + 30.0f)));
+        float box_w = 780.0f * scale_ui;
+        float box_h = box_units * scale_ui;
         float box_x0 = (client.right - box_w) / 2.0f;
         float box_y0 = (client.bottom - box_h) / 2.0f;
         float box_x1 = box_x0 + box_w;
@@ -4845,6 +5090,8 @@ void QueueStatsOverlay() {
                 value = runtime::multiplayer::FollowOwnerEnabled() ? (pt ? "< SIM >" : "< ON >") : (pt ? "< NAO >" : "< OFF >");
             } else if (r.id == kMpOptPlayerMode) {
                 value = runtime::multiplayer::PlayerModeEnabled() ? (pt ? "< SIM >" : "< ON >") : (pt ? "< NAO >" : "< OFF >");
+            } else if (r.id == kMpOptHostSave) {
+                value = runtime::multiplayer::UseHostSaveEnabled() ? (pt ? "< SIM >" : "< ON >") : (pt ? "< NAO >" : "< OFF >");
             } else if (r.id == kMpOptP2P) {
                 value = net.p2p_on ? (pt ? "< SIM >" : "< ON >") : (pt ? "< NAO >" : "< OFF >");
             } else if (r.id == kMpOptLeave && g_mp_leave_armed && now - g_mp_leave_time < std::chrono::seconds(4)) {
@@ -5340,6 +5587,7 @@ int SubmitFlip(int handle, int buffer_index, int flip_mode, s64 flip_arg) {
     if (handle != kHandle) {
         return kErrorInvalidHandle;
     }
+    UpdateWideCamera();
     {
         std::lock_guard lock(g_mutex);
         if (buffer_index < -1 || buffer_index >= static_cast<int>(g_buffers.size())) {

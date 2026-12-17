@@ -1267,6 +1267,7 @@ int main(int argc, char** argv) {
         hle::videoout::LoadImageSettingsFromIni();
         // 4.1.1: campanha junto (seguir a fase do dono da sala); muda no F4
         runtime::multiplayer::SetFollowOwner(GetPrivateProfileIntW(L"launcher", L"mp_seguir", 1, (root / "launcher.ini").wstring().c_str()) != 0);
+        runtime::multiplayer::SetUseHostSave(GetPrivateProfileIntW(L"launcher", L"mp_save_dono", 1, (root / "launcher.ini").wstring().c_str()) != 0); // 4.5.4
         runtime::mp_net::SetP2P(GetPrivateProfileIntW(L"launcher", L"mp_p2p", 1, (root / "launcher.ini").wstring().c_str()) != 0); // Fase 82
     }
     std::filesystem::path elf_path = root / "assets" / "decrypted_elfs" / "eboot.bin.elf";
@@ -1379,6 +1380,18 @@ int main(int argc, char** argv) {
             lang::SetFromCode(argv[++i]);
         } else if (!std::strcmp(argv[i], "--background-pad")) {
             hle::SetPadBackgroundInput(true); // Fase 60: o controle vale mesmo com a janela fora de foco
+        } else if (!std::strcmp(argv[i], "--hdr") || !std::strcmp(argv[i], "--no-hdr")) {
+            // HDR nativo (sobrepoe o launcher.ini nesta execucao); niveis: --hdr-peak <nits>, --hdr-paper-white <nits>
+            render::HdrSettings hdr = render::GetHdrSettings();
+            hdr.enabled = !std::strcmp(argv[i], "--hdr");
+            render::SetHdrSettings(hdr);
+        } else if ((!std::strcmp(argv[i], "--hdr-peak") || !std::strcmp(argv[i], "--hdr-paper-white")) && i + 1 < argc) {
+            render::HdrSettings hdr = render::GetHdrSettings();
+            const bool peak = !std::strcmp(argv[i], "--hdr-peak");
+            (peak ? hdr.peak_nits : hdr.paper_white_nits) = static_cast<float>(std::atof(argv[++i]));
+            render::SetHdrSettings(hdr);
+        } else if (!std::strcmp(argv[i], "--anisotropy") && i + 1 < argc) { // filtro anisotropico: 0 (o do jogo) | 2 | 4 | 8 | 16
+            render::SetAnisotropy(std::atoi(argv[++i]));
         } else if (!std::strcmp(argv[i], "--avx512") || !std::strcmp(argv[i], "--no-avx512")) {
             simd::SetAvx512Enabled(!std::strcmp(argv[i], "--avx512"));
         } else if (!std::strcmp(argv[i], "--aa") && i + 1 < argc) { // 1.9.1: taa | off | fsraa3 | fsraa4 | xessaa
@@ -1814,6 +1827,10 @@ int main(int argc, char** argv) {
         // LD_NATIVE_MENU=0 deixa o eboot sem esses remendos.
         if (const char* native = std::getenv("LD_NATIVE_MENU"); !native || native[0] != '0') {
             hle::videoout::InstallNativeGraphicsMenu(elf);
+        }
+        // LD_WIDE_CAMERA=0: ultrawide so na copia da GPU, como antes (o jogo descarta pelo frustum 16:9)
+        if (const char* wide = std::getenv("LD_WIDE_CAMERA"); !wide || wide[0] != '0') {
+            hle::videoout::InstallWideCamera(elf);
         }
         hle::anomaly::Install(elf.base()); // Fase 67: carregador de mods Anomaly (connorh315), se houver pacotes de mod
         if (const char* pass = std::getenv("LD_MP_PASS"); pass && g_mp_config.password.empty()) g_mp_config.password = pass;

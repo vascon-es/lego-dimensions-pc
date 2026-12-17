@@ -97,13 +97,14 @@ def stage():
         copy(R('tools', 'LegoToypad.exe'), S('tools', 'LegoToypad.exe'))
     # Os INIs do Toy Pad sao criados no computador do jogador.
     # ferramentas de preparacao
-    for f in ('nu2_shader_extractor.py', 'gcn.py', 'nu2dat.py', 'nu2toc.py', 'winpack.py', 'nu2mat.py', 'pssl_reflect.py'):  # Fase 60: nu2toc le a tabela do .DAT; Fase 78: nu2mat os materiais; 1.9.1: pssl_reflect a camera
+    for f in ('nu2_shader_extractor.py', 'gcn.py', 'nu2dat.py', 'nu2toc.py', 'winpack.py', 'nu2mat.py', 'pssl_reflect.py', 'ttinflate.py'):  # Fase 60: nu2toc le a tabela do .DAT; Fase 78: nu2mat os materiais; 1.9.1: pssl_reflect a camera
         copy(R('tools', 'nu2_shader_extractor', f), S('tools', 'nu2_shader_extractor', f))
     copy(R('tools', 'check_binaries.py'), S('tools', 'check_binaries.py'))
     copy(R('tools', 'game_regions.py'), S('tools', 'game_regions.py'))
     copy(R('tools', 'setup', 'preparar.py'), S('tools', 'setup', 'preparar.py'))
     copy(R('tools', 'setup', 'atualizar.py'), S('tools', 'setup', 'atualizar.py'))  # Fase 61: botao Atualizar do launcher
     copy(R('tools', 'setup', 'dublagem.py'), S('tools', 'setup', 'dublagem.py'))
+    copy(R('tools', 'setup', 'idiomas_ps3.py'), S('tools', 'setup', 'idiomas_ps3.py'))  # 4.5.1: vozes ES / IT do DLC15 do PS3
     for f in ('cacert.pem', 'cacert-LICENSE.txt'):  # Raizes publicas da Mozilla (https://curl.se/docs/caextract.html).
         copy(R('tools', 'setup', f), S('tools', 'setup', f))
     copy(R('tools', 'setup', 'botoes.py'), S('tools', 'setup', 'botoes.py'))  # Fase 62: icones dos botoes de outras plataformas
@@ -120,6 +121,15 @@ def stage():
     for f in ('7z.exe', '7z.dll', 'License.txt', 'readme.txt'):
         copy(R('tools', '7zip', f), S('tools', '7zip', f))
     keep(S('mods'))
+    # 4.5.1: ship the completed Castilian Spanish and Italian loose-file mod.
+    localization = R('mods', 'idiomas_ps3_es_it')
+    required_localization_files = ('audio/localisation.txt', 'textos/text.csv')
+    missing_localization_files = [f for f in required_localization_files
+                                  if not os.path.isfile(os.path.join(localization, *f.split('/')))]
+    if missing_localization_files:
+        raise FileNotFoundError('localization assets are missing from %s: %s' %
+                                (localization, ', '.join(missing_localization_files)))
+    copy_tree(localization, S('mods', 'idiomas_ps3_es_it'))
     keep(S('assets', 'buttons'))
     copy(R('tools', 'dist', 'VERSION'), S('version.txt'))  # Fase 61: versao instalada (comparada com a release do GitHub)
     copy_tree(R('tools', 'data', 'dat_index'), S('tools', 'data', 'dat_index'), suffixes=('.tsv',))

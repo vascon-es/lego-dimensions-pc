@@ -6,7 +6,7 @@ Port nativo **não oficial** do LEGO Dimensions do PS4 (CUSA01176 / CUSA00935, v
 
 Não é um emulador de PS4. O executável do jogo roda direto no processador do PC, e as bibliotecas do sistema do PS4 foram reescritas para o Windows. Os gráficos do PS4 (GCN) são traduzidos para Vulkan, e os shaders do jogo são traduzidos antes de jogar, a partir dos próprios pacotes do jogo.
 
-> **Este repositório não contém nada do jogo.** Para jogar você precisa do **seu próprio dump** do LEGO Dimensions do PS4 (e, se quiser, das suas DLCs). Nada de jogo, DLC, eboot, módulos do sistema ou saves é distribuído aqui.
+> **O projeto não inclui o jogo completo.** O instalador e o zip portátil da versão 4.5.2 incluem o mod completo de localização em espanhol castelhano e italiano. Para jogar, você ainda precisa do **seu próprio dump** do LEGO Dimensions do PS4 e, se quiser, das suas DLCs; o jogo completo, o eboot, os módulos do sistema e os saves não estão incluídos.
 
 ## Download
 
@@ -30,6 +30,8 @@ Baixe o instalador (`LEGO_Dimensions_PC_Setup.exe`) ou o zip portátil na págin
 3. Clique em **Preparar** (só na primeira vez). Isso converte o `eboot.bin` do seu dump e traduz todos os shaders do jogo para Vulkan. Leva de 20 a 60 minutos.
 4. Clique em **JOGAR**.
 5. Depois, **Atualizar** no launcher baixa e instala as versões novas das releases do GitHub (a partir da 1.3).
+
+As vozes e os textos em espanhol castelhano e italiano já vêm em `mods\idiomas_ps3_es_it`. Escolha **Español (Castellano)** ou **Italiano** em **Configurações > Jogo > Idioma**; não é necessário baixar, extrair ou instalar os arquivos de idioma à parte. A referência de textos incluída também recompõe colunas de idioma ausentes em um `text.csv` traduzido por fãs. As fontes nativas do Wii U acrescentam falas do PATCH da base, das waves de personagens 1–5, de cinco pacotes de história do Ano 2 (Adventure Time, The A-Team, Ghostbusters, Harry Potter e Mission: Impossible) e dos nomes correspondentes da languagepack Wii U. O dump Wii U não contém uma fonte correspondente para Fantastic Beasts, a história de LEGO Batman Movie ou Goonies; esses pacotes ainda podem ter falas ausentes. Não há substituição por inglês nem espanhol mexicano.
 
 Detalhes e dicas no [LEIA-ME](tools/dist/LEIA-ME.txt).
 
@@ -95,7 +97,7 @@ A partir da 4.2 (alfa):
 - Tela cheia (opção "Tela cheia" no launcher ou F11 no jogo) e seletor do tamanho da janela ("Resolução"; o jogo continua desenhando em 1920x1080 e é escalado para a janela).
 - Opção "Pular todas as cutscenes": qualquer cutscene pode ser pulada, mesmo as que o jogo só deixa pular depois de vistas ou com 100%.
 - O controle só mexe no jogo com a janela do jogo na frente: ao clicar no app do Toy Pad, o personagem para.
-- Launcher, instalador e telas do port em português ou inglês, conforme o idioma do Windows. O seletor **Idioma** do launcher escolhe na mão (português, inglês, espanhol, francês, alemão, italiano, holandês, dinamarquês); os idiomas fora português e inglês precisam dos textos originais do jogo (um dump com tradução de fã no `text.csv` fecha o jogo nesses idiomas).
+- Launcher, instalador e telas do port em português ou inglês, conforme o idioma do Windows. O seletor **Idioma** do launcher escolhe na mão (português, inglês, espanhol castelhano, francês, alemão, italiano, holandês, dinamarquês). O instalador e o zip portátil já incluem o mod `mods\idiomas_ps3_es_it`; escolha **Español (Castellano)** ou **Italiano** em **Configurações > Jogo > Idioma**. Não precisa baixar nem instalar os arquivos à parte. A referência de texto incluída pode recompor colunas de idioma ausentes num `text.csv` traduzido por fãs. A cobertura do áudio depende da DLC: há faixas nativas do Ano 2 para Adventure Time, The A-Team, Ghostbusters, Harry Potter e Mission: Impossible; outros pacotes do Ano 2 ainda podem ter falas ausentes por falta de uma fonte equivalente. Não se substitui áudio desses pacotes por inglês nem espanhol mexicano. Para gerar o mod novamente, `tools\setup\idiomas_ps3.py` aceita o DLC15 do PS3 (`--pacote`), a atualização do Wii U (v352; `--wiiu`), o arquivo de DLC do Wii U (`--wiiu-dlc`) e a pasta de DLCs do PS4 (`--addcont`); isso requer `vgmstream-cli` e `ffmpeg` para converter as vozes do PS3.
 - Na primeira visita a uma área nova o driver de vídeo ainda compila pipelines. Isso pode dar um engasgo curto, mas os objetos não somem (sem pop-in).
 - Cenas muito pesadas (~6000 draws por quadro) ficam abaixo de 60 fps em processadores de 6 núcleos.
 - Algumas cenas abertas (por exemplo a tomada aérea de Metropolis) ficam com muito mais névoa que no PS4. Em investigação.

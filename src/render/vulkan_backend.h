@@ -180,6 +180,9 @@ struct GameDraw {
         // Fase 25 (mipmaps): dword 1 do S# (LOD minimo nos bits 0..11, maximo nos 12..23, ponto fixo
         // 4.8) e dword 2 (bias de LOD nos bits 0..13, filtro de mip nos bits 26..27).
         u32 lod = 0, filter = 0;
+        // dword 0 do S#: razao anisotropica maxima nos bits 9..11 (0 = 1x ... 4 = 16x); o filtro de reducao anisotropico
+        // e pedido nos bits 22..23 do dword 2 (2 / 3)
+        u32 word0 = 0;
     };
     struct Target {
         u64 address = 0;
@@ -443,6 +446,9 @@ bool SceneViewProjection(float m[16], float rect[4], float extent[2]);
 void TemporalJitter(float* x, float* y);
 void SetAntiAliasing(int mode);
 int GetAntiAliasing();
+// Filtro anisotropico das texturas do jogo: 0 = o que o S# pede, 2 / 4 / 8 / 16 = forcado (texturas com mipmaps). Vale na hora.
+void SetAnisotropy(int level);
+int GetAnisotropy();
 void GetTemporalUpscaler(int* major, bool* native);
 // 1.9.1: AMD FSR 2 / 3 / 4 (versao maior; 9 = a mais nova; 0 = desligado). native = FSR AA (sem ampliar).
 bool GameMenuPaused();
@@ -469,6 +475,23 @@ struct ImageColorSettings {
 };
 void SetImageColorSettings(const ImageColorSettings& settings);
 ImageColorSettings GetImageColorSettings();
+// Gamma de saida definido pelo jogo via libSceVideoOut.
+void SetVideoOutGamma(float gamma);
+float GetVideoOutGamma();
+
+// HDR nativo: swapchain HDR10 (PQ, BT.2020) ou scRGB quando a tela e o Windows estao em HDR. A cena HDR do jogo (antes
+// do tonemap) devolve aos realces e as luzes o brilho que o SDR corta; a interface do jogo e as sobreposicoes do port
+// ficam no paper white. Ligar / desligar refaz o swapchain; os niveis valem no quadro seguinte.
+struct HdrSettings {
+    bool enabled = false;
+    float peak_nits = 1000.0f;       // brilho maximo da tela (400 .. 10000)
+    float paper_white_nits = 200.0f; // branco do SDR: interface, menus e o brilho medio da cena (80 .. 500)
+};
+void SetHdrSettings(const HdrSettings& settings);
+HdrSettings GetHdrSettings();
+enum class HdrState { kOff, kHdr10, kScRgb, kUnsupported };
+HdrState GetHdrState();                // o que o swapchain atual esta fazendo (kUnsupported: pedido, mas a tela esta em SDR)
+float DisplayPeakNits();               // o brilho maximo que o Windows informa para a tela da janela (0 = desconhecido)
 
 // Pasta com os .spv recompilados do jogo (assets/shaders_spv), conferidos na inicializacao.
 void SetGameSpirvDirectory(const std::string& directory);

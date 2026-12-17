@@ -1093,6 +1093,123 @@ def port_texts(base):
     return newline.join(lines).encode(encoding, errors='replace') if changed else None
 
 
+# 4.5.1: colunas do text.csv da v1.24 (o do PATCH original; o do GAME, da v1.00, nao tem SPANISH nem ITALIAN)
+TEXT_COLUMNS = ['LABEL', 'PLATFORM', 'TYPE', 'ENGLISH', 'AMERICAN', 'FRENCH', 'GERMAN', 'SPANISH', 'ITALIAN', 'DANISH',
+                'FRENCH CANADIAN', 'DUTCH', 'MEXICAN']
+# text.csv completo de referencia numa pasta de mod (ex. o da atualizacao do Wii U, posto pelo idiomas_ps3.py --wiiu)
+TEXT_REFERENCE = os.path.join('textos', 'text.csv')
+
+
+def read_csv_rows(data):
+    import csv
+    import io
+    try:
+        text = data.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        text = data.decode('cp1252', errors='replace')
+    rows = list(csv.reader(io.StringIO(text)))
+    if not rows or not rows[0] or rows[0][0].upper().lstrip('﻿') != 'LABEL':
+        return None, []
+    return [h.upper().lstrip('﻿').replace('_', ' ') for h in rows[0]], rows[1:]
+
+
+def restore_languages(base, tocs, packs, references=()):
+    """4.5.1: text.csv de um dump com traducao de fa (ex. PT-BR) que trocou o do PATCH por um so com a coluna ENGLISH: nos
+    outros idiomas (espanhol, italiano, frances...) o jogo nao acha a coluna e os textos quebram (ou o jogo fecha). Remonta
+    as 13 colunas da v1.24: ENGLISH / AMERICAN ficam com o texto do jogador (a traducao), e cada coluna que falta vem, por
+    rotulo + plataforma (ou so rotulo), da mesma coluna de: um text.csv de referencia (references: <mod>\\textos\\text.csv,
+    ex. o do Wii U, com os 13 idiomas), dos text.csv dos pacotes de nivel (DLCSTREAM*) ou do text.csv do GAME (v1.00, sem
+    SPANISH nem ITALIAN). Nunca de outra lingua (espanhol nao vira mexicano, italiano nao vira ingles): sem nenhuma fonte,
+    fica o texto do proprio jogador. Devolve (text.csv novo, linhas com texto do jogo) ou (None, 0) se ja tem os idiomas."""
+    import csv
+    import io
+    header, rows = read_csv_rows(base)
+    if not header:
+        return None, 0
+    def filled(col):
+        if col not in header:
+            return False
+        i = header.index(col)
+        return sum(1 for r in rows if len(r) > i and r[i].strip()) * 2 > max(1, len(rows))
+    missing = [c for c in TEXT_COLUMNS[3:] if not filled(c)]
+    if not missing or 'ENGLISH' in missing:
+        return None, 0
+    # fontes: rotulo + plataforma -> {coluna: texto}
+    def pack_text(pack):
+        dat = packs.get(pack, (None, None))[1]
+        if not dat:
+            return []
+        try:
+            entries = [r for r in nu2toc.read_toc(dat) if r[0].upper().endswith('\\STUFF\\TEXT\\TEXT.CSV')]
+        except Exception:
+            return []
+        out = []
+        with open(dat, 'rb') as f:
+            for name, usize, zsize, offset, packed in entries:
+                f.seek(offset)
+                data = f.read(zsize)
+                try:
+                    data = nu2dat.unpack(data, usize) if packed else data
+                except Exception:
+                    continue
+                out.append(data)
+        return out
+    game_rows, level_rows, ref_rows = {}, {}, {}
+    for path in references:
+        try:
+            with open(path, 'rb') as f:
+                h, rs = read_csv_rows(f.read())
+        except OSError:
+            continue
+        for r in rs if h else []:
+            if len(r) > 1:
+                ref_rows.setdefault((r[0].upper(), r[1].upper()), dict(zip(h, r)))
+    for data in pack_text('GAME'):
+        h, rs = read_csv_rows(data)
+        for r in rs if h else []:
+            if len(r) > 1:
+                game_rows[(r[0].upper(), r[1].upper())] = dict(zip(h, r))
+    for pack in sorted(p for p in packs if p.startswith('DLCSTREAM')):
+        for data in pack_text(pack):
+            h, rs = read_csv_rows(data)
+            for r in rs if h else []:
+                if len(r) > 1:
+                    level_rows[(r[0].upper(), r[1].upper())] = dict(zip(h, r))
+    if not game_rows and not level_rows and not ref_rows:
+        return None, 0
+    # o mesmo rotulo com outra plataforma (ex. ALL no PATCH, PS4 no GAME) vale quando nao ha o par exato
+    def by_label(rows_):
+        out_ = {}
+        for (label, _platform), fields in rows_.items():
+            out_.setdefault(label, fields)
+        return out_
+    sources = [(rows_, by_label(rows_)) for rows_ in (ref_rows, level_rows, game_rows)]
+    newline = b'\r\n' if b'\r\n' in base else b'\n'
+    out = io.StringIO()
+    writer = csv.writer(out, quoting=csv.QUOTE_ALL, lineterminator=newline.decode())
+    writer.writerow(TEXT_COLUMNS)
+    from_game = 0
+    for r in rows:
+        if not r:
+            continue
+        own = dict(zip(header, r))
+        english = own.get('ENGLISH', '')
+        key = (r[0].upper(), r[1].upper() if len(r) > 1 else '')
+        found = [rows_.get(key) or labels.get(key[0]) for rows_, labels in sources]
+        new = []
+        for col in TEXT_COLUMNS:
+            if col not in missing:
+                new.append(own.get(col, '') if col != 'AMERICAN' or own.get(col) else english)
+            elif col == 'AMERICAN':
+                new.append(english)  # como antes: sem a coluna, o jogo usava a ENGLISH
+            else:
+                new.append(next((src[col] for src in found if src and src.get(col)), english))
+        if any(found):
+            from_game += 1
+        writer.writerow(new)
+    return out.getvalue().encode('utf-8'), from_game
+
+
 def merge_lines(base, versions):
     """Junta as mudancas de cada versao (ordem = prioridade) sobre o texto base, linha a linha. Devolve (linhas,
     conflitos): trechos que duas versoes mudam de jeitos diferentes ficam com a de maior prioridade."""
@@ -1360,7 +1477,16 @@ def prepare(root, app0, patch, mods_dir, cache, addcont, loader='anomaly'):
                     base = nu2dat.unpack(data, usize) if packed else data
                 except Exception:
                     base = None
-        changed = port_texts(base) if base else None
+        references = [os.path.join(folder, TEXT_REFERENCE) for _label, folder in sources
+                      if os.path.isfile(os.path.join(folder, TEXT_REFERENCE))]
+        restored, from_game = restore_languages(base, tocs, packs, references) if base else (None, 0)
+        if restored:
+            base = restored
+            say(T('textos: idiomas que faltavam no text.csv remontados (%d linhas com texto do jogo%s)' %
+                  (from_game, ', referencia: ' + ', '.join(references) if references else ''),
+                  'texts: languages missing from text.csv rebuilt (%d lines with game text%s)' %
+                  (from_game, ', reference: ' + ', '.join(references) if references else '')))
+        changed = (port_texts(base) if base else None) or restored
         if changed:
             label = current[1] if current else T('textos do port', 'port texts')
             wanted[('PATCH', text_name.upper())] = ((-1, 0), label, text_name, changed, len(changed), False)
