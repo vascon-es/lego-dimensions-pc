@@ -1377,6 +1377,16 @@ int main(int argc, char** argv) {
             lang::SetFromCode(argv[++i]);
         } else if (!std::strcmp(argv[i], "--background-pad")) {
             hle::SetPadBackgroundInput(true); // Fase 60: o controle vale mesmo com a janela fora de foco
+        } else if (!std::strcmp(argv[i], "--hdr") || !std::strcmp(argv[i], "--no-hdr")) {
+            // HDR nativo (sobrepoe o launcher.ini nesta execucao); niveis: --hdr-peak <nits>, --hdr-paper-white <nits>
+            render::HdrSettings hdr = render::GetHdrSettings();
+            hdr.enabled = !std::strcmp(argv[i], "--hdr");
+            render::SetHdrSettings(hdr);
+        } else if ((!std::strcmp(argv[i], "--hdr-peak") || !std::strcmp(argv[i], "--hdr-paper-white")) && i + 1 < argc) {
+            render::HdrSettings hdr = render::GetHdrSettings();
+            const bool peak = !std::strcmp(argv[i], "--hdr-peak");
+            (peak ? hdr.peak_nits : hdr.paper_white_nits) = static_cast<float>(std::atof(argv[++i]));
+            render::SetHdrSettings(hdr);
         } else if (!std::strcmp(argv[i], "--anisotropy") && i + 1 < argc) { // filtro anisotropico: 0 (o do jogo) | 2 | 4 | 8 | 16
             render::SetAnisotropy(std::atoi(argv[++i]));
         } else if (!std::strcmp(argv[i], "--aa") && i + 1 < argc) { // 1.9.1: taa | off | fsraa3 | fsraa4 | xessaa
