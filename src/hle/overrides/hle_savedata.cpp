@@ -17,7 +17,9 @@
 // Dialogos: nao ha interface para mostrar. Todo dialogo aberto termina na hora com resultado
 // "OK" e o texto vai para o log.
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
+#include <iterator>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -30,11 +32,13 @@
 #include <cwchar>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <windows.h>
 
 #include "hle/overrides/hle_filesystem.h"
+#include "hle/overrides/hle_savedata_mp.h"
 #include "hle/overrides/hle_override.h"
 #include "runtime/lang.h"
 #include "hle/overrides/hle_pad_sdl.h"
@@ -158,8 +162,33 @@ std::map<std::string, std::string> g_mounted; // "/savedata0" -> dirName
 std::string g_overwrite_slot;
 std::string g_saves_dir_name = "savedata0"; // --saves-dir: pasta dos saves dentro de assets (testes usam uma copia)
 
+// 4.5.4: save da campanha do dono (multiplayer). Vazio = saves normais. Uma vez ligado, vale ate o jogo fechar.
+std::filesystem::path g_session_root;     // g_mutex
+std::string g_last_slot;                  // g_mutex: o ultimo slot montado (o que o jogador esta usando)
+std::map<std::string, bool> g_mount_writable; // g_mutex: ponto de montagem -> aberto para escrita
+std::atomic<unsigned> g_save_writes{0};
+std::atomic<bool> g_download_pending{false};
+
 std::filesystem::path SavesRoot() {
+    if (!g_session_root.empty()) return g_session_root;
     return fs::WritableRoot() / g_saves_dir_name;
+}
+
+bool BackupSaveDirectory(const std::string& name, const std::filesystem::path& dir, std::filesystem::path* backup_path) {
+    const auto ticks = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    for (u32 attempt = 0; attempt < 100; ++attempt) {
+        const auto backup = fs::WritableRoot() / ("savedata_backup_novojogo_" + std::to_string(ticks) + "_" + std::to_string(attempt));
+        std::error_code ec;
+        if (!std::filesystem::create_directory(backup, ec)) {
+            if (ec && ec != std::errc::file_exists) return false;
+            continue;
+        }
+        std::filesystem::rename(dir, backup / name, ec);
+        if (ec) return false;
+        if (backup_path) *backup_path = backup / name;
+        return true;
+    }
+    return false;
 }
 
 bool ValidDirName(const DirName* name) {
@@ -220,6 +249,15 @@ HLE_IMPL(int, sceSaveDataInitialize, const void* param) {
 HLE_OVERRIDE(sceSaveDataInitialize);
 
 HLE_IMPL(int, sceSaveDataDirNameSearch, const SearchCond* cond, SearchResult* result) {
+    // 4.5.4: o convidado ainda esta baixando o save do dono: a lista de saves da tela inicial espera (ate 20 s no total)
+    static int waited_ms = 0;
+    if (g_download_pending && waited_ms < 20000) {
+        log::Tagged("GAME STATE", "save search waiting for the room owner's campaign save...");
+        while (g_download_pending && waited_ms < 20000) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            waited_ms += 100;
+        }
+    }
     std::lock_guard lock(g_mutex);
     if (!g_initialized) {
         return kErrorNotInitialized;
@@ -263,6 +301,8 @@ HLE_IMPL(int, sceSaveDataMount, const Mount* mount, MountResult* result) {
     int error = err::OK;
     bool created = false;
     std::string point;
+    std::string target_name;
+    bool selected_existing_slot = false;
     const char* name = (mount && ValidDirName(mount->dir_name)) ? mount->dir_name->data : "";
     {
         std::lock_guard lock(g_mutex);
@@ -271,34 +311,33 @@ HLE_IMPL(int, sceSaveDataMount, const Mount* mount, MountResult* result) {
         } else if (!mount || !result || !*name) {
             error = kErrorParameter;
         } else {
-            const std::filesystem::path dir = SavesRoot() / name;
+            target_name = name;
+            const bool wants_create = (mount->mount_mode & (kModeCreate | kModeCreate2)) != 0;
+            if (wants_create && !g_overwrite_slot.empty()) {
+                // The game chooses the first free slot itself and ignores the dialog's dirName.
+                // Redirect this create mount to the slot the player selected instead of shuffling
+                // the other save directories before the new save is written.
+                target_name = std::exchange(g_overwrite_slot, std::string{});
+                selected_existing_slot = true;
+            }
+            const std::filesystem::path dir = SavesRoot() / target_name;
             std::error_code ec;
             bool exists = std::filesystem::is_directory(dir, ec);
-            const bool wants_create = (mount->mount_mode & (kModeCreate | kModeCreate2)) != 0;
-            if (wants_create && exists && g_overwrite_slot == name) {
-                std::time_t now = std::time(nullptr);
-                std::tm local{};
-                localtime_s(&local, &now);
-                char stamp[40];
-                std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &local);
-                const std::filesystem::path backup = fs::WritableRoot() / (std::string("savedata_backup_novojogo_") + stamp);
-                std::filesystem::create_directories(backup, ec);
-                std::filesystem::rename(dir, backup / name, ec);
-                if (!ec) {
-                    exists = false;
-                    log::Tagged("GAME STATE", "New Game in slot %s: previous save MOVED to %s", name, (backup / name).string().c_str());
-                } else {
-                    log::Tagged("GAME STATE", "could not move previous save from %s (%s); slot remains unchanged", name,
-                                ec.message().c_str());
-                }
-                g_overwrite_slot.clear();
-            }
             for (const auto& [mounted_point, mounted_name] : g_mounted) {
-                if (mounted_name == name) {
+                if (mounted_name == target_name) {
                     error = kErrorBusy; // ja montado
                 }
             }
             if (error) {
+            } else if (wants_create && exists && selected_existing_slot) {
+                std::filesystem::path backup_path;
+                if (BackupSaveDirectory(target_name, dir, &backup_path)) {
+                    exists = false;
+                    log::Tagged("GAME STATE", "overwrite slot %s backed up to %s", target_name.c_str(), backup_path.string().c_str());
+                } else {
+                    error = kErrorInternal;
+                    log::Tagged("GAME STATE", "overwrite of slot %s refused: could not create a safe backup", target_name.c_str());
+                }
             } else if (wants_create && exists) {
                 error = kErrorExists;
             } else if (!wants_create && !exists) {
@@ -321,7 +360,9 @@ HLE_IMPL(int, sceSaveDataMount, const Mount* mount, MountResult* result) {
                     error = kErrorBusy;
                 }
                 if (!error) {
-                    g_mounted[point] = name;
+                    g_mounted[point] = target_name;
+                    g_last_slot = target_name; // 4.5.4
+                    g_mount_writable[point] = (mount->mount_mode & ~1u) != 0; // tudo menos "so leitura" (1)
                     fs::SetMount(point, dir, false);
                     std::memset(result, 0, sizeof(*result));
                     std::strcpy(result->mount_point.data, point.c_str());
@@ -333,8 +374,9 @@ HLE_IMPL(int, sceSaveDataMount, const Mount* mount, MountResult* result) {
     HLE_TRACE("\"%s\" mode=0x%x blocks=%" PRIu64 " -> 0x%x %s%s", name, mount ? mount->mount_mode : 0,
               mount ? mount->blocks : 0, error, point.c_str(), created ? " (created)" : "");
     if (!error) {
-        log::Tagged("GAME STATE", "SAVE %s: \"%s\" mounted at %s  [%s]", created ? "CREATED" : "opened", name,
-                    point.c_str(), (SavesRoot() / name).string().c_str());
+        const std::string requested_note = target_name == name ? "" : " (requested " + std::string(name) + ")";
+        log::Tagged("GAME STATE", "SAVE %s: \"%s\" mounted at %s  [%s]%s", created ? "CREATED" : "opened", target_name.c_str(),
+                    point.c_str(), (SavesRoot() / target_name).string().c_str(), requested_note.c_str());
     } else {
         log::Tagged("GAME STATE", "sceSaveDataMount(\"%s\", mode 0x%x) failed: 0x%x%s", name,
                     mount ? mount->mount_mode : 0, error,
@@ -361,6 +403,8 @@ HLE_IMPL(int, sceSaveDataUmount, const MountPoint* point) {
                 for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
                     files += entry.is_regular_file(ec);
                 }
+                if (g_mount_writable[it->first]) ++g_save_writes; // 4.5.4: o dono reenvia o save da campanha
+                g_mount_writable.erase(it->first);
                 fs::RemoveMount(it->first);
                 g_mounted.erase(it);
                 error = err::OK;
@@ -875,41 +919,6 @@ void SaveDialogThread(DialogUi ui) {
         std::lock_guard lock(g_mutex);
         g_dialog_canceled = ui.canceled || ui.entries.empty();
         g_dialog_choice = g_dialog_canceled ? std::string() : ui.entries[static_cast<size_t>(ui.selected)].dir;
-        // Fase 32, "Novo Jogo": o jogo NAO usa o dirName devolvido - ele mesmo decide onde gravar (o
-        // primeiro slot livre; com todos ocupados, o primeiro da lista). Para a escolha do jogador
-        // valer, as pastas sao reorganizadas antes de o jogo continuar: o save escolhido e MOVIDO
-        // para uma pasta de backup e, se nao era o primeiro, o primeiro passa a ocupar o nome dele.
-        if (g_dialog_disp_type == 1 && !g_dialog_canceled && !g_dialog_choice.empty()) {
-            std::string first;
-            bool has_new = false;
-            for (const DialogEntry& entry : ui.entries) {
-                has_new |= entry.dir.empty();
-                if (first.empty() && !entry.dir.empty()) {
-                    first = entry.dir;
-                }
-            }
-            std::time_t now = std::time(nullptr);
-            std::tm local{};
-            localtime_s(&local, &now);
-            char stamp[40];
-            std::strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &local);
-            const std::filesystem::path backup = fs::WritableRoot() / (std::string("savedata_backup_novojogo_") + stamp);
-            std::error_code ec;
-            std::filesystem::create_directories(backup, ec);
-            std::filesystem::rename(SavesRoot() / g_dialog_choice, backup / g_dialog_choice, ec);
-            if (ec) {
-                log::Tagged("GAME STATE", "New Game: could not move %s to backup (%s); nothing changed", g_dialog_choice.c_str(),
-                            ec.message().c_str());
-                g_dialog_canceled = true;
-            } else {
-                log::Tagged("GAME STATE", "New Game: save %s MOVED to %s", g_dialog_choice.c_str(), (backup / g_dialog_choice).string().c_str());
-                if (!has_new && first != g_dialog_choice) {
-                    std::filesystem::rename(SavesRoot() / first, SavesRoot() / g_dialog_choice, ec);
-                    log::Tagged("GAME STATE", "New Game: save %s renamed to %s (%s); new game goes in %s", first.c_str(),
-                                g_dialog_choice.c_str(), ec ? ec.message().c_str() : "ok", first.c_str());
-                }
-            }
-        }
     }
     log::Tagged("GAME STATE", "save list: %s", g_dialog_canceled ? "cancelled by player"
                                                      : g_dialog_choice.empty() ? "NEW save selected"
@@ -993,6 +1002,9 @@ HLE_IMPL(int, sceSaveDataDialogOpen, const SaveDataDialogParam* param) {
     {
         std::lock_guard lock(g_mutex);
         g_dialog_choice.clear();
+        if (param->mode == 1) {
+            g_overwrite_slot.clear();
+        }
         g_dialog_canceled = false;
         g_dialog_was_list = false;
         g_dialog_disp_type = param->disp_type;
@@ -1034,18 +1046,23 @@ HLE_IMPL(int, sceSaveDataDialogGetResult, SaveDataDialogResult* result) {
     result->result = g_dialog_canceled ? 1 : 0; // 0 = OK, 1 = cancelado pelo usuario
     result->button_id = g_dialog_canceled ? 0 : 1; // OK / SIM
     result->user_data = g_dialog_user_data;
-    // Lista (Fase 31): o dirName escolhido vai para o buffer do chamador ("" = novo salvamento). Nos
-    // outros modos os buffers ficam como estao.
-    // Na lista de "salvar" (Novo Jogo) o dirName fica como o jogo deixou: ele decide o slot sozinho
-    // (ver SaveDialogThread).
-    if (g_save_dialog_mode == 1 && g_save_ui_enabled && !g_dialog_canceled && result->dir_name && g_dialog_disp_type != 1 &&
-        (!g_dialog_choice.empty() || g_dialog_was_list)) {
-        std::memset(result->dir_name, 0, sizeof(DirName));
-        std::memcpy(result->dir_name->data, g_dialog_choice.data(), std::min(g_dialog_choice.size(), sizeof(DirName::data) - 1));
-        if (result->param && !g_dialog_choice.empty()) {
-            *result->param = LoadParam(SavesRoot() / g_dialog_choice);
+    // Return the selected directory for load/save dialogs. On save, keep that choice pending so
+    // the next create mount targets this exact slot even when the game picks its own first-free slot.
+    if (g_save_dialog_mode == 1 && g_save_ui_enabled && g_dialog_was_list) {
+        if (!g_dialog_canceled) {
+            if (result->dir_name) {
+                std::memset(result->dir_name, 0, sizeof(DirName));
+                std::memcpy(result->dir_name->data, g_dialog_choice.data(), std::min(g_dialog_choice.size(), sizeof(DirName::data) - 1));
+            }
+            if (result->param && !g_dialog_choice.empty()) {
+                *result->param = LoadParam(SavesRoot() / g_dialog_choice);
+            }
+            if (g_dialog_disp_type == 1 && !g_dialog_choice.empty()) {
+                g_overwrite_slot = g_dialog_choice;
+            }
+        } else {
+            g_overwrite_slot.clear();
         }
-        g_overwrite_slot.clear();
     }
     return err::OK;
 }
@@ -1110,3 +1127,151 @@ int TestSaveUi() {
     return 0;
 }
 } // namespace hle
+
+// ---- 4.5.4: save da campanha do dono da sala (multiplayer online) -------------------------------------------------
+namespace hle::savedata_mp {
+namespace {
+constexpr const char* kMagic = "LDSV1\n";
+constexpr const char* kFiles[] = {"GAME01", "V2GAME01", "sce_sys/param.bin"};
+
+bool ReadFile(const std::filesystem::path& path, std::string* out) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    out->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return true;
+}
+
+bool WriteFile(const std::filesystem::path& path, const std::string& data) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    return out.good();
+}
+
+bool SafeSlotName(const std::string& slot) {
+    if (slot.empty() || slot.size() >= sizeof(DirName::data)) return false;
+    for (const char c : slot) {
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-')) return false;
+    }
+    return true;
+}
+
+std::string SafeRoomName(const std::string& room) {
+    std::string out;
+    for (const char c : room) {
+        if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-') out += c;
+    }
+    return out.empty() ? std::string("sala") : out.substr(0, 32);
+}
+} // namespace
+
+bool ExportActiveSlot(std::string* blob, std::string* error) {
+    std::filesystem::path root;
+    std::string slot;
+    {
+        std::lock_guard lock(g_mutex);
+        root = SavesRoot();
+        slot = g_last_slot;
+    }
+    std::error_code ec;
+    if (slot.empty()) { // ainda nao montou nenhum: o primeiro slot que tem o save principal
+        std::vector<std::string> names;
+        for (const auto& entry : std::filesystem::directory_iterator(root, ec)) {
+            if (entry.is_directory(ec) && std::filesystem::exists(entry.path() / "GAME01", ec)) {
+                names.push_back(entry.path().filename().string());
+            }
+        }
+        std::sort(names.begin(), names.end());
+        if (!names.empty()) slot = names.front();
+    }
+    if (!SafeSlotName(slot)) {
+        if (error) *error = "nenhum save para enviar";
+        return false;
+    }
+    std::string out = kMagic;
+    for (const char* file : kFiles) {
+        std::string data;
+        if (!ReadFile(root / slot / file, &data)) {
+            if (error) *error = std::string("faltando ") + slot + "/" + file;
+            return false;
+        }
+        out += slot + "/" + file + "\n" + std::to_string(data.size()) + "\n";
+        out += data;
+    }
+    *blob = std::move(out);
+    return true;
+}
+
+bool UseHostSave(const std::string& room, const std::string& blob, std::string* error) {
+    const auto fail = [error](const std::string& text) {
+        if (error) *error = text;
+        return false;
+    };
+    // le e confere tudo ANTES de mexer em qualquer pasta
+    if (blob.compare(0, std::strlen(kMagic), kMagic) != 0) return fail("formato desconhecido");
+    size_t at = std::strlen(kMagic);
+    std::string slot;
+    std::vector<std::pair<std::string, std::string>> files; // caminho relativo ao slot, dados
+    while (at < blob.size()) {
+        const size_t name_end = blob.find('\n', at);
+        const size_t size_end = name_end == std::string::npos ? name_end : blob.find('\n', name_end + 1);
+        if (size_end == std::string::npos) return fail("save cortado");
+        const std::string name = blob.substr(at, name_end - at);
+        const unsigned long long size = std::strtoull(blob.c_str() + name_end + 1, nullptr, 10);
+        at = size_end + 1;
+        if (size > blob.size() - at) return fail("save cortado");
+        const size_t slash = name.find('/');
+        const std::string this_slot = name.substr(0, slash);
+        const std::string rel = slash == std::string::npos ? std::string() : name.substr(slash + 1);
+        if (!SafeSlotName(this_slot) || (!slot.empty() && slot != this_slot) ||
+            std::none_of(std::begin(kFiles), std::end(kFiles), [&](const char* f) { return rel == f; })) {
+            return fail("arquivo inesperado no save");
+        }
+        slot = this_slot;
+        files.emplace_back(rel, blob.substr(at, static_cast<size_t>(size)));
+        at += static_cast<size_t>(size);
+    }
+    if (files.size() != std::size(kFiles)) return fail("save incompleto");
+
+    const std::filesystem::path personal = fs::WritableRoot() / g_saves_dir_name;
+    const std::filesystem::path session = fs::WritableRoot() / "savedata_mp_session" / SafeRoomName(room);
+    std::error_code ec;
+    bool fresh = false;
+    {
+        std::lock_guard lock(g_mutex);
+        fresh = g_session_root != session;
+    }
+    if (fresh) {
+        // copia do save pessoal (DLCs, opcoes, outros slots): o savedata0 so e' LIDO aqui
+        std::filesystem::remove_all(session, ec);
+        std::filesystem::create_directories(session, ec);
+        if (ec) return fail("nao consegui criar " + session.string());
+        if (std::filesystem::is_directory(personal, ec)) {
+            std::filesystem::copy(personal, session,
+                                  std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) return fail("nao consegui copiar os saves para a sessao: " + ec.message());
+        }
+    }
+    for (const auto& [rel, data] : files) {
+        if (!WriteFile(session / slot / rel, data)) return fail("nao consegui gravar " + (session / slot / rel).string());
+    }
+    {
+        std::lock_guard lock(g_mutex);
+        g_session_root = session;
+    }
+    log::Tagged("GAME STATE", "MP: using the room owner's campaign save (slot %s) from %s; personal saves untouched",
+                slot.c_str(), session.string().c_str());
+    return true;
+}
+
+bool SessionActive() {
+    std::lock_guard lock(g_mutex);
+    return !g_session_root.empty();
+}
+
+void SetDownloadPending(bool pending) { g_download_pending = pending; }
+
+unsigned SaveWrites() { return g_save_writes; }
+
+} // namespace hle::savedata_mp

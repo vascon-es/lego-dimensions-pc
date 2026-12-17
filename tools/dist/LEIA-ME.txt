@@ -3,6 +3,8 @@ LEGO Dimensions PC - port nao oficial do LEGO Dimensions do PS4 para Windows
 
 O QUE VEM AQUI
   O port (build\lego_dimensions.exe), o launcher, as ferramentas de preparacao e um Python portatil.
+  O mod de espanhol castelhano e italiano ja vem em mods\idiomas_ps3_es_it. Ha faixas nativas para cinco pacotes do
+  Ano 2: Adventure Time, The A-Team, Ghostbusters, Harry Potter e Mission: Impossible.
   NAO vem o jogo nem as DLCs: voce precisa do SEU proprio dump do LEGO Dimensions do PS4.
 
 IDIOMA
@@ -11,9 +13,11 @@ IDIOMA
   (portugues, ingles, frances, alemao, espanhol, italiano, holandes e dinamarques); nos outros, fica
   em ingles.
   O seletor "Idioma" do launcher escolhe na mao (o launcher reabre se o idioma dos textos dele mudar).
-  Os idiomas alem de portugues e ingles leem os textos originais do jogo: um dump com traducao feita
-  por fa (text.csv trocado, so com uma coluna) fecha o jogo nesses idiomas. Nesse caso use Portugues
-  ou English.
+  O mod incluido traz vozes e textos em espanhol castelhano e italiano. Escolha "Espanol (Castellano)"
+  ou "Italiano" em Configuracoes > Jogo > Idioma; nao precisa baixar nem instalar outro mod. Outros pacotes do Ano 2
+  ainda nao tem fonte de audio em espanhol/italiano, entao algumas falas podem faltar. Nao ha substituicao por ingles
+  ou espanhol mexicano nesses caminhos. A referencia de textos incluida reconstroi colunas de idioma ausentes em um
+  text.csv traduzido por fa.
 
 O QUE VOCE PRECISA
   - Windows 10 (1803 ou mais novo) ou Windows 11, 64 bits.

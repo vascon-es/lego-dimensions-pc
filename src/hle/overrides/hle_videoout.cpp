@@ -79,6 +79,7 @@ constexpr int kHandle = 1;
 constexpr u64 kEventFlip = 0x6; // SCE_VIDEO_OUT_INTERNAL_EVENT_FLIP
 constexpr int kErrorInvalidHandle = static_cast<int>(0x8029000B);
 constexpr int kErrorInvalidValue = static_cast<int>(0x80290001);
+constexpr int kErrorInvalidAddress = static_cast<int>(0x80290002);
 constexpr int kErrorInvalidEventQueue = static_cast<int>(0x8029000C);
 
 std::atomic<bool> g_display_srgb{false}; // formato de pixel do ultimo sceVideoOutSetBufferAttribute
@@ -95,6 +96,12 @@ struct BufferAttribute {
     u64 reserved1;
 };
 static_assert(sizeof(BufferAttribute) == 0x28);
+
+struct VideoOutColorSettings {
+    float gamma;
+    u32 reserved[3];
+};
+static_assert(sizeof(VideoOutColorSettings) == 0x10);
 
 struct PendingFlip {
     int buffer_index;
@@ -325,6 +332,7 @@ enum MenuIdx {
     kMenuDepthOfField,
     kMenuSceneDistance,
     kMenuPropsDistance,
+    kMenuAnisotropy, // filtro anisotropico das texturas: padrao do jogo / 2x..16x
     kMenuDisplayMode,
     kMenuFps,
     kMenuFpsCounter,
@@ -353,6 +361,7 @@ static std::array<MenuItem, kMenuCount> g_menu_items{{
     {"DEPTH OF FIELD", {"GAME DEFAULT", "OFF"}, 0},
     {"VEGETATION DISTANCE", {"100%", "85%", "70%", "125%", "150%", "200%"}, 0},
     {"PROP DISTANCE", {"100%", "125%", "150%", "200%"}, 0},
+    {"TEXTURE FILTERING", {"GAME DEFAULT", "2X ANISOTROPIC", "4X ANISOTROPIC", "8X ANISOTROPIC", "16X ANISOTROPIC"}, 4},
     {"DISPLAY MODE", {"FULLSCREEN", "WINDOWED"}, 0},
     {"FRAME RATE (RESTART)", {"30 FPS", "60 FPS", "UNLOCKED", "UNLOCKED NO VSYNC"}, 1},
     {"FPS COUNTER (F10)", {"OFF", "ON"}, 0},
@@ -382,6 +391,8 @@ static void ApplyHdrFromMenu() {
     hdr.paper_white_nits = static_cast<float>(g_menu_items[kMenuHdrPaperWhite].selected.load());
     render::SetHdrSettings(hdr);
 }
+// Filtro anisotropico: indice do menu -> nivel (0 = o que o jogo pede). launcher.ini: filtro_anisotropico = 0 / 2 / 4 / 8 / 16
+constexpr std::array<int, 5> kAnisotropyLevels{0, 2, 4, 8, 16};
 
 static std::filesystem::path GetLauncherIniPath() {
     if (!g_launcher_ini_path.empty()) return g_launcher_ini_path;
@@ -625,6 +636,7 @@ void SetGraphicsIniRoot(const std::filesystem::path& root) {
     hdr.paper_white_nits = static_cast<float>(std::clamp<int>(GetPrivateProfileIntW(L"launcher", L"hdr_branco_papel", 200, ini.c_str()),
                                                               kHdrWhiteMin, kHdrWhiteMax));
     render::SetHdrSettings(hdr);
+    render::SetAnisotropy(static_cast<int>(GetPrivateProfileIntW(L"launcher", L"filtro_anisotropico", 16, ini.c_str())));
 }
 
 void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
@@ -734,10 +746,20 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
             std::memcpy(elf.base() + (paused ? 0x19a3c10 : 0x19a42b0), code.data(), code.size());
         }
     }
-    constexpr u64 kDofFlagsRead = 0x6dede5;
-    constexpr std::array<u8, 19> dof_code{0x49, 0x8b, 0x44, 0x24, 0x08, 0xa8, 0x08, 0x0f, 0x84, 0x90, 0x01, 0, 0,
-        0x41, 0x80, 0x7c, 0x24, 0x18, 0};
-    const bool patch_dof = matches(kDofFlagsRead, dof_code);
+    // Profundidade de campo: o bit 0x8 das flags do pos-processamento ([r12+8]) e lido em quatro pontos. O primeiro decide
+    // ProcessDepthOfField; os outros tres montam o filtro principal (mainFilter_df: mistura a cena com uma imagem borrada
+    // pela distancia). Limpar so o primeiro tirava o passe de DoF, mas o filtro principal continuava misturando o fundo com
+    // uma imagem borrada: o cenario distante ficava desfocado com a opcao desligada. Os quatro sao instrucoes de 5 bytes.
+    struct DofSite { u64 offset; std::array<u8, 5> bytes; };
+    constexpr DofSite dof_sites[]{
+        {0x6dede5, {0x49, 0x8b, 0x44, 0x24, 0x08}}, // mov rax,[r12+8]; test al,8 -> ProcessDepthOfField
+        {0x6df1dc, {0x49, 0x8b, 0x44, 0x24, 0x08}}, // mov rax,[r12+8]; (rax >> 3) & 1 -> filtro principal com DoF
+        {0x6df871, {0x49, 0x8b, 0x44, 0x24, 0x08}}, // mov rax,[r12+8]; test ax,0x5008
+        {0x6dfcda, {0x49, 0x23, 0x44, 0x24, 0x08}}, // and rax,[r12+8] (rax = 0x5008); je / cmp rax,8
+    };
+    constexpr std::array<u8, 14> dof_context{0xa8, 0x08, 0x0f, 0x84, 0x90, 0x01, 0, 0, 0x41, 0x80, 0x7c, 0x24, 0x18, 0};
+    const bool patch_dof = matches(dof_sites[0].offset + 5, dof_context) &&
+                           std::ranges::all_of(dof_sites, [&matches](const DofSite& site) { return matches(site.offset, site.bytes); });
 
     // A vegetacao usa m_farClipDistance. Objetos interativos usam o limite ao quadrado de special_draw_distance.
     struct SceneSite { u64 offset; std::array<u8, 9> bytes; size_t size = 9; };
@@ -788,19 +810,21 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
             for (size_t i = 0; patch_props && i < std::size(props_sites); ++i) {
                 make_scale_thunk(props_thunks + i * kThunkBytes, props_sites[i], &g_props_distance_squared);
             }
-            auto* dof_thunk = props_thunks + std::size(props_sites) * kThunkBytes;
+            auto* dof_thunks = props_thunks + std::size(props_sites) * kThunkBytes;
             constexpr size_t kDofLoadBytes = 5;
-            if (patch_dof) {
-                // Limpa apenas no registrador o bit que habilita ProcessDepthOfField. Assim a cadeia usa a propria
-                // rota sem desfoque e a camera continua guardando sua configuracao original.
-                std::memcpy(dof_thunk, dof_code.data(), kDofLoadBytes);
-                constexpr std::array<u8, 21> select{0x51, 0x48, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0,
-                    0x80, 0x39, 0x00, 0x74, 0x04, 0x48, 0x83, 0xe0, 0xf7, 0x59};
-                auto* extra = dof_thunk + kDofLoadBytes;
+            for (size_t i = 0; patch_dof && i < std::size(dof_sites); ++i) {
+                // Limpa apenas no registrador o bit 0x8 (DoF). Assim a cadeia usa a propria rota sem desfoque e a camera
+                // continua guardando sua configuracao original. O "test rax,rax" final refaz as flags da CPU: no quarto
+                // ponto (and rax,[r12+8]) o "je" seguinte depende delas.
+                auto* thunk = dof_thunks + i * kThunkBytes;
+                std::memcpy(thunk, dof_sites[i].bytes.data(), kDofLoadBytes);
+                constexpr std::array<u8, 24> select{0x51, 0x48, 0xb9, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0x80, 0x39, 0x00, 0x74, 0x04, 0x48, 0x83, 0xe0, 0xf7, 0x59, 0x48, 0x85, 0xc0};
+                auto* extra = thunk + kDofLoadBytes;
                 std::memcpy(extra, select.data(), select.size());
                 const auto disabled = reinterpret_cast<u64>(&g_disable_dof);
                 std::memcpy(extra + 3, &disabled, sizeof(disabled));
-                write_jump(extra + select.size(), elf.base() + kDofFlagsRead + kDofLoadBytes);
+                write_jump(extra + select.size(), elf.base() + dof_sites[i].offset + kDofLoadBytes);
             }
             DWORD old = 0;
             if (VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old)) {
@@ -816,10 +840,10 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf) {
                 for (size_t i = 0; patch_props && i < std::size(props_sites); ++i) {
                     install_jump(props_sites[i].offset, props_sites[i].size, props_thunks + i * kThunkBytes);
                 }
-                if (patch_dof) {
-                    install_jump(kDofFlagsRead, kDofLoadBytes, dof_thunk);
-                    g_dof_supported = true;
+                for (size_t i = 0; patch_dof && i < std::size(dof_sites); ++i) {
+                    install_jump(dof_sites[i].offset, kDofLoadBytes, dof_thunks + i * kThunkBytes);
                 }
+                g_dof_supported = patch_dof;
                 g_scene_distance_supported = patch_distance;
                 g_props_distance_supported = patch_props;
             } else {
@@ -935,6 +959,12 @@ static void ApplyAndSaveVideoSettings() {
         const int index = g_menu_items[kMenuPropsDistance].selected;
         g_props_distance_squared = kPropDistanceSquared[index];
         WriteLauncherIni(L"distancia_objetos", std::to_wstring(index).c_str());
+    }
+    {
+        const int level = kAnisotropyLevels[std::clamp(g_menu_items[kMenuAnisotropy].selected.load(), 0,
+                                                       static_cast<int>(kAnisotropyLevels.size()) - 1)];
+        render::SetAnisotropy(level);
+        WriteLauncherIni(L"filtro_anisotropico", std::to_wstring(level).c_str());
     }
     for (const auto& [menu, slider] : {std::pair{kMenuGamma, kImgGamma}, std::pair{kMenuSharpness, kImgSharpness}}) {
         const int value = g_menu_items[menu].selected;
@@ -1057,6 +1087,9 @@ static void InitMenuDefaults() {
         g_menu_items[kMenuDepthOfField].options = {"PADRAO DO JOGO", "DESLIGADA"};
         g_menu_items[kMenuSceneDistance].label = "DISTANCIA DA VEGETACAO";
         g_menu_items[kMenuPropsDistance].label = "DISTANCIA DOS OBJETOS";
+        g_menu_items[kMenuAnisotropy].label = "FILTRO DE TEXTURAS";
+        g_menu_items[kMenuAnisotropy].options = {"PADRAO DO JOGO", "ANISOTROPICO 2X", "ANISOTROPICO 4X", "ANISOTROPICO 8X",
+                                                 "ANISOTROPICO 16X"};
         g_menu_items[kMenuDisplayMode].label = "MODO DE TELA";
         g_menu_items[kMenuDisplayMode].options = {"TELA CHEIA", "JANELA"};
         g_menu_items[kMenuFps].label = "TAXA DE QUADROS";
@@ -1172,6 +1205,8 @@ static void InitMenuDefaults() {
     g_menu_items[kMenuSceneDistance].selected = dist == kSceneDistances.end() ? 0 : static_cast<int>(dist - kSceneDistances.begin());
     const auto prop = std::ranges::find(kPropDistanceSquared, g_props_distance_squared.load());
     g_menu_items[kMenuPropsDistance].selected = prop == kPropDistanceSquared.end() ? 0 : static_cast<int>(prop - kPropDistanceSquared.begin());
+    const auto aniso = std::ranges::find(kAnisotropyLevels, render::GetAnisotropy());
+    g_menu_items[kMenuAnisotropy].selected = aniso == kAnisotropyLevels.end() ? 4 : static_cast<int>(aniso - kAnisotropyLevels.begin());
     g_menu_items[kMenuGamma].selected = g_img_vals[kImgGamma - kImgBrightness];
     g_menu_items[kMenuSharpness].selected = g_img_vals[kImgSharpness - kImgBrightness];
     const render::HdrSettings hdr = render::GetHdrSettings();
@@ -1341,11 +1376,14 @@ enum MpOption {
     kMpOptLeave = -6,
     kMpOptChat = -7,
     kMpOptPlayerMode = -8,
+    kMpOptHostSave = -9, // 4.5.4: usar o save da campanha do dono
     kMpLeftBase = -100,
 };
 
 bool MpIsOption(int id) { return id <= 0 && id > kMpLeftBase; }
-bool MpIsToggle(int id) { return id == kMpOptLock || id == kMpOptFollow || id == kMpOptP2P || id == kMpOptPlayerMode; }
+bool MpIsToggle(int id) {
+    return id == kMpOptLock || id == kMpOptFollow || id == kMpOptP2P || id == kMpOptPlayerMode || id == kMpOptHostSave;
+}
 
 
 void MpLoadOptions() { // 4.1.1 / Fase 82 / 4.4.23: opcoes guardadas no launcher.ini
@@ -1355,6 +1393,7 @@ void MpLoadOptions() { // 4.1.1 / Fase 82 / 4.4.23: opcoes guardadas no launcher
     const std::filesystem::path ini = GetLauncherIniPath();
     if (!ini.empty()) {
         runtime::multiplayer::SetFollowOwner(GetPrivateProfileIntW(L"launcher", L"mp_seguir", 1, ini.wstring().c_str()) != 0);
+        runtime::multiplayer::SetUseHostSave(GetPrivateProfileIntW(L"launcher", L"mp_save_dono", 1, ini.wstring().c_str()) != 0);
         runtime::mp_net::SetP2P(GetPrivateProfileIntW(L"launcher", L"mp_p2p", 1, ini.wstring().c_str()) != 0);
         if (!std::getenv("LD_MP_PLAYERMODE")) {
             runtime::multiplayer::SetPlayerMode(GetPrivateProfileIntW(L"launcher", L"mp_playermode", 1, ini.wstring().c_str()) != 0);
@@ -1388,6 +1427,7 @@ std::vector<MpRow> MpRows() {
     }
     rows.push_back({kMpOptP2P, pt ? "CONEXAO DIRETA (P2P)" : "DIRECT CONNECTION (P2P)", false});
     rows.push_back({kMpOptFollow, pt ? "SEGUIR O DONO (CAMPANHA JUNTO)" : "FOLLOW THE OWNER (CAMPAIGN)", false});
+    rows.push_back({kMpOptHostSave, pt ? "USAR SAVE DA CAMPANHA DO DONO" : "USE THE OWNER'S CAMPAIGN SAVE", false});
     rows.push_back({kMpOptPlayerMode, pt ? "CONTROLE DE JOGADOR (PLAYERMODE)" : "PLAYER CONTROL (PLAYERMODE)", false});
     if (online && MpIsOwner()) rows.push_back({kMpOptLock, pt ? "TRANCAR A REDE" : "LOCK THE NETWORK", false});
     rows.push_back({kMpOptCreate, pt ? "CRIAR REDE NOVA" : "CREATE A NEW NETWORK", false});
@@ -1403,6 +1443,12 @@ void MpToggleFollow() {
     const bool next = !runtime::multiplayer::FollowOwnerEnabled();
     runtime::multiplayer::SetFollowOwner(next);
     WriteLauncherIni(L"mp_seguir", next ? L"1" : L"0");
+}
+
+void MpToggleHostSave() { // 4.5.4
+    const bool next = !runtime::multiplayer::UseHostSaveEnabled();
+    runtime::multiplayer::SetUseHostSave(next);
+    WriteLauncherIni(L"mp_save_dono", next ? L"1" : L"0");
 }
 
 void MpTogglePlayerMode() { // 4.4.23
@@ -1504,6 +1550,9 @@ void MpActivate(bool kick = false) {
     case kMpOptPlayerMode:
         MpTogglePlayerMode();
         return;
+    case kMpOptHostSave:
+        MpToggleHostSave();
+        return;
     case kMpOptP2P:
         MpToggleP2P();
         return;
@@ -1581,6 +1630,7 @@ std::string MpRefusedText() {
 // ---- Dialogo Win32 de configuracao / entrada de sala (F3) ----
 static HWND s_mp_dialog = nullptr;
 static HWND s_mp_edits[4] = {}; // servidor, sala, nome, senha
+static bool s_mp_dialog_new = false; // 4.5.4: a janela aberta e "criar rede nova"
 static HBRUSH s_mp_bg_brush = nullptr;
 static HBRUSH s_mp_field_brush = nullptr;
 static HFONT s_mp_font = nullptr;
@@ -1778,6 +1828,7 @@ static LRESULT CALLBACK InGameMpProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
             const std::string s_name = Narrow(name);
             const std::string s_pass = Narrow(pass);
 
+            runtime::multiplayer::SetRoomCreator(s_mp_dialog_new); // 4.5.4: quem criou a sala nunca troca de save
             if (!runtime::multiplayer::Connect(s_server, s_room, s_name, s_pass)) {
                 // 4.4.5: nao fecha a janela em silencio: mostra o motivo (antes o F4 so dizia "fora da rede")
                 bool bad = false;
@@ -1826,6 +1877,7 @@ static LRESULT CALLBACK InGameMpProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) 
 } // namespace
 
 void OpenMpRoomDialog(bool new_network) {
+    s_mp_dialog_new = new_network;
     if (s_mp_dialog && IsWindow(s_mp_dialog)) {
         SetForegroundWindow(s_mp_dialog);
         return;
@@ -3100,16 +3152,30 @@ HLE_IMPL(int, sceVideoOutSetWindowModeMargins, int handle, int top, int bottom) 
 }
 HLE_OVERRIDE(sceVideoOutSetWindowModeMargins);
 
-// Ajustes de cor/gama da saida de video: aceitos e ignorados.
+// Ajustes de gama da saida de video usados pelo jogo.
 HLE_IMPL(int, sceVideoOutColorSettingsSetGamma_, void* settings, float gamma) {
     HLE_TRACE("gama=%g", static_cast<double>(gamma));
+    if (!settings) {
+        return kErrorInvalidAddress;
+    }
+    if (!std::isfinite(gamma) || gamma < 0.1f || gamma > 2.0f) {
+        return kErrorInvalidValue;
+    }
+    static_cast<VideoOutColorSettings*>(settings)->gamma = gamma;
     return err::OK;
 }
 HLE_OVERRIDE(sceVideoOutColorSettingsSetGamma_);
 
 HLE_IMPL(int, sceVideoOutAdjustColor_, int handle, const void* settings) {
     HLE_TRACE("handle=%d", handle);
-    return handle == kHandle ? err::OK : kErrorInvalidHandle;
+    if (handle != kHandle) {
+        return kErrorInvalidHandle;
+    }
+    if (!settings) {
+        return kErrorInvalidAddress;
+    }
+    render::SetVideoOutGamma(static_cast<const VideoOutColorSettings*>(settings)->gamma);
+    return err::OK;
 }
 HLE_OVERRIDE(sceVideoOutAdjustColor_);
 
@@ -4184,13 +4250,13 @@ bool DrawNativeGraphicsPage(OverlayCanvas& canvas) {
                         aa[std::clamp(renderer.ActiveAntiAliasing(), 0, 5)];
     text(status, cx, cy - 287 * scale, 29 * scale, selected, 1);
     const char* const labels_pt[] = {"Resolução base", "Resolução alvo", "Escala interna", "Upscaler", "Antisserrilhado",
-        "Profundidade de campo", "Distância da vegetação", "Distância dos objetos", "Modo de tela", "Taxa de quadros", "Contador de FPS", "Gama", "Nitidez",
-        "HDR", "HDR: brilho máximo", "HDR: branco do papel"};
+        "Profundidade de campo", "Distância da vegetação", "Distância dos objetos", "Filtro de texturas", "Modo de tela", "Taxa de quadros",
+        "Contador de FPS", "Gama", "Nitidez", "HDR", "HDR: brilho máximo", "HDR: branco do papel"};
     const char* const labels_en[] = {"Base resolution", "Target resolution", "Render scale", "Upscaler", "Anti-aliasing",
-        "Depth of field", "Vegetation distance", "Prop distance", "Display mode", "Frame rate", "FPS counter", "Gamma", "Sharpness",
-        "HDR", "HDR peak brightness", "HDR paper white"};
+        "Depth of field", "Vegetation distance", "Prop distance", "Texture filtering", "Display mode", "Frame rate", "FPS counter", "Gamma",
+        "Sharpness", "HDR", "HDR peak brightness", "HDR paper white"};
     static_assert(std::size(labels_pt) == kMenuGraphicsLast + 1 && std::size(labels_en) == kMenuGraphicsLast + 1);
-    // as linhas dividem o espaco entre o status e o rodape (eram 13 linhas de 42; com o HDR, 16)
+    // as linhas dividem o espaco entre o status e o rodape (eram 13 linhas de 42; com o filtro de texturas e o HDR, 17)
     const float row = std::min(42.0f, 535.0f / (kMenuGraphicsLast + 1)) * scale;
     const float row_text = row * (39.0f / 42.0f);
     float y = cy - 241.0f * scale;
@@ -4909,6 +4975,8 @@ void QueueStatsOverlay() {
                 value = runtime::multiplayer::FollowOwnerEnabled() ? (pt ? "< SIM >" : "< ON >") : (pt ? "< NAO >" : "< OFF >");
             } else if (r.id == kMpOptPlayerMode) {
                 value = runtime::multiplayer::PlayerModeEnabled() ? (pt ? "< SIM >" : "< ON >") : (pt ? "< NAO >" : "< OFF >");
+            } else if (r.id == kMpOptHostSave) {
+                value = runtime::multiplayer::UseHostSaveEnabled() ? (pt ? "< SIM >" : "< ON >") : (pt ? "< NAO >" : "< OFF >");
             } else if (r.id == kMpOptP2P) {
                 value = net.p2p_on ? (pt ? "< SIM >" : "< ON >") : (pt ? "< NAO >" : "< OFF >");
             } else if (r.id == kMpOptLeave && g_mp_leave_armed && now - g_mp_leave_time < std::chrono::seconds(4)) {

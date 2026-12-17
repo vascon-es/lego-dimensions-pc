@@ -1264,6 +1264,7 @@ int main(int argc, char** argv) {
         hle::videoout::LoadImageSettingsFromIni();
         // 4.1.1: campanha junto (seguir a fase do dono da sala); muda no F4
         runtime::multiplayer::SetFollowOwner(GetPrivateProfileIntW(L"launcher", L"mp_seguir", 1, (root / "launcher.ini").wstring().c_str()) != 0);
+        runtime::multiplayer::SetUseHostSave(GetPrivateProfileIntW(L"launcher", L"mp_save_dono", 1, (root / "launcher.ini").wstring().c_str()) != 0); // 4.5.4
         runtime::mp_net::SetP2P(GetPrivateProfileIntW(L"launcher", L"mp_p2p", 1, (root / "launcher.ini").wstring().c_str()) != 0); // Fase 82
     }
     std::filesystem::path elf_path = root / "assets" / "decrypted_elfs" / "eboot.bin.elf";
@@ -1386,6 +1387,8 @@ int main(int argc, char** argv) {
             const bool peak = !std::strcmp(argv[i], "--hdr-peak");
             (peak ? hdr.peak_nits : hdr.paper_white_nits) = static_cast<float>(std::atof(argv[++i]));
             render::SetHdrSettings(hdr);
+        } else if (!std::strcmp(argv[i], "--anisotropy") && i + 1 < argc) { // filtro anisotropico: 0 (o do jogo) | 2 | 4 | 8 | 16
+            render::SetAnisotropy(std::atoi(argv[++i]));
         } else if (!std::strcmp(argv[i], "--aa") && i + 1 < argc) { // 1.9.1: taa | off | fsraa3 | fsraa4 | xessaa
             const char* aa = argv[++i];
             render::SetAntiAliasing(!std::strcmp(aa, "taa") ? 1 : !std::strcmp(aa, "spatial") ? 2 : 0);

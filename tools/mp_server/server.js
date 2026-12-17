@@ -4,6 +4,7 @@
 //   cliente -> servidor: j|sala|nome|versao|senha   s|estado   k (mantem viva)   t|hora (ping)   q (saindo)
 //                        L|1 ou L|0 (dono: tranca/destranca)   x|id (dono: expulsa)
 //   servidor -> cliente: w|id   p|id|nome   l|id   s|id|estado   o|id (dono)   L|0/1 (trancada)   e|codigo|texto
+//                        T|chave (4.5.4: chave do /save)   V|tamanho (4.5.4: o dono enviou um save novo)
 // Salas: ninguem lista as salas; entra quem sabe o codigo (e a senha, se quem criou pos uma). O primeiro a entrar e o
 // dono; se ele sair, o mais antigo vira dono. Expulso nao volta para a mesma sala (pelo IP) enquanto ela existir.
 // Contra quem tenta adivinhar codigos/senhas: limite de entradas e de erros por IP.
@@ -123,6 +124,10 @@ function join(client, text) {
   client.id = room.next++;
   client.name = clean(name, 24) || 'Jogador';
   send(client, 'w|' + client.id);
+  // 4.5.4: chave so desta conexao para o /save (o dono envia o save da campanha, quem esta na sala baixa).
+  // Versoes antigas ignoram a mensagem "T".
+  client.token = crypto.randomBytes(16).toString('hex');
+  send(client, 'T|' + client.token);
   for (const other of room.clients.values()) send(client, 'p|' + other.id + '|' + other.name);
   room.clients.set(client.id, client);
   broadcast(room, client, 'p|' + client.id + '|' + client.name);
@@ -152,7 +157,7 @@ function onMessage(client, text) {
     return;
   }
   if (kind === 's') {
-    if (text.length > 600) return;
+    if (text.length > 2048) return; // 4.5.4: era 600 (fase de caminho longo + party + veiculos passava e sumia sem aviso)
     broadcast(room, client, 's|' + client.id + '|' + text.slice(2));
   } else if (kind === 'L' && room.owner === client.id) {
     room.locked = text[2] === '1';
@@ -203,7 +208,46 @@ function clientIp(req) {
   return fwd || req.socket.remoteAddress || '?';
 }
 
+// 4.5.4: save da campanha do dono da sala. POST /save?room=SALA&t=CHAVE (so o dono; ate 2 MB) guarda na memoria
+// enquanto a sala existir; GET /save?room=SALA&t=CHAVE devolve para qualquer um que esteja na sala. Sem disco.
+const MAX_SAVE = 2 * 1024 * 1024;
+function memberOf(url) {
+  const room = rooms.get(String(url.searchParams.get('room') || '').trim().toUpperCase());
+  const token = String(url.searchParams.get('t') || '');
+  if (!room || token.length !== 32) return null;
+  for (const c of room.clients.values()) if (c.token === token) return { room, client: c };
+  return null;
+}
+
+function handleSave(req, res, url) {
+  const who = memberOf(url);
+  if (!who) { res.writeHead(403); res.end('sala ou chave invalida'); return; }
+  if (req.method === 'GET') {
+    if (!who.room.save) { res.writeHead(404); res.end('o dono ainda nao enviou o save'); return; }
+    res.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': who.room.save.length });
+    res.end(who.room.save);
+    return;
+  }
+  if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
+  if (who.room.owner !== who.client.id) { res.writeHead(403); res.end('so o dono da sala envia o save'); return; }
+  const parts = [];
+  let size = 0;
+  req.on('data', (chunk) => {
+    size += chunk.length;
+    if (size > MAX_SAVE) { res.writeHead(413); res.end('save grande demais'); req.destroy(); return; }
+    parts.push(chunk);
+  });
+  req.on('end', () => {
+    if (size > MAX_SAVE || res.writableEnded) return;
+    who.room.save = Buffer.concat(parts);
+    res.writeHead(200); res.end('ok');
+    for (const c of who.room.clients.values()) if (c !== who.client) send(c, 'V|' + who.room.save.length); // save novo
+  });
+}
+
 const server = http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://local');
+  if (url.pathname === '/save') { handleSave(req, res, url); return; }
   let players = 0;
   for (const r of rooms.values()) players += r.clients.size;
   res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' });
