@@ -19,9 +19,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -40,6 +43,12 @@ namespace {
 
 std::atomic<bool> g_started{false};
 std::atomic<u64> g_requests{0};
+std::atomic<int> g_active_clients{0};
+constexpr int kMaxConcurrentClients = 16;
+
+// Serializa mutacoes de estado (LOAD/REMOVE/MOVE/SWAP/SELECT) entre clientes concorrentes
+// sem bloquear consultas somente-leitura (GET_LED / kSnapshot).
+std::mutex g_mutate_mutex;
 
 bool RecvAll(SOCKET s, void* buffer, int length) {
     char* p = static_cast<char*>(buffer);
@@ -85,6 +94,52 @@ void Announce(const std::vector<toypad::Packet>& packets) {
     }
 }
 
+// Fila FIFO assincrona para injetar pacotes USB no jogo com o intervalo fisico de 500 ms
+// sem travar o socket TCP nem a consulta de LEDs / UI do LegoToypad.
+struct AnnounceItem {
+    std::vector<toypad::Packet> before_delay;
+    std::vector<toypad::Packet> after_delay;
+    bool wait_pickup = false;
+};
+
+std::mutex g_announce_mutex;
+std::condition_variable g_announce_cv;
+std::deque<AnnounceItem> g_announce_queue;
+
+void EnqueueAnnounce(std::vector<toypad::Packet> before_delay,
+                     std::vector<toypad::Packet> after_delay = {},
+                     bool wait_pickup = false) {
+    if (before_delay.empty() && after_delay.empty()) {
+        return;
+    }
+    {
+        std::lock_guard lock(g_announce_mutex);
+        g_announce_queue.push_back(AnnounceItem{std::move(before_delay), std::move(after_delay), wait_pickup});
+    }
+    g_announce_cv.notify_one();
+}
+
+void AnnounceThread() {
+    for (;;) {
+        AnnounceItem item;
+        {
+            std::unique_lock lock(g_announce_mutex);
+            g_announce_cv.wait(lock, [] { return !g_announce_queue.empty(); });
+            item = std::move(g_announce_queue.front());
+            g_announce_queue.pop_front();
+        }
+        if (!item.before_delay.empty()) {
+            Announce(item.before_delay);
+        }
+        if (item.wait_pickup) {
+            std::this_thread::sleep_for(kPickupDelay);
+        }
+        if (!item.after_delay.empty()) {
+            Announce(item.after_delay);
+        }
+    }
+}
+
 // Um comando; false = a conexao acabou (ou veio algo depois do qual nao da para achar o proximo cabecalho).
 bool HandleCommand(SOCKET s) {
     u8 header[5];
@@ -111,16 +166,25 @@ bool HandleCommand(SOCKET s) {
         if (!RecvAll(s, bytes, sizeof(bytes))) return false;
         const u32 id = toypad_catalog::ReadId(bytes);
         if (id > 65535) return false;
-        const auto before = toypad::Slots()[index];
-        if (before.id == id && (id == 0 || before.pad == pad)) return true;
-        if (const auto removed = toypad::RemoveIndex(index)) {
-            Announce({*removed});
-            if (id) std::this_thread::sleep_for(kPickupDelay);
+        std::vector<toypad::Packet> before_delay, after_delay;
+        bool wait_pickup = false;
+        {
+            std::lock_guard lock(g_mutate_mutex);
+            const auto before = toypad::Slots()[index];
+            if (before.id == id && (id == 0 || before.pad == pad)) return true;
+            if (const auto removed = toypad::RemoveIndex(index)) {
+                before_delay.push_back(*removed);
+                wait_pickup = (id != 0);
+            }
+            if (id) {
+                const toypad::Uid uid{4, 0x4c, 0x50, index, static_cast<u8>(id), static_cast<u8>(id >> 8), 0x80};
+                if (const auto added = toypad::LoadTag(pad, index, toypad::BuildTag(uid, id), {})) {
+                    if (wait_pickup) after_delay.push_back(*added);
+                    else before_delay.push_back(*added);
+                }
+            }
         }
-        if (id) {
-            const toypad::Uid uid{4, 0x4c, 0x50, index, static_cast<u8>(id), static_cast<u8>(id >> 8), 0x80};
-            if (const auto added = toypad::LoadTag(pad, index, toypad::BuildTag(uid, id), {})) Announce({*added});
-        }
+        EnqueueAnnounce(std::move(before_delay), std::move(after_delay), wait_pickup);
         break;
     }
     case 1: { // LOAD
@@ -143,27 +207,35 @@ bool HandleCommand(SOCKET s) {
                 from_file = true;
             }
         }
-        std::vector<toypad::Packet> events;
-        if (const auto removed = toypad::RemoveIndex(index)) { // a posicao estava ocupada: sai antes, com intervalo
-            Announce({*removed});
-            std::this_thread::sleep_for(kPickupDelay);
-        }
+        std::vector<toypad::Packet> before_delay, after_delay;
+        bool wait_pickup = false;
         u32 id = 0;
-        if (const auto added = toypad::LoadTag(pad, index, tag, from_file ? path : std::string(), &id)) {
-            events.push_back(*added);
+        {
+            std::lock_guard lock(g_mutate_mutex);
+            if (const auto removed = toypad::RemoveIndex(index)) { // a posicao estava ocupada: sai antes, com intervalo
+                before_delay.push_back(*removed);
+                wait_pickup = true;
+            }
+            if (const auto added = toypad::LoadTag(pad, index, tag, from_file ? path : std::string(), &id)) {
+                if (wait_pickup) after_delay.push_back(*added);
+                else before_delay.push_back(*added);
+            }
         }
         std::printf("[TOYPAD-APP] LOAD pad %u index %u: id %u, uid %02x %02x %02x %02x %02x %02x %02x%s%s\n", pad, index, id, tag[0], tag[1],
                     tag[2], tag[4], tag[5], tag[6], tag[7], from_file ? ", file " : "", from_file ? path.c_str() : "");
-        Announce(events);
+        EnqueueAnnounce(std::move(before_delay), std::move(after_delay), wait_pickup);
         break;
     }
     case 2: { // REMOVE
         std::vector<toypad::Packet> events;
-        if (const auto removed = toypad::RemoveIndex(index)) {
-            events.push_back(*removed);
+        {
+            std::lock_guard lock(g_mutate_mutex);
+            if (const auto removed = toypad::RemoveIndex(index)) {
+                events.push_back(*removed);
+            }
         }
         std::printf("[TOYPAD-APP] REMOVE pad %u index %u%s\n", pad, index, events.empty() ? " (already empty)" : "");
-        Announce(events);
+        EnqueueAnnounce(std::move(events));
         break;
     }
     case toypad_catalog::kMove:
@@ -173,14 +245,19 @@ bool HandleCommand(SOCKET s) {
             std::printf("[TOYPAD-APP] MOVE refused: source pad %u index %u\n", old_pad, old_index);
             return true;
         }
-        auto events = toypad::MoveIndex(pad, index, old_index, cmd == toypad_catalog::kSwap);
-        std::printf("[TOYPAD-APP] MOVE %u/%u -> %u/%u%s\n", old_pad, old_index, pad, index, events.empty() ? " (empty source)" : "");
+        std::vector<toypad::Packet> events;
+        {
+            std::lock_guard lock(g_mutate_mutex);
+            events = toypad::MoveIndex(pad, index, old_index, cmd == toypad_catalog::kSwap);
+        }
+        std::printf("[TOYPAD-APP] %s %u/%u -> %u/%u%s\n", cmd == toypad_catalog::kSwap ? "SWAP" : "MOVE",
+                    old_pad, old_index, pad, index, events.empty() ? " (empty source)" : "");
         const auto placed = std::find_if(events.begin(), events.end(), [](const auto& packet) { return packet[5] == 0; });
         if (placed != events.begin()) {
-            Announce({events.begin(), placed});
-            std::this_thread::sleep_for(kPickupDelay);
+            EnqueueAnnounce({events.begin(), placed}, {placed, events.end()}, placed != events.end());
+        } else {
+            EnqueueAnnounce({placed, events.end()});
         }
-        Announce({placed, events.end()});
         break;
     }
     default:
@@ -190,11 +267,14 @@ bool HandleCommand(SOCKET s) {
     return true;
 }
 
-// Fase 60: varios comandos na mesma conexao, atendidos em ordem (como no listener do Cemu); o app
-// LegoToypad abre uma conexao por acao e por consulta de LEDs, o que tambem funciona.
+// Fase 60+: varios comandos na mesma conexao (keep-alive) e clientes concorrentes
+// (ex.: polling de LED + comandos da UI / Sneak Peek + web remote sem bloqueio mutuo).
 void HandleClient(SOCKET s) {
     while (HandleCommand(s)) {
     }
+    shutdown(s, SD_SEND);
+    closesocket(s);
+    g_active_clients.fetch_sub(1, std::memory_order_relaxed);
 }
 
 void ListenerThread(int port) {
@@ -209,7 +289,7 @@ void ListenerThread(int port) {
     address.sin_port = htons(static_cast<u_short>(port));
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK); // so a propria maquina
     if (listener == INVALID_SOCKET || bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
-        listen(listener, 4) != 0) {
+        listen(listener, 16) != 0) {
         std::printf("[TOYPAD-APP] could not listen on 127.0.0.1:%d (error %d). Port in use? (ShadToypadBridge uses "
                     "same)\n",
                     port, WSAGetLastError());
@@ -218,17 +298,22 @@ void ListenerThread(int port) {
         }
         return;
     }
-    std::printf("[TOYPAD-APP] LegoToypad listener active on 127.0.0.1:%d\n", port);
+    std::thread(AnnounceThread).detach();
+    std::printf("[TOYPAD-APP] LegoToypad listener active on 127.0.0.1:%d (concurrent + async pickup queue)\n", port);
     for (;;) {
         const SOCKET client = accept(listener, nullptr, nullptr);
         if (client == INVALID_SOCKET) {
             break;
         }
-        DWORD timeout_ms = 3000;
+        BOOL nodelay = TRUE;
+        setsockopt(client, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+        DWORD timeout_ms = 15000;
         setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
-        HandleClient(client);
-        shutdown(client, SD_SEND);
-        closesocket(client);
+        if (g_active_clients.fetch_add(1, std::memory_order_relaxed) < kMaxConcurrentClients) {
+            std::thread(HandleClient, client).detach();
+        } else {
+            HandleClient(client);
+        }
     }
 }
 
