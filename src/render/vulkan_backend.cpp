@@ -3210,7 +3210,7 @@ State::RenderTarget* GetTarget(const GameDraw::Target& wanted, bool depth) {
     }
     State::RenderTarget* stored = &(g.targets[key] = target);
     g.target_by_address[wanted.address] = stored;
-    g.target_addr_cache[(wanted.address >> 8) & 31] = {g.target_cache_gen, wanted.address, stored};
+    g.target_addr_cache[(wanted.address >> 8) & 127] = {g.target_cache_gen, wanted.address, stored};
     return stored;
 }
 
@@ -8535,8 +8535,9 @@ bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
         g.static_reset.store(false, std::memory_order_release);
         ++g.static_generation;
     }
-    const bool dirty_samplers = g.samplers_dirty.exchange(false, std::memory_order_acq_rel);
-    const bool dirty_render = g.render_config_dirty.exchange(false, std::memory_order_acq_rel);
+    const bool can_reset = g.queue_game.empty();
+    const bool dirty_samplers = can_reset && g.samplers_dirty.exchange(false, std::memory_order_acq_rel);
+    const bool dirty_render = can_reset && g.render_config_dirty.exchange(false, std::memory_order_acq_rel);
     if (dirty_samplers || dirty_render) {
         QueueWaitIdle();
         if (dirty_samplers) {
