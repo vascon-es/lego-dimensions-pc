@@ -6731,6 +6731,12 @@ struct UiSepState {
     u32 last_src_w = 0, last_src_h = 0, last_out_w = 0, last_out_h = 0;
 } g_ui_sep;
 
+struct RetiredUiSepTarget {
+    State::RenderTarget rt;
+    u64 serial = 0;
+};
+std::vector<RetiredUiSepTarget> g_retired_ui_sep;
+
 void DestroyUiSepTarget(State::RenderTarget& rt) {
     if (!g.device) return;
     if (rt.copy_view) vk.vkDestroyImageView(g.device, rt.copy_view, nullptr);
@@ -6744,7 +6750,20 @@ void DestroyUiSepTarget(State::RenderTarget& rt) {
     rt = State::RenderTarget{};
 }
 
+// Defer destruction of active UI-SEP images until in-flight command buffers finish (safe across 2 frames in flight
+// and mid-frame depth-format changes without calling QueueWaitIdle() mid-recording).
+void RetireUiSepTarget(State::RenderTarget& rt) {
+    if (rt.image || rt.view || rt.memory || rt.copy_image || rt.copy_view || rt.copy_memory) {
+        g_retired_ui_sep.push_back({rt, g.frame_serial});
+        rt = State::RenderTarget{};
+    }
+}
+
 void DestroyUiSepResources() {
+    for (RetiredUiSepTarget& r : g_retired_ui_sep) {
+        DestroyUiSepTarget(r.rt);
+    }
+    g_retired_ui_sep.clear();
     DestroyUiSepTarget(g_ui_sep.canvas[0]);
     DestroyUiSepTarget(g_ui_sep.canvas[1]);
     DestroyUiSepTarget(g_ui_sep.depth);
@@ -6763,8 +6782,8 @@ bool EnsureUiSepCanvas(u32 w, u32 h, u32 game_w, u32 game_h) {
         g_ui_sep.canvas[0].game_height = g_ui_sep.canvas[1].game_height = game_h;
         return true;
     }
-    DestroyUiSepTarget(g_ui_sep.canvas[0]);
-    DestroyUiSepTarget(g_ui_sep.canvas[1]);
+    RetireUiSepTarget(g_ui_sep.canvas[0]);
+    RetireUiSepTarget(g_ui_sep.canvas[1]);
     if (!g_ui_sep.present_set) {
         VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
         VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -6834,7 +6853,7 @@ bool EnsureUiSepDepth(u32 w, u32 h, VkFormat fmt, u32 game_w, u32 game_h) {
         g_ui_sep.depth.game_height = game_h;
         return true;
     }
-    DestroyUiSepTarget(g_ui_sep.depth);
+    RetireUiSepTarget(g_ui_sep.depth);
     State::RenderTarget& rt = g_ui_sep.depth;
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
@@ -7767,6 +7786,17 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         }
         g_retired_pipelines.resize(kept);
     }
+    if (!g_retired_ui_sep.empty()) {
+        size_t kept = 0;
+        for (RetiredUiSepTarget& r : g_retired_ui_sep) {
+            if (g.frame_serial - r.serial >= 3) {
+                DestroyUiSepTarget(r.rt);
+            } else {
+                g_retired_ui_sep[kept++] = r;
+            }
+        }
+        g_retired_ui_sep.resize(kept);
+    }
     static const u32 marker_check = std::getenv("LD_GPU_MARKER_CHECK") ? std::atoi(std::getenv("LD_GPU_MARKER_CHECK")) : 0;
     if (marker_check && g.frame_serial == marker_check && g.markers.mapped) { // Fase 54: so para conferir os marcadores
         u32 started = 0, finished = 0;
@@ -7923,6 +7953,8 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     // or sample the 3D scene depth buffer before the HUD depth-only clear), and picks the first real screen-LDR
     // UI draw strictly after the last 3D draw.
     u32 ui_sep_trigger_idx = 0;
+    float ui_sep_hud_clear_depth = 1.0f;
+    u32 ui_sep_hud_clear_stencil = 0;
     if (want_ui_sep) {
         u32 tm_idx = 0, tm_w = 0, tm_h = 0;
         for (u32 idx = 0; idx < g.queue_game.size(); ++idx) {
@@ -7949,6 +7981,8 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
                 if (!d.pipeline || d.pending_images) continue;
                 // Depth-only HUD clear: everything strictly after this is HUD.
                 if (d.color_count == 0 && d.clear_depth && d.depth && d.depth->width >= 640 && d.depth->height >= 360) {
+                    ui_sep_hud_clear_depth = d.clear_depth_value;
+                    if (d.clear_stencil) ui_sep_hud_clear_stencil = d.clear_stencil_value;
                     break;
                 }
                 bool is_3d = (d.depth && d.fixed.depth_write && !d.clear_depth) || (d.world_camera && !d.clear_depth);
@@ -8048,8 +8082,8 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
                 } else if (TaaPass(out, &tmp_view, &tmp_set)) {
                     src_img = g_taa.images[g_taa.current];
                     src_layout = g_taa.layouts[g_taa.current];
-                    src_out_w = out->width;
-                    src_out_h = out->height;
+                    src_out_w = (up_w > out->width || up_h > out->height) ? up_w : out->width;
+                    src_out_h = (up_w > out->width || up_h > out->height) ? up_h : out->height;
                     ui_sep.taa = true;
                 } else if (g_upscaler.load(std::memory_order_relaxed) && (up_w > out->width || up_h > out->height) &&
                            FsrEasuPass(out->raw_view ? out->raw_view : out->view, out->width, out->height, up_w, up_h)) {
@@ -8061,6 +8095,8 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
                         src_out_h = g_spatial_output.height;
                     }
                 }
+                const u32 src_in_w = ui_sep.taa ? out->width : src_out_w;
+                const u32 src_in_h = ui_sep.taa ? out->height : src_out_h;
                 const u32 gw = out->game_width ? out->game_width : 1920u;
                 const u32 gh = out->game_height ? out->game_height : 1080u;
                 if (src_img != VK_NULL_HANDLE && EnsureUiSepCanvas(src_out_w, src_out_h, gw, gh)) {
@@ -8069,11 +8105,13 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
                     VkImageBlit blit{};
                     blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                    blit.srcOffsets[1] = {static_cast<s32>(src_out_w), static_cast<s32>(src_out_h), 1};
+                    blit.srcOffsets[1] = {static_cast<s32>(src_in_w), static_cast<s32>(src_in_h), 1};
                     blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                     blit.dstOffsets[1] = {static_cast<s32>(src_out_w), static_cast<s32>(src_out_h), 1};
+                    const VkFilter blit_filter =
+                        (src_in_w != src_out_w || src_in_h != src_out_h) ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
                     vk.vkCmdBlitImage(g.command, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_ui_sep.canvas[0].image,
-                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, blit_filter);
                     Transition(g.command, src_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src_layout);
                     g_ui_sep.canvas[0].layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
                     g_ui_sep.canvas[0].copy_fresh = false;
@@ -8344,7 +8382,11 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
                 depth.loadOp = eff_depth->layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
                 depth.storeOp = depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ? VK_ATTACHMENT_STORE_OP_NONE
                                                                                                 : VK_ATTACHMENT_STORE_OP_STORE;
-                depth.clearValue.depthStencil = {1.0f, 0};
+                depth.clearValue.depthStencil = {
+                    draw.clear_depth ? draw.clear_depth_value : (eff_depth == &g_ui_sep.depth ? ui_sep_hud_clear_depth : 1.0f),
+                    draw.clear_stencil ? draw.clear_stencil_value
+                                       : (eff_depth == &g_ui_sep.depth ? ui_sep_hud_clear_stencil : 0u),
+                };
                 TransitionTarget(eff_depth, depth_layout);
                 area.width = std::min(area.width, eff_depth->width);
                 area.height = std::min(area.height, eff_depth->height);
@@ -10623,8 +10665,11 @@ void SetGameMenuPaused(bool paused) {
     g_game_menu_paused = paused;
 }
 
+static void UpdateUpscaleMipBias();
+
 void VulkanRenderer::SetTargetUpscaleResolution(u32 width, u32 height) {
     g_upscale_target = (static_cast<u64>(width) << 32) | height;
+    UpdateUpscaleMipBias();
     if (width && height) {
         std::printf("[RENDER] target upscale resolution: %ux%u\n", width, height);
     } else {
@@ -10668,19 +10713,32 @@ int VulkanRenderer::ActiveAntiAliasing() const {
 
 static void UpdateUpscaleMipBias() {
     const u32 pct = g_render_scale_pct;
+    float ratio = (pct < 100) ? (100.0f / static_cast<float>(std::max(pct, 25u))) : 1.0f;
+    const bool ffx_up = g_ffx_wanted.load(std::memory_order_relaxed) != 0 && !g_ffx_native.load(std::memory_order_relaxed);
+    const bool xess_up = g_xess_wanted.load(std::memory_order_relaxed) && !g_xess_native.load(std::memory_order_relaxed);
+    const bool dlss_up = g_dlss_wanted.load(std::memory_order_relaxed) && !g_dlss_native.load(std::memory_order_relaxed);
+    const bool temporal = ffx_up || xess_up || dlss_up;
+    const bool any_up = temporal || g_upscaler.load(std::memory_order_relaxed) != 0;
+    const u64 target = g_upscale_target.load(std::memory_order_relaxed);
+    const u32 target_w = static_cast<u32>(target >> 32), target_h = static_cast<u32>(target);
+    const u64 cfg = g_configured_render_size.load(std::memory_order_relaxed);
+    const u32 render_w = static_cast<u32>(cfg >> 32), render_h = static_cast<u32>(cfg);
+    if (any_up && target_w && target_h && render_w && render_h) {
+        const float target_ratio = std::min(static_cast<float>(target_w) / static_cast<float>(render_w),
+                                            static_cast<float>(target_h) / static_cast<float>(render_h));
+        if (target_ratio > ratio) {
+            ratio = target_ratio;
+        }
+    }
     float bias = 0.0f;
-    if (pct < 100) {
-        const float ratio = 100.0f / static_cast<float>(std::max(pct, 25u));
-        const bool temporal = g_ffx_wanted.load(std::memory_order_relaxed) != 0 ||
-                              g_xess_wanted.load(std::memory_order_relaxed) != 0 ||
-                              g_dlss_wanted.load(std::memory_order_relaxed) != 0;
-        // Negative mipLodBias per AMD FidelityFX / Intel XeSS / NVIDIA DLSS SDK guidance to prevent blurry mipmaps at <100% scale.
+    if (ratio > 1.01f) {
+        // Negative mipLodBias per AMD FidelityFX / Intel XeSS / NVIDIA DLSS SDK guidance to prevent blurry mipmaps when upscaling.
         bias = temporal ? std::clamp(-std::log2(ratio) - 0.5f, -2.5f, 0.0f)
                         : std::clamp(-std::log2(ratio), -2.0f, 0.0f);
     }
     const float prev = g_upscale_mip_bias.exchange(bias, std::memory_order_relaxed);
     if (std::fabs(prev - bias) > 0.02f) {
-        std::printf("[RENDER] texture mipLodBias: %.2f (scale %u%%)\n", bias, pct);
+        std::printf("[RENDER] texture mipLodBias: %.2f (scale %u%%, ratio %.2fx)\n", bias, pct, ratio);
         if (g.active) {
             g.samplers_dirty.store(true, std::memory_order_release);
         }

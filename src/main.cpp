@@ -1304,6 +1304,9 @@ int main(int argc, char** argv) {
     std::filesystem::path frame_dump_dir;
     bool window = true;
     bool prewarm_only = false;
+    std::string cli_upscaler;
+    std::string cli_aa;
+    u32 cli_render_scale = 100;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--max-calls") && i + 1 < argc) {
             max_lines = std::strtoull(argv[++i], nullptr, 0);
@@ -1395,25 +1398,7 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(argv[i], "--avx512") || !std::strcmp(argv[i], "--no-avx512")) {
             simd::SetAvx512Enabled(!std::strcmp(argv[i], "--avx512"));
         } else if (!std::strcmp(argv[i], "--aa") && i + 1 < argc) { // 1.9.1: taa | off | fsraa3 | fsraa4 | xessaa | dlaa
-            const char* aa = argv[++i];
-            render::SetAntiAliasing(!std::strcmp(aa, "taa") ? 1 : !std::strcmp(aa, "spatial") ? 2 : 0);
-            int cur_major = 0;
-            bool cur_nat = false, cur_xess = false, cur_xess_nat = false, cur_dlss = false, cur_dlss_nat = false;
-            render::GetTemporalUpscaler(&cur_major, &cur_nat);
-            render::GetXessUpscaler(&cur_xess, &cur_xess_nat);
-            render::GetDlssUpscaler(&cur_dlss, &cur_dlss_nat);
-            if (!std::strncmp(aa, "fsraa", 5)) { // 1.9.1: FSR AA = FSR sem ampliar (fsraa = a mais nova, fsraa3 / fsraa4)
-                const int aa_major = aa[5] ? aa[5] - '0' : 3;
-                if (cur_dlss) render::SetDlssUpscaler(true, true);
-                else if (cur_xess) render::SetXessUpscaler(true, true);
-                else render::SetTemporalUpscaler(cur_major ? cur_major : aa_major, true);
-            } else if (!std::strcmp(aa, "dlaa") || !std::strcmp(aa, "dlssaa")) {
-                render::SetDlssUpscaler(true, true);
-            } else if (!std::strcmp(aa, "xessaa") || !std::strcmp(aa, "xess")) {
-                if (cur_major) render::SetTemporalUpscaler(cur_major, true);
-                else if (cur_dlss) render::SetDlssUpscaler(true, true);
-                else render::SetXessUpscaler(true, true);
-            }
+            cli_aa = argv[++i];
         } else if (!std::strcmp(argv[i], "--no-vsync")) {
             render::VulkanRenderer::Instance().SetNoVsync(true); // 1.9.1: IMMEDIATE (mais FPS, com tearing)
         } else if (!std::strcmp(argv[i], "--keep-16x9")) {
@@ -1438,32 +1423,10 @@ int main(int argc, char** argv) {
                 }
             }
         } else if (!std::strcmp(argv[i], "--upscaler") && i + 1 < argc) { // 1.9.1: fsr1..4 | dlss | xess | off
-            const char* mode = argv[++i];
-            static float sharpness = 0.25f;
-            if (const char* env = std::getenv("LD_FSR_SHARPNESS")) {
-                sharpness = static_cast<float>(std::atof(env));
-            }
-            render::VulkanRenderer::Instance().SetUpscaler(!std::strcmp(mode, "fsr1") ? 1 : 0, sharpness);
-            int cur_major = 0;
-            bool cur_nat = false, cur_xess = false, cur_xess_nat = false, cur_dlss = false, cur_dlss_nat = false;
-            render::GetTemporalUpscaler(&cur_major, &cur_nat);
-            render::GetXessUpscaler(&cur_xess, &cur_xess_nat);
-            render::GetDlssUpscaler(&cur_dlss, &cur_dlss_nat);
-            const bool want_native = cur_nat || cur_xess_nat || cur_dlss_nat;
-            if (!std::strcmp(mode, "dlss")) {
-                render::SetDlssUpscaler(true, want_native);
-            } else if (!std::strcmp(mode, "xess")) {
-                render::SetXessUpscaler(true, want_native);
-            } else {
-                // 1.9.1: fsr2 / fsr3 / fsr4 / fsr (a mais nova) = ampliacao temporal da AMD (FFX API)
-                const int major = !std::strcmp(mode, "fsr2") ? 2 : !std::strcmp(mode, "fsr3") ? 3 : !std::strcmp(mode, "fsr4") ? 4
-                                  : !std::strcmp(mode, "fsr") ? 9 : 0;
-                if (major) {
-                    render::SetTemporalUpscaler(major, want_native);
-                }
-            }
+            cli_upscaler = argv[++i];
         } else if (!std::strcmp(argv[i], "--render-scale") && i + 1 < argc) {
-            render::VulkanRenderer::Instance().SetRenderScale(static_cast<u32>(std::atoi(argv[++i]))); // 1.9.1: % da saida
+            cli_render_scale = static_cast<u32>(std::atoi(argv[++i]));
+            render::VulkanRenderer::Instance().SetRenderScale(cli_render_scale); // 1.9.1: % da saida
         } else if (!std::strcmp(argv[i], "--target-resolution") && i + 1 < argc) {
             const char* trg = argv[++i];
             unsigned tw = 0, th = 0;
@@ -1628,6 +1591,57 @@ int main(int argc, char** argv) {
             selftest = true;
         } else {
             elf_path = argv[i];
+        }
+    }
+    if (!cli_upscaler.empty() || !cli_aa.empty()) {
+        auto& renderer = render::VulkanRenderer::Instance();
+        static float sharpness = 0.25f;
+        if (const char* env = std::getenv("LD_FSR_SHARPNESS")) {
+            sharpness = static_cast<float>(std::atof(env));
+        }
+        u32 render_w = 0, render_h = 0, target_w = 0, target_h = 0;
+        renderer.GetConfiguredRenderResolution(&render_w, &render_h);
+        renderer.GetTargetUpscaleResolution(&target_w, &target_h);
+        const bool target_upscales =
+            target_w && target_h && render_w && render_h && (target_w > render_w || target_h > render_h);
+        const bool scaling_requested = cli_render_scale < 100 || target_upscales;
+
+        const bool up_fsr1 = cli_upscaler == "fsr1";
+        const bool up_dlss = cli_upscaler == "dlss";
+        const bool up_xess = cli_upscaler == "xess";
+        const int up_ffx_major = cli_upscaler == "fsr2" ? 2 : cli_upscaler == "fsr3" ? 3 : cli_upscaler == "fsr4" ? 4
+                               : cli_upscaler == "fsr" ? 9 : 0;
+        const bool up_temporal = up_dlss || up_xess || up_ffx_major != 0;
+        const bool up_any = up_fsr1 || up_temporal;
+
+        const bool aa_taa = cli_aa == "taa";
+        const bool aa_spatial = cli_aa == "spatial";
+        const bool aa_fsr = cli_aa.rfind("fsraa", 0) == 0;
+        const int aa_fsr_major =
+            (aa_fsr && cli_aa.size() > 5 && cli_aa[5] >= '2' && cli_aa[5] <= '9') ? (cli_aa[5] - '0') : 3;
+        const bool aa_dlaa = cli_aa == "dlaa" || cli_aa == "dlssaa";
+        const bool aa_xess = cli_aa == "xessaa" || cli_aa == "xess";
+        const bool aa_native = aa_fsr || aa_dlaa || aa_xess;
+
+        renderer.SetUpscaler(up_fsr1 && (scaling_requested || !aa_native) ? 1 : 0, sharpness);
+        if (up_any && (scaling_requested || !aa_native)) {
+            render::SetAntiAliasing(up_temporal ? (aa_spatial ? 2 : 0) : (aa_taa ? 1 : aa_spatial ? 2 : 0));
+            if (up_dlss) {
+                render::SetDlssUpscaler(true, false);
+            } else if (up_xess) {
+                render::SetXessUpscaler(true, false);
+            } else if (up_ffx_major) {
+                render::SetTemporalUpscaler(up_ffx_major, false);
+            }
+        } else {
+            render::SetAntiAliasing(aa_taa ? 1 : aa_spatial ? 2 : 0);
+            if (aa_dlaa) {
+                render::SetDlssUpscaler(true, true);
+            } else if (aa_xess) {
+                render::SetXessUpscaler(true, true);
+            } else if (aa_fsr) {
+                render::SetTemporalUpscaler(up_ffx_major ? up_ffx_major : aa_fsr_major, true);
+            }
         }
     }
     // LD_LOG_FILE=<arquivo>: a saida vai para esse arquivo (testes em que o jogo e aberto por outro programa, como

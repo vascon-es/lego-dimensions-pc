@@ -413,25 +413,30 @@ std::array<std::atomic<int>, kMenuGraphicsLast + 1> g_graphics_saved{};
 
 // Upscaler IDs: 0=off, 1=fsr1, 3=fsr3, 4=fsr4 (RDNA4 only), 5=xess, 6=dlss
 // AA IDs:       0=off, 1=taa, 2=fsr3aa, 3=fsr4aa (RDNA4 only), 4=xessaa, 5=spatial, 6=dlaa
+std::recursive_mutex g_menu_options_mutex;
 std::vector<int> g_up_ids = {0, 1, 3};
 std::vector<int> g_aa_ids = {0, 1, 2, 5};
 int g_up_avail_mask = -1;
 
 static int MenuUpId(int sel) {
+    std::lock_guard lock(g_menu_options_mutex);
     if (sel >= 0 && sel < static_cast<int>(g_up_ids.size())) return g_up_ids[sel];
     return 0;
 }
 static int MenuAaId(int sel) {
+    std::lock_guard lock(g_menu_options_mutex);
     if (sel >= 0 && sel < static_cast<int>(g_aa_ids.size())) return g_aa_ids[sel];
     return 0;
 }
 static int FindUpIdx(int id) {
+    std::lock_guard lock(g_menu_options_mutex);
     for (int i = 0; i < static_cast<int>(g_up_ids.size()); ++i) {
         if (g_up_ids[i] == id) return i;
     }
     return 0;
 }
 static int FindAaIdx(int id) {
+    std::lock_guard lock(g_menu_options_mutex);
     for (int i = 0; i < static_cast<int>(g_aa_ids.size()); ++i) {
         if (g_aa_ids[i] == id) return i;
     }
@@ -439,6 +444,7 @@ static int FindAaIdx(int id) {
 }
 
 static void RefreshUpscalerMenuOptions() {
+    std::lock_guard lock(g_menu_options_mutex);
     const bool has_fsr4 = render::Fsr4Available();
     const bool has_dlss = render::DlssAvailable();
     const bool has_xess = render::XessAvailable();
@@ -1440,16 +1446,20 @@ std::string VideoMenuValue(int index, bool pt) {
         (index == kMenuPropsDistance && !g_props_distance_supported)) {
         return pt ? "Indisponível" : "Unavailable";
     }
+    std::lock_guard lock(g_menu_options_mutex);
+    if (index < 0 || index >= static_cast<int>(g_menu_items.size())) return {};
     const auto& item = g_menu_items[index];
+    const int sel = item.selected.load();
     if (index == kMenuHdrPeak || index == kMenuHdrPaperWhite) {
-        return "< " + std::to_string(item.selected.load()) + " NITS >";
+        return "< " + std::to_string(sel) + " NITS >";
     }
-    if (index == kMenuHdr && item.selected == 1 && render::GetHdrState() == render::HdrState::kUnsupported) {
+    if (index == kMenuHdr && sel == 1 && render::GetHdrState() == render::HdrState::kUnsupported) {
         // ligado, mas o Windows esta em SDR nesta tela (ou o driver nao oferece HDR)
         return pt ? "< LIGADO (TELA EM SDR) >" : "< ON (DISPLAY IN SDR) >";
     }
     const std::string option = (index == kMenuGamma || index == kMenuSharpness)
-        ? std::to_string(item.selected.load()) + "%" : item.options[item.selected];
+        ? std::to_string(sel) + "%"
+        : (sel >= 0 && sel < static_cast<int>(item.options.size()) ? item.options[sel] : std::string{});
     return "< " + option + " >";
 }
 
@@ -1458,6 +1468,7 @@ static void StepVideoMenuOption(int delta) {
         (g_menu_selected == kMenuSceneDistance && !g_scene_distance_supported) ||
         (g_menu_selected == kMenuPropsDistance && !g_props_distance_supported)) return;
     if (g_menu_selected < 0 || g_menu_selected >= static_cast<int>(g_menu_items.size())) return;
+    std::lock_guard lock(g_menu_options_mutex);
     auto& item = g_menu_items[g_menu_selected];
     if (g_menu_selected == kMenuGamma || g_menu_selected == kMenuSharpness) {
         const auto& slider = kImageSliders[(g_menu_selected == kMenuGamma ? kImgGamma : kImgSharpness) - kImgBrightness];
