@@ -3046,6 +3046,44 @@ void RememberProjection(float p00, float p11, bool native) {
     g_aspect_pairs[g_aspect_next.fetch_add(1, std::memory_order_relaxed) % kAspectSlots].store(packed, std::memory_order_relaxed);
 }
 
+// Validates that the 4x4 matrix `m` has the orthogonal structure of a perspective ViewProj/Proj matrix:
+// unit clip-W axis c3, mutually orthogonal c0/c1/c3, and clip-Z axis c2 parallel to c3 (or zero for
+// infinite reverse-Z). Rejects misaligned affine/invView/bone/shadow matrices where row 2 has w=1.
+// Uses squared norms/dots so non-projection blocks reject with zero sqrt/div instructions.
+inline bool IsPerspectiveMatrix(const float* m, float* out_l0, float* out_l1) {
+    const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
+    if (!(l3 > 0.98f && l3 < 1.02f)) {
+        return false;
+    }
+    const float l0_sq = m[0] * m[0] + m[4] * m[4] + m[8] * m[8];
+    const float l1_sq = m[1] * m[1] + m[5] * m[5] + m[9] * m[9];
+    if (!(l1_sq > 0.04f && l1_sq < 2500.0f && l0_sq > 0.0025f && l0_sq < 2500.0f)) {
+        return false;
+    }
+    const float dot01 = m[0] * m[1] + m[4] * m[5] + m[8] * m[9];
+    if (!(dot01 * dot01 <= 0.0004f * l0_sq * l1_sq)) {
+        return false;
+    }
+    const float dot03 = m[0] * m[3] + m[4] * m[7] + m[8] * m[11];
+    if (!(dot03 * dot03 <= 0.0025f * l0_sq)) {
+        return false;
+    }
+    const float dot13 = m[1] * m[3] + m[5] * m[7] + m[9] * m[11];
+    if (!(dot13 * dot13 <= 0.0025f * l1_sq)) {
+        return false;
+    }
+    const float c2_len2 = m[2] * m[2] + m[6] * m[6] + m[10] * m[10];
+    const float c2_dot3 = m[2] * m[3] + m[6] * m[7] + m[10] * m[11];
+    const float c2_perp2 = c2_len2 - (c2_dot3 * c2_dot3) / l3;
+    const float c2_limit_sq = 0.0025f * std::max(1.0f, c2_len2);
+    if (!(std::isfinite(c2_len2) && c2_perp2 <= c2_limit_sq)) {
+        return false;
+    }
+    *out_l0 = std::sqrt(l0_sq);
+    *out_l1 = std::sqrt(l1_sq);
+    return true;
+}
+
 // TAA (1.9.1): depois da proporcao, o deslocamento do quadro (jx, jy em NDC) entra na projecao: x / y do recorte += j * w.
 // `camera`: e o buffer de camera do VS de um desenho com profundidade - a matriz (sem o deslocamento) vai para o TAA.
 // 4.0: so acha a matriz da camera (mesmo teste do PatchProjection) e anota, sem mudar nada (multiplayer: nomes).
@@ -3053,11 +3091,8 @@ void NoteCameraOnly(const u8* data, u32 bytes, u64 depth) {
     const float* f = reinterpret_cast<const float*>(data);
     for (u32 i = 0; i + 16 <= bytes / 4; i += 4) {
         const float* m = f + i;
-        const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
-        if (!(l3 > 0.98f && l3 < 1.02f)) continue;
-        const float l0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
-        const float l1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-        if (!(l1 > 0.2f && l1 < 50.0f) || std::fabs(l0 / l1 - 0.5625f) > 0.004f) continue;
+        float l0 = 0.0f, l1 = 0.0f;
+        if (!IsPerspectiveMatrix(m, &l0, &l1) || std::fabs(l0 / l1 - 0.5625f) > 0.004f) continue;
         render::NoteSceneCamera(m, depth);
         return;
     }
@@ -3068,21 +3103,21 @@ void NoteCameraOnly(const u8* data, u32 bytes, u64 depth) {
 // Os x das posicoes sao trazidos para o centro pela mesma razao que alarga a camera (x * sx), como os icones da interface.
 // So na tela (viewport do tamanho do alvo); quads de tela inteira (o fundo da pausa usa o mesmo VS) ficam como estao.
 constexpr u64 kTextVs = 0xb2cebd0538da715dull;
-void NarrowScreenText(render::GameDraw& draw, u32 b, u32 offset, u32 comps, u8* scratch, u64 source, u64 bytes) {
+bool NarrowScreenText(render::GameDraw& draw, u32 b, u32 offset, u32 comps, u8* scratch, u64 source, u64 bytes) {
     float sx = 1.0f, sy = 1.0f;
     render::CameraAspectScale(&sx, &sy);
     if (!(sx < 0.999f) || !draw.color_count || draw.viewport[0] != 0.0f || draw.viewport[2] != static_cast<float>(draw.colors[0].width) ||
         !render::IsScreenTarget(draw.colors[0].width, draw.colors[0].height)) {
-        return;
+        return false;
     }
     auto& binding = draw.bindings[b];
     const u32 stride = binding.stride;
     if (!stride || offset + 4 > stride || comps < 2 || bytes < offset + 4 || bytes > (1u << 20)) {
-        return;
+        return false;
     }
     // a mesma copia que o caminho do anel faz (ResolveGeometry / copy_to_ring): do primeiro vertice usado, ja no scratch
     if (binding.data != scratch && !SafeCopy(scratch, source, bytes)) {
-        return;
+        return false;
     }
     const u64 n = (bytes - offset) / stride + ((bytes - offset) % stride >= 4 ? 1 : 0);
     float lo = 1e9f, hi = -1e9f;
@@ -3093,17 +3128,38 @@ void NarrowScreenText(render::GameDraw& draw, u32 b, u32 offset, u32 comps, u8* 
         hi = std::max(hi, x);
     }
     if (n <= 6 && lo <= -0.99f && hi >= 0.99f) {
-        return; // quad de tela inteira (o fundo da pausa); o texto que rola (o letreiro do titulo) passa das bordas e entra
+        return false; // quad de tela inteira (o fundo da pausa); o texto que rola (o letreiro do titulo) passa das bordas e entra
     }
-    for (u64 v = 0; v < n; ++v) {
-        float x;
-        std::memcpy(&x, scratch + v * stride + offset, 4);
-        x *= sx;
-        std::memcpy(scratch + v * stride + offset, &x, 4);
+    bool samples_target = false;
+    for (u32 i = 0; i < draw.image_count; ++i) {
+        if (draw.images[i].target_address != 0) {
+            samples_target = true;
+            break;
+        }
+    }
+    if (samples_target && videoout::WideCameraInstalled()) {
+        // Malhas 2D que amostram um alvo de render (como a minimapa circular) ja saem com o raio horizontal
+        // ajustado por 1/aspect do InstallWideCamera (0.5625 * sx). Escalar tudo por sx achatava o raio uma
+        // segunda vez; deslocamos apenas o centro para a faixa 16:9 do HUD mantendo a largura local.
+        const float shift = 0.5f * (lo + hi) * (sx - 1.0f);
+        for (u64 v = 0; v < n; ++v) {
+            float x;
+            std::memcpy(&x, scratch + v * stride + offset, 4);
+            x += shift;
+            std::memcpy(scratch + v * stride + offset, &x, 4);
+        }
+    } else {
+        for (u64 v = 0; v < n; ++v) {
+            float x;
+            std::memcpy(&x, scratch + v * stride + offset, 4);
+            x *= sx;
+            std::memcpy(scratch + v * stride + offset, &x, 4);
+        }
     }
     binding.data = scratch;
     binding.bytes = bytes;
     binding.static_offset = ~0ull;
+    return true;
 }
 
 // Posicao (atributo 0) dos formatos que a interface usa, decodificada como o fetch da GPU (snorm / unorm -> [-1, 1] / [0, 1]).
@@ -3146,21 +3202,29 @@ bool CameraAttached(const u8* data, u32 bytes, float sx, const float* world) {
     const float* f = reinterpret_cast<const float*>(data);
     for (u32 i = 0; i + 16 <= bytes / 4; i += 4) {
         const float* m = f + i;
-        const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
-        if (!(l3 > 0.98f && l3 < 1.02f)) continue;
-        const float l0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
-        const float l1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-        if (!(l1 > 0.2f && l1 < 50.0f)) continue;
+        float l0 = 0.0f, l1 = 0.0f;
+        if (!IsPerspectiveMatrix(m, &l0, &l1)) continue;
         const bool native = std::fabs(l0 / (l1 * 0.5625f * sx) - 1.0f) <= 0.007f;
         if (!native && std::fabs(l0 / l1 - 0.5625f) > 0.004f) continue;
         const float* o = world + 12; // origem do objeto
         const float w = o[0] * m[3] + o[1] * m[7] + o[2] * m[11] + m[15];
         const float x = o[0] * m[0] + o[1] * m[4] + o[2] * m[8] + m[12];
         const float y = o[0] * m[1] + o[1] * m[5] + o[2] * m[9] + m[13];
-        const float scale = std::sqrt(world[0] * world[0] + world[1] * world[1] + world[2] * world[2]);
+        const float scale_x_sq = world[0] * world[0] + world[1] * world[1] + world[2] * world[2];
         // grande para a distancia (a vinheta: 0,27 a 0,2): paineis centrais da interface (o do toy pad: 0,26 a ~1) nao entram
-        const bool attached = w > 1e-3f && w < 1.0f && scale > 0.8f * w && std::fabs(x) < 0.05f * w && std::fabs(y) < 0.05f * w;
-        return attached;
+        if (!(w > 1e-3f && w < 1.0f && scale_x_sq > 0.64f * w * w && std::fabs(x) < 0.05f * w && std::fabs(y) < 0.05f * w)) {
+            return false;
+        }
+        if (sx > 0.0f && sx < 0.995f) {
+            const float scale_y_sq = world[4] * world[4] + world[5] * world[5] + world[6] * world[6];
+            const float wide_mid = 1.7778f * (0.5f + 0.5f / sx);
+            if (scale_y_sq > 1e-8f && scale_x_sq > wide_mid * wide_mid * scale_y_sq) {
+                // Quad already widened by the game to the ultrawide frustum (e.g. vehicle build manual backdrop);
+                // reverting projection to 16:9 would double-stretch it and oscillate as w crosses 1.0.
+                return false;
+            }
+        }
+        return true;
     }
     return false;
 }
@@ -3181,11 +3245,8 @@ bool CoversWideScreen(const u8* data, u32 bytes, u64 pos, u32 stride, render::Ga
     const float* f = reinterpret_cast<const float*>(data);
     for (u32 i = 0; i + 16 <= bytes / 4; i += 4) {
         const float* m = f + i;
-        const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
-        if (!(l3 > 0.98f && l3 < 1.02f)) continue;
-        const float l0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
-        const float l1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-        if (!(l1 > 0.2f && l1 < 50.0f)) continue;
+        float l0 = 0.0f, l1 = 0.0f;
+        if (!IsPerspectiveMatrix(m, &l0, &l1)) continue;
         const bool native = std::fabs(l0 / (l1 * 0.5625f * sx) - 1.0f) <= 0.007f;
         if (!native && std::fabs(l0 / l1 - 0.5625f) > 0.004f) continue;
         // so a camera da interface (perspectiva sem rotacao nem posicao); a do jogo ve o cenario (terreno, fundos), que
@@ -3225,7 +3286,8 @@ bool CoversWideScreen(const u8* data, u32 bytes, u64 pos, u32 stride, render::Ga
 
 // `keep_16x9`: camada de tela cheia da interface (CoversWideScreen): fica com a projecao 16:9 (a ja alargada por
 // InstallWideCamera volta a 16:9) e e esticada ate as bordas da tela.
-void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy, bool camera, u64 depth, bool keep_16x9) {
+// Returns true if a perspective projection was found and kept narrowed/widened (i.e. !keep_16x9).
+bool PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy, bool camera, u64 depth, bool keep_16x9) {
     const u32 count = bytes / 4;
     float* f = reinterpret_cast<float*>(data);
     bool found = false;
@@ -3249,12 +3311,8 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
                 }
             }
         }
-        if (!(l3 > 0.98f && l3 < 1.02f)) {
-            continue;
-        }
-        const float l0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
-        const float l1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-        if (!(l1 > 0.2f && l1 < 50.0f)) {
+        float l0 = 0.0f, l1 = 0.0f;
+        if (!IsPerspectiveMatrix(m, &l0, &l1)) {
             continue;
         }
         // 16:9 (alargada aqui) ou ja na proporcao da tela (a camera do jogo com InstallWideCamera: P00 / P11 = 0.5625 * sx)
@@ -3290,7 +3348,7 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
         i += 12; // a matriz inteira ja foi vista
     }
     if ((sx == 1.0f && sy == 1.0f && jx == 0.0f && jy == 0.0f) || keep_16x9) {
-        return;
+        return false;
     }
     // 2.0: com o deslocamento do TAA / FSR, o float4 (1 / P00, 1 / P11, deslocamento x, deslocamento y) que os passes de luz e
     // sombra usam para reconstruir a posicao a partir da profundidade recebe o mesmo deslocamento da projecao. Sem isso a
@@ -3350,6 +3408,7 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
             }
         }
     }
+    return found && !keep_16x9;
 }
 
 // 1.9.1: cada draw com o buffer de camera passa aqui (dados ja copiados para o anel do draw; podem ser alterados).
@@ -5188,6 +5247,8 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         vertex_arena.resize(arena_bytes);
     }
     size_t arena_used = 0;
+    u8* text_scratch = nullptr;
+    u64 text_source = 0, text_bytes = 0;
     for (u32 b = 0; b < draw.binding_count; ++b) {
         if (bindings[b].step > 1) {
             // Fase 44: o Vulkan le um elemento por instancia; o elemento k vale para as instancias
@@ -5227,8 +5288,9 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         }
         draw.bindings[b] = {data, bindings[b].stride, used, static_offset, bindings[b].per_instance};
         if (b == ui_pos_binding && info->vs_hash == kTextVs && ui_pos_format <= render::GameDraw::kF32x4) {
-            NarrowScreenText(draw, b, ui_pos_offset, ui_pos_comps, vertex_arena.data() + arena_used, bindings[b].base + skip,
-                             binding_needed[b] - skip);
+            text_scratch = vertex_arena.data() + arena_used;
+            text_source = bindings[b].base + skip;
+            text_bytes = binding_needed[b] - skip;
         }
         arena_used += (binding_bytes[b] + 15) & ~size_t{15};
     }
@@ -5273,6 +5335,7 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                              (render::NeedsSceneCamera() || runtime::multiplayer::Enabled()) &&
                              render::IsScreenTarget(draw.color_count ? draw.colors[0].width : draw.depth.width,
                                                     draw.color_count ? draw.colors[0].height : draw.depth.height);
+    bool draw_narrowed_proj = false;
     for (const auto& r : info->resources) {
         const u32* ud = stage_ud[r.stage];
         const u32 dwords = r.kind == render::GamePairLayout::kImage ? 8 : 4;
@@ -5333,12 +5396,14 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                             ui_world = m;
                         }
                     }
-                    const bool keep_16x9 = aspect_sx < 1.0f && CoversWideScreen(cb, static_cast<u32>(bytes), ui_pos_address, ui_pos_stride,
-                                                                                 ui_pos_format, ui_first, ui_end, aspect_sx, ui_world) ||
+                    const bool keep_16x9 = (aspect_sx < 1.0f && CoversWideScreen(cb, static_cast<u32>(bytes), ui_pos_address, ui_pos_stride,
+                                                                                  ui_pos_format, ui_first, ui_end, aspect_sx, ui_world)) ||
                                            (aspect_sx < 1.0f && CameraAttached(cb, static_cast<u32>(bytes), aspect_sx, ui_world));
-                    PatchProjection(cb, static_cast<u32>(bytes), aspect_sx, aspect_sy, jitter_x, jitter_y,
-                                    &r - info->resources.data() == info->camera_resource && draw.depth.address != 0, draw.depth.address,
-                                    keep_16x9);
+                    if (PatchProjection(cb, static_cast<u32>(bytes), aspect_sx, aspect_sy, jitter_x, jitter_y,
+                                        &r - info->resources.data() == info->camera_resource && draw.depth.address != 0, draw.depth.address,
+                                        keep_16x9)) {
+                        draw_narrowed_proj = true;
+                    }
                 } else if (camera_only && &r - info->resources.data() == info->camera_resource) {
                     NoteCameraOnly(arena.data() + used - ((bytes + 15) & ~15ull), static_cast<u32>(bytes), draw.depth.address);
                 }
@@ -5527,6 +5592,25 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         // O alpha da cena contem mascaras dos efeitos 3D. Na copia do fundo da pausa, essas mascaras
         // viravam retangulos e silhuetas escuras. O sombreamento do menu vem da cor do proprio quad.
         draw.images[0].opaque_screen_snapshot = true;
+    }
+    const bool text_narrowed =
+        text_scratch && NarrowScreenText(draw, ui_pos_binding, ui_pos_offset, ui_pos_comps, text_scratch, text_source, text_bytes);
+    // In ultrawide (Hor+), HUD/UI draws projected onto the 8-bit LDR display target have their X coordinates
+    // narrowed around screen center by aspect_sx, while the game's UI scissor rects are still computed in 16:9
+    // target pixels. Narrow horizontal sub-scissors around the target center to match the narrowed UI geometry
+    // (fixes clipped circular rings/frames around character portraits in dialog boxes).
+    if (aspect_sx < 0.999f && (text_narrowed || draw_narrowed_proj) && draw.color_count == 1 && !draw.clear_depth && !draw.clear_stencil) {
+        const auto& c0 = draw.colors[0];
+        const bool ldr_ui = c0.format == render::GameDraw::kTargetRgba8 || c0.format == render::GameDraw::kTargetRgba8Srgb;
+        if (ldr_ui && render::IsScreenTarget(c0.width, c0.height) && draw.viewport[0] == 0.0f &&
+            std::fabs(draw.viewport[2] - static_cast<float>(c0.width)) < 1.0f &&
+            (draw.scissor[0] > 0 || draw.scissor[2] < static_cast<s32>(c0.width))) {
+            const float half_w = 0.5f * static_cast<float>(c0.width);
+            const s32 nx0 = static_cast<s32>(std::floor(half_w + (static_cast<float>(draw.scissor[0]) - half_w) * aspect_sx));
+            const s32 nx1 = static_cast<s32>(std::ceil(half_w + (static_cast<float>(draw.scissor[2]) - half_w) * aspect_sx));
+            draw.scissor[0] = std::clamp(nx0, 0, static_cast<s32>(c0.width));
+            draw.scissor[2] = std::clamp(nx1, draw.scissor[0], static_cast<s32>(c0.width));
+        }
     }
     const bool queued_ok = renderer.QueueGameDraw(draw);
     LD_LAP(3);

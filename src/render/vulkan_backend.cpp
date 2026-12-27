@@ -7388,6 +7388,23 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
             scissor.extent = {static_cast<u32>(std::max<s64>(0, std::min<s64>(x1, 0x7FFFFFFF) - x0)),
                               static_cast<u32>(std::max<s64>(0, std::min<s64>(y1, 0x7FFFFFFF) - y0))};
         }
+        // Exact 2:1 integer-fetch depth downsample (e.g. half-res linear depth for SSAO):
+        // at pixel center (x + 0.5, y + 0.5), UV * full_size lands on exact integers (2x + 1, 2y + 1),
+        // so -1 ULP in GPU attribute interpolation (e.g. 768.999939 and 858.999939 at 1440p -> 720p)
+        // makes OpConvertFToU truncate down by 1 full-res row, creating horizontal depth creases and
+        // dark SSAO bands. Shifting the viewport origin by 0.125 half-res px (+0.25 full-res texel)
+        // keeps UV * full_size away from integer boundaries at every resolution.
+        if (draw.color_count == 1 && !draw.depth && draw.sampler_count == 0 && draw.image_count == 1 &&
+            draw.images[0].target && draw.images[0].target->depth) {
+            const State::RenderTarget* dst = draw.colors[0];
+            const State::RenderTarget* src = draw.images[0].target;
+            if (src->width == dst->width * 2) {
+                viewport.x += (viewport.width < 0.0f ? 0.125f : -0.125f);
+            }
+            if (src->height == dst->height * 2) {
+                viewport.y += (viewport.height < 0.0f ? -0.125f : 0.125f);
+            }
+        }
         if (!dynamic.valid || std::memcmp(&dynamic.viewport, &viewport, sizeof(VkViewport))) {
             vk.vkCmdSetViewport(g.command, 0, 1, &viewport);
             dynamic.viewport = viewport;
@@ -9685,7 +9702,8 @@ void VulkanRenderer::SetRenderResolution(u32 width, u32 height) {
 
 bool NeedsSceneCamera() {
     return (g.native_boot_raster.load(std::memory_order_relaxed) &&
-            (g_target_scale_x != 1.0f || g_target_scale_y != 1.0f)) ||
+            (g_target_scale_x != 1.0f || g_target_scale_y != 1.0f ||
+             g_camera_scale_x != 1.0f || g_camera_scale_y != 1.0f)) ||
            g_aa_mode.load(std::memory_order_relaxed) == 1 || g_ffx_wanted.load(std::memory_order_relaxed) ||
            g_xess_wanted.load(std::memory_order_relaxed);
 }
@@ -9838,6 +9856,11 @@ bool IsScreenTarget(u32 width, u32 height) {
 }
 
 void CameraAspectScale(float* x, float* y) {
+    if (g.native_boot_raster.load(std::memory_order_relaxed)) {
+        *x = 1.0f;
+        *y = 1.0f;
+        return;
+    }
     *x = g_camera_scale_x;
     *y = g_camera_scale_y;
 }

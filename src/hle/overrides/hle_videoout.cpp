@@ -2242,6 +2242,10 @@ void UpdateWideCamera() {
     g_wide_aspect[0] = wanted;
 }
 
+bool WideCameraInstalled() {
+    return g_wide_camera_installed;
+}
+
 void ToggleVideoSettingsMenu() {
     InitMenuDefaults();
     g_graphics_from_options = false;
@@ -3511,6 +3515,31 @@ void DrawLoading(const std::vector<LoadingVertex>& vertices) {
         draw.viewport[3] = 720.0f;
         draw.target_size[0] = 1280.0f;
         draw.target_size[1] = 720.0f;
+        RECT rc{};
+        if (HWND hwnd = static_cast<HWND>(WindowHandle()); hwnd && GetClientRect(hwnd, &rc) && rc.right > 0 && rc.bottom > 0) {
+            const float win_w = static_cast<float>(rc.right);
+            const float win_h = static_cast<float>(rc.bottom);
+            draw.target_size[0] = win_w;
+            draw.target_size[1] = win_h;
+            const float win_aspect = win_w / win_h;
+            constexpr float kCanvasAspect = 16.0f / 9.0f;
+            if (win_aspect > kCanvasAspect * 1.001f) {
+                const float vp_w = win_h * kCanvasAspect;
+                draw.viewport[0] = (win_w - vp_w) * 0.5f;
+                draw.viewport[1] = 0.0f;
+                draw.viewport[2] = vp_w;
+                draw.viewport[3] = win_h;
+            } else if (win_aspect < kCanvasAspect * 0.999f) {
+                const float vp_h = win_w / kCanvasAspect;
+                draw.viewport[0] = 0.0f;
+                draw.viewport[1] = (win_h - vp_h) * 0.5f;
+                draw.viewport[2] = win_w;
+                draw.viewport[3] = vp_h;
+            } else {
+                draw.viewport[2] = win_w;
+                draw.viewport[3] = win_h;
+            }
+        }
         renderer.QueueDraw(draw);
     }
     renderer.DrawFrame(0);

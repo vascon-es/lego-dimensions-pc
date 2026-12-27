@@ -83,6 +83,7 @@ void InstallNativeGraphicsMenu(const loader::ElfPieLoader& elf);
 // Ultrawide: a camera 16:9 do jogo ja monta a projecao (e o frustum do culling) na proporcao da tela
 void InstallWideCamera(const loader::ElfPieLoader& elf);
 void UpdateWideCamera(); // a cada quadro: segue a proporcao atual da tela
+bool WideCameraInstalled();
 void ToggleVideoSettingsMenu();
 bool IsVideoSettingsMenuOpen();
 void HandleVideoMenuController(u32 pressed_buttons);
