@@ -367,18 +367,39 @@ def convert(origin, dest, target_key, backup_root=None):
         dlc_version, dlc_chunks = adapt(dlc_version, dlc_chunks, fmt.dlc_block, NEW_DLC_CHUNK, 0, False, name)
         payload = build_payload(fmt, dlc_version, dlc_chunks, fmt.dlc_size, 8, name)
         outputs.append((name, header(fmt, fnv(payload), len(payload)) + payload))
+    param_bin_bytes = None
     if key == target_key == 'ps4':
-        for name in sorted(os.listdir(origin)):
-            path = os.path.join(origin, name)
-            if not re.fullmatch(r'FEOPTS\d+', name, re.IGNORECASE) or not os.path.isfile(path):
-                continue
-            endian, version, stored, payload = read_file(path)
-            if endian != fmt.endian or version != fmt.header_version:
-                fail('bad_header', name)
-            if fnv(payload) != stored:
-                fail('bad_hash', name)
-            with open(path, 'rb') as f:
-                outputs.append((name.upper(), f.read()))
+        # Copy options/frontend state files (FEOPTS*, OPTS*, ZOPTS*, OPTSC*, ZOPTSC*) so title-screen progress
+        # and settings stay in sync after shadPS4 -> PC transfers (issue #20).
+        seen_opts = set()
+        search_dirs = [origin]
+        parent_origin = os.path.dirname(os.path.normpath(origin))
+        if parent_origin and os.path.isdir(parent_origin):
+            for sib in sorted(os.listdir(parent_origin)):
+                sib_path = os.path.join(parent_origin, sib)
+                if os.path.isdir(sib_path) and sib.lower() in ('options', 'feopts', 'opts'):
+                    search_dirs.append(sib_path)
+        for src_dir in search_dirs:
+            for name in sorted(os.listdir(src_dir)):
+                path = os.path.join(src_dir, name)
+                if not re.fullmatch(r'(?:FEOPTS|Z?OPTSC?)\d+', name, re.IGNORECASE) or not os.path.isfile(path):
+                    continue
+                upper_name = name.upper()
+                if upper_name in seen_opts:
+                    continue
+                if upper_name.startswith('FEOPTS'):
+                    endian, version, stored, payload = read_file(path)
+                    if endian != fmt.endian or version != fmt.header_version:
+                        fail('bad_header', name)
+                    if fnv(payload) != stored:
+                        fail('bad_hash', name)
+                with open(path, 'rb') as f:
+                    outputs.append((upper_name, f.read()))
+                seen_opts.add(upper_name)
+        src_param = os.path.join(origin, 'sce_sys', 'param.bin')
+        if os.path.isfile(src_param):
+            with open(src_param, 'rb') as f:
+                param_bin_bytes = f.read()
     dest = os.path.abspath(dest)
     parent = os.path.dirname(dest)
     os.makedirs(parent, exist_ok=True)
@@ -396,6 +417,11 @@ def convert(origin, dest, target_key, backup_root=None):
                 target = os.path.join(dest, name)
                 os.replace(staged, target)
                 installed.append(target)
+            if param_bin_bytes is not None:
+                dst_sys = os.path.join(dest, 'sce_sys')
+                os.makedirs(dst_sys, exist_ok=True)
+                with open(os.path.join(dst_sys, 'param.bin'), 'wb') as f:
+                    f.write(param_bin_bytes)
         except OSError as error:
             backup_names = set(os.listdir(backup)) if backup else set()
             if backup:

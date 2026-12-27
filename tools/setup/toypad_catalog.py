@@ -2,15 +2,18 @@
 import argparse
 import hashlib
 import os
+import ssl
 import struct
 import subprocess
 import tempfile
+import urllib.error
 import urllib.request
 
 
 REVISION = '0dfb8b4678049f9e4dcc35dce6f8013df8408782'
 ARCHIVE_SHA256 = '39caab948b1931f89952374b558a3fdc1820c231d22dadbfeafa43ca6f0e7a25'
 URL = f'https://codeload.github.com/harrysof/LegoToypad/zip/{REVISION}'
+CA_BUNDLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'cacert.pem')
 ARCHIVE_LIMIT = 96 * 1024 * 1024
 SKIN_DIR = 'skin-harrysof'
 SKIN = {
@@ -28,9 +31,20 @@ SKIN = {
 }
 
 
+def _open_archive_url():
+    req = urllib.request.Request(URL, headers={'User-Agent': 'LegoDimensionsPC-ToypadCatalog/1.0'})
+    try:
+        return urllib.request.urlopen(req, timeout=30)
+    except urllib.error.URLError as e:
+        if not isinstance(e.reason, ssl.SSLError) or not os.path.isfile(CA_BUNDLE):
+            raise
+        context = ssl.create_default_context(cafile=CA_BUNDLE)
+        return urllib.request.urlopen(req, timeout=30, context=context)
+
+
 def download(path):
     total = 0
-    with urllib.request.urlopen(URL, timeout=30) as request, open(path, 'wb') as target:
+    with _open_archive_url() as request, open(path, 'wb') as target:
         while chunk := request.read(128 * 1024):
             total += len(chunk)
             if total > ARCHIVE_LIMIT:

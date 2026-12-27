@@ -343,8 +343,8 @@ std::string Metadata(const ShaderEntry& entry, const FetchPair* fetch, const Sha
 }
 
 // Ver MapFakeUserData, mais abaixo.
-constexpr u32 kFakeWord = 0x10;
-constexpr u64 kFakeBase = static_cast<u64>(kFakeWord) << 32; // 0x10_0000_0000
+u32 g_fake_word = 0x10;
+u64 g_fake_base = static_cast<u64>(0x10) << 32; // default 0x10_0000_0000; dynamically re-homed on Wine/Proton if occupied
 constexpr u64 kFakeSize = 16ull << 20;
 
 struct Job {
@@ -377,26 +377,56 @@ struct StageSnapshot {
 // o "user data achatado" do recompilador e montado sobre essa memoria: cada posicao >= 16 traz o
 // marcador de onde foi lida, ou seja, (registrador do ponteiro, dword dentro da tabela).
 // Os marcadores tem o nibble alto zerado, entao continuam valendo como descritores nulos.
-constexpr u32 ProbeRegister(u32 j) {
-    return 0x100 * (j + 1);
+u32 g_probe_base = 0x100;
+u32 g_probe_step = 0x100;
+
+u32 ProbeRegister(u32 j) {
+    return g_probe_base + g_probe_step * j;
 }
 
 bool MapProbeMemory() {
-    for (u32 i = 0; i + 1 < 16; ++i) {
-        const u64 pointer = (static_cast<u64>(ProbeRegister(i + 1)) << 32) | ProbeRegister(i);
-        const u64 base = pointer & ~0xFFFFull;
-        const u64 size = 1ull << 20;
-        void* mapped = VirtualAlloc(reinterpret_cast<void*>(base), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (mapped != reinterpret_cast<void*>(base)) {
-            return false;
+    // Try default range first (0x100 * (j+1)), then fall back to lower/alternate 64-bit ranges
+    // for Wine/Proton on Linux/SteamOS where 2 TiB..16 TiB may collide with existing reservations.
+    static constexpr struct { u32 base, step; } kCandidates[] = {
+        {0x100, 0x100}, {0x20, 0x10}, {0x10, 0x04}, {0x04, 0x04}, {0x40, 0x08}, {0x200, 0x10}, {0x400, 0x10},
+    };
+    DWORD last_err = 0;
+    u64 last_addr = 0;
+    for (const auto& cand : kCandidates) {
+        g_probe_base = cand.base;
+        g_probe_step = cand.step;
+        std::vector<void*> mapped_regions;
+        bool ok = true;
+        for (u32 i = 0; i + 1 < 16; ++i) {
+            const u64 pointer = (static_cast<u64>(ProbeRegister(i + 1)) << 32) | ProbeRegister(i);
+            const u64 base = pointer & ~0xFFFFull;
+            const u64 size = 1ull << 20;
+            void* mapped = VirtualAlloc(reinterpret_cast<void*>(base), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (mapped != reinterpret_cast<void*>(base)) {
+                last_err = GetLastError();
+                last_addr = base;
+                if (mapped) VirtualFree(mapped, 0, MEM_RELEASE);
+                ok = false;
+                break;
+            }
+            mapped_regions.push_back(mapped);
+            u32* words = static_cast<u32*>(mapped);
+            for (u64 w = 0; w < size / 4; ++w) {
+                const u64 address = base + w * 4;
+                words[w] = address >= pointer ? (i << 20) | static_cast<u32>((address - pointer) / 4) : 0x00FFFFFFu;
+            }
         }
-        u32* words = static_cast<u32*>(mapped);
-        for (u64 w = 0; w < size / 4; ++w) {
-            const u64 address = base + w * 4;
-            words[w] = address >= pointer ? (i << 20) | static_cast<u32>((address - pointer) / 4) : 0x00FFFFFFu;
+        if (ok) {
+            return true;
+        }
+        for (void* region : mapped_regions) {
+            VirtualFree(region, 0, MEM_RELEASE);
         }
     }
-    return true;
+    std::fprintf(stderr, "ERROR: MapProbeMemory failed at 0x%llx (Win32 error %lu)\n",
+                 static_cast<unsigned long long>(last_addr), static_cast<unsigned long>(last_err));
+    std::fflush(stderr);
+    return false;
 }
 
 // "ud:R" (descritor embutido a partir do registrador R) ou "tab:R:D" (dword D da tabela apontada
@@ -431,7 +461,7 @@ void Recompile(const Job& job) {
     // User data: ver MapFakeUserData. O unico ponteiro verdadeiro e o do fetch shader
     // (registrador indicado pelo s_swappc do vertex shader).
     std::array<u32, 16> user_data;
-    user_data.fill(kFakeWord);
+    user_data.fill(g_fake_word);
     if (job.layout) {
         for (u32 j = 0; j < 16; ++j) {
             user_data[j] = ProbeRegister(j);
@@ -620,15 +650,26 @@ bool Guarded(void (*fn)(void*), void* arg, u32* code) {
 // descritor real de cada draw tem de entrar aqui.
 
 bool MapFakeUserData() {
-    void* base = VirtualAlloc(reinterpret_cast<void*>(kFakeBase), kFakeSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (base != reinterpret_cast<void*>(kFakeBase)) {
-        return false;
+    static constexpr u32 kCandidates[] = {0x10, 0x18, 0x20, 0x30, 0x40, 0x80, 0x120, 0x180, 0x240};
+    DWORD last_err = 0;
+    for (const u32 word : kCandidates) {
+        const u64 target = static_cast<u64>(word) << 32;
+        void* base = VirtualAlloc(reinterpret_cast<void*>(target), kFakeSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (base == reinterpret_cast<void*>(target)) {
+            g_fake_word = word;
+            g_fake_base = target;
+            u32* words = static_cast<u32*>(base);
+            for (u64 i = 0; i < kFakeSize / 4; ++i) {
+                words[i] = g_fake_word;
+            }
+            return true;
+        }
+        last_err = GetLastError();
+        if (base) VirtualFree(base, 0, MEM_RELEASE);
     }
-    u32* words = static_cast<u32*>(base);
-    for (u64 i = 0; i < kFakeSize / 4; ++i) {
-        words[i] = kFakeWord;
-    }
-    return true;
+    std::fprintf(stderr, "ERROR: MapFakeUserData failed (last Win32 error %lu)\n", static_cast<unsigned long>(last_err));
+    std::fflush(stderr);
+    return false;
 }
 
 // Primeira linha util do log do recompilador, encurtada, para o relatorio.
@@ -923,11 +964,13 @@ int main(int argc, char** argv) {
     fs::create_directories(out_dir, ec);
     tool::InitLogCapture();
     if (!MapProbeMemory()) {
-        std::printf("ERROR: could not reserve probe memory\n");
+        std::fprintf(stderr, "ERROR: could not reserve probe memory\n");
+        std::fflush(stderr);
         return 1;
     }
     if (!MapFakeUserData()) {
-        std::printf("ERROR: could not reserve fake memory at 0x%llx\n", static_cast<unsigned long long>(kFakeBase));
+        std::fprintf(stderr, "ERROR: could not reserve fake memory at 0x%llx\n", static_cast<unsigned long long>(g_fake_base));
+        std::fflush(stderr);
         return 1;
     }
 
@@ -1032,7 +1075,7 @@ int main(int argc, char** argv) {
             if (!Guarded(RecompileThunk, &job, &seh)) {
                 char text[112];
                 std::snprintf(text, sizeof(text), "system exception 0x%08x reading %s", seh,
-                              g_fault_address < 0x10000 ? "null pointer" : g_fault_address >= kFakeBase && g_fault_address < kFakeBase + (1ull << 32) ? "beyond fake memory" : "game address");
+                              g_fault_address < 0x10000 ? "null pointer" : g_fault_address >= g_fake_base && g_fault_address < g_fake_base + (1ull << 32) ? "beyond fake memory" : "game address");
                 result.ok = false;
                 result.reason = text;
             }

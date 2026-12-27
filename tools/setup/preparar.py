@@ -174,9 +174,12 @@ def run_step(args, label, start, end):
     """Roda uma etapa do extrator; 'lote N/M' vira progresso entre start e end."""
     proc = subprocess.Popen([sys.executable, '-u', EXTRACTOR] + args, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, encoding='utf-8', errors='replace', env=dict(os.environ, PYTHONIOENCODING='utf-8'))
+    last_error = ''
     for line in proc.stdout:
         line = line.rstrip()
         print(line if PT else english_line(line), flush=True)
+        if any(tok in line for tok in ('ERROR:', 'ERRO ', 'RuntimeError:', 'OSError:', 'ValueError:')):
+            last_error = line.strip()[:300]
         m = re.search(r'(?:lote|batch) (\d+)/(\d+)', line)
         if m and int(m.group(2)):
             progress(start + (end - start) * int(m.group(1)) // int(m.group(2)), '%s (%s/%s)' % (label, m.group(1), m.group(2)))
@@ -184,7 +187,8 @@ def run_step(args, label, start, end):
         if m:
             progress(start + min(end - start - 1, (end - start) * int(m.group(1)) // 14200), label)
     if proc.wait() != 0:
-        fail(T('%s falhou (codigo %d)', '%s failed (code %d)') % (label, proc.returncode))
+        suffix = (': ' + last_error) if last_error else ''
+        fail((T('%s falhou (codigo %d)', '%s failed (code %d)') % (label, proc.returncode)) + suffix)
 
 
 def prewarm(args, start, end):

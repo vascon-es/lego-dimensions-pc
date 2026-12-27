@@ -1304,6 +1304,7 @@ int main(int argc, char** argv) {
     std::filesystem::path frame_dump_dir;
     bool window = true;
     bool prewarm_only = false;
+    std::string saves_dir_name = "savedata0";
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--max-calls") && i + 1 < argc) {
             max_lines = std::strtoull(argv[++i], nullptr, 0);
@@ -1591,7 +1592,8 @@ int main(int argc, char** argv) {
             addcont_dir.clear();
             addcont_set = true;
         } else if (!std::strcmp(argv[i], "--saves-dir") && i + 1 < argc) {
-            hle::SetSavesDirName(argv[++i]); // pasta dos saves dentro de assets (padrao savedata0)
+            saves_dir_name = argv[++i];
+            hle::SetSavesDirName(saves_dir_name.c_str()); // pasta dos saves dentro de assets (padrao savedata0)
         } else if (!std::strcmp(argv[i], "--no-save-ui")) {
             hle::SetSaveUi(false); // a lista de saves do sistema responde OK sozinha (sempre o primeiro slot)
         } else if (!std::strcmp(argv[i], "--audio-dump") && i + 1 < argc) {
@@ -1644,7 +1646,7 @@ int main(int argc, char** argv) {
     const hle::OverrideStats ov = hle::InstallOverrides();
     hle::InitDataObjects();
     hle::fs::Configure(app0, root / "assets");
-    hle::trophy::TrophyManager::Instance().Init(root, root / "assets" / "savedata0");
+    hle::trophy::TrophyManager::Instance().Init(root, root / "assets" / saves_dir_name);
     if (!popup_test.empty()) { // 3.0: cada estilo em <pasta>\<estilo>.rgba ("w h" + RGBA) e as posicoes da animacao em .txt
         std::filesystem::create_directories(popup_test);
         for (const char* style : hle::trophy_popup::kStyleKeys) {

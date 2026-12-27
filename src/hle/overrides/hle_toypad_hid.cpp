@@ -33,27 +33,32 @@ void Reader(PacketCallback callback) {
     std::vector<u8> buffer(g_input_bytes);
     OVERLAPPED overlapped{};
     overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    DWORD last_err = 0;
     while (g_open.load()) {
         ResetEvent(overlapped.hEvent);
         DWORD got = 0;
         if (!ReadFile(g_device, buffer.data(), g_input_bytes, &got, &overlapped)) {
-            if (GetLastError() != ERROR_IO_PENDING) {
+            last_err = GetLastError();
+            if (last_err != ERROR_IO_PENDING) {
                 break;
             }
             if (!GetOverlappedResult(g_device, &overlapped, &got, TRUE)) {
+                last_err = GetLastError();
                 break;
             }
         }
         if (got >= 2) {
             ++g_read;
             u8 packet[32] = {};
-            const u32 n = std::min<u32>(32, got - 1);
-            std::memcpy(packet, buffer.data() + 1, n); // pula o id de relatorio
+            const bool has_report_id = g_input_bytes >= 33 && got >= 33;
+            const u32 offset = has_report_id ? 1u : 0u;
+            const u32 n = std::min<u32>(32, got - offset);
+            std::memcpy(packet, buffer.data() + offset, n);
             callback(packet, 32);
         }
     }
-    std::printf("[TOYPAD-USB] physical portal stopped responding (disconnected?) after %llu reads\n",
-                static_cast<unsigned long long>(g_read.load()));
+    std::printf("[TOYPAD-USB] physical portal stopped responding (error %lu) after %llu reads\n",
+                static_cast<unsigned long>(last_err), static_cast<unsigned long long>(g_read.load()));
     g_open = false;
     CloseHandle(overlapped.hEvent);
 }
@@ -133,8 +138,9 @@ bool Write(const u8* data, u32 length) {
         return false;
     }
     std::lock_guard lock(g_write_mutex);
-    std::vector<u8> report(g_output_bytes, 0); // [0] = id de relatorio 0
-    std::memcpy(report.data() + 1, data, std::min<u32>(length, g_output_bytes - 1));
+    std::vector<u8> report(g_output_bytes, 0);
+    const u32 offset = g_output_bytes >= 33 ? 1u : 0u; // [0] = id de relatorio 0 quando o driver inclui o byte de ID
+    std::memcpy(report.data() + offset, data, std::min<u32>(length, g_output_bytes - offset));
     OVERLAPPED overlapped{};
     overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     DWORD written = 0;

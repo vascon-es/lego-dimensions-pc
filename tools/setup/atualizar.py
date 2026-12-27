@@ -33,6 +33,7 @@ import ssl
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -42,17 +43,32 @@ API = 'https://api.github.com/repos/%s/releases/latest' % REPO
 ASSET_SUFFIX = '_Portable.zip'  # 4.0: nome em ingles (ate a 3.1: _portatil.zip, ainda aceito abaixo)
 KEEP_IF_PRESENT = {
     'launcher.ini',
+    'legotoypad.ini',
     'tools/legotoypad.ini',
+    'tools/legotoypad/legotoypad.ini',
     'tools/legotoypadcatalog.ini',
+    'jogadores.txt',
+    'mods/desligados.txt',
     'assets/portal.json',
+    'assets/toypad_last_state.json',
     'assets/trophy/npwr07423_00.xml',
     'assets/trophy/trophies.dat',
     'assets/trophy/.retro_done',
     'assets/savedata0/trophies.dat',
 }
+KEEP_SAVEDATA_TROPHY_RE = re.compile(r'^assets/savedata[^/]*/trophies\.dat$', re.IGNORECASE)
 CA_BUNDLE = os.path.join(os.path.dirname(__file__), 'cacert.pem')
 MERGE_LINES = {'assets/shaders_spv/pipeline_states.txt', 'assets/shaders_spv/pair_warm.tsv'}
 REQUIRED = {'LegoDimensionsLauncher.exe', 'build/lego_dimensions.exe'}
+
+
+def should_keep_existing(rel):
+    low = rel.casefold()
+    if low in KEEP_IF_PRESENT or KEEP_SAVEDATA_TROPHY_RE.match(low):
+        return True
+    if low.startswith('assets/trophy/sounds/') and os.path.basename(low) not in ('leia-me.txt', 'readme.txt', 'sons_leia-me.txt'):
+        return True
+    return False
 
 
 def _portuguese():
@@ -92,16 +108,25 @@ def current_version(root):
         return '0'
 
 
-def request(url):
-    return urllib.request.Request(url, headers={'User-Agent': 'LegoDimensionsPC-updater', 'Accept': 'application/vnd.github+json'})
+def request(url, accept_json=True, extra_headers=None):
+    headers = {'User-Agent': 'LegoDimensionsPC-updater/1.0'}
+    if accept_json:
+        headers['Accept'] = 'application/vnd.github+json'
+        headers['X-GitHub-Api-Version'] = '2022-11-28'
+        token = os.environ.get('GITHUB_TOKEN') or os.environ.get('GH_TOKEN')
+        if token:
+            headers['Authorization'] = 'Bearer ' + token.strip()
+    if extra_headers:
+        headers.update(extra_headers)
+    return urllib.request.Request(url, headers=headers)
 
 
-def open_url(url, timeout):
-    req = request(url)
+def open_url(url, timeout, accept_json=True, extra_headers=None):
+    req = request(url, accept_json=accept_json, extra_headers=extra_headers)
     try:
         return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.URLError as e:
-        if not isinstance(e.reason, ssl.SSLCertVerificationError) or not os.path.isfile(CA_BUNDLE):
+        if not isinstance(e.reason, ssl.SSLError) or not os.path.isfile(CA_BUNDLE):
             raise
         # Em algumas instalacoes do Windows/Wine, o Python portatil nao encontra as raizes do sistema.
         # A copia publica de raizes da Mozilla tambem exige certificado e nome de servidor validos.
@@ -109,10 +134,84 @@ def open_url(url, timeout):
         return urllib.request.urlopen(req, timeout=timeout, context=context)
 
 
-def latest_release():
+def _load_update_cache(root):
+    path = os.path.join(root, 'build', 'update_cache.json')
     try:
-        with open_url(API, timeout=30) as r:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+            if isinstance(data, dict) and data.get('repo') == REPO and isinstance(data.get('release'), dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_update_cache(root, etag, release):
+    path = os.path.join(root, 'build', 'update_cache.json')
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump({'repo': REPO, 'etag': etag or '', 'release': release}, f)
+    except OSError:
+        pass
+
+
+def _latest_release_web_fallback():
+    """Fallback without GitHub REST API rate limits (follows github.com/<repo>/releases/latest redirect)."""
+    url = 'https://github.com/%s/releases/latest' % REPO
+    with open_url(url, timeout=30, accept_json=False) as r:
+        final_url = r.geturl()
+    m = re.search(r'/releases/tag/([^/?#]+)', final_url)
+    if not m:
+        raise RuntimeError('unexpected redirect URL: %s' % final_url)
+    tag = urllib.parse.unquote(m.group(1))
+    ver = tag.lstrip('vV')
+    # Try standard portable zip asset naming directly via releases/download/<tag>/
+    candidates = [
+        'LEGO_Dimensions_PC_Portable.zip',
+        'LEGO_Dimensions_PC_%s_Portable.zip' % ver,
+        'LEGO_Dimensions_PC_v%s_Portable.zip' % ver,
+    ]
+    for name in candidates:
+        dl = 'https://github.com/%s/releases/download/%s/%s' % (REPO, tag, name)
+        try:
+            req = request(dl, accept_json=False)
+            req.method = 'HEAD'
+            try:
+                resp = urllib.request.urlopen(req, timeout=20)
+            except urllib.error.URLError as e:
+                if not isinstance(e.reason, ssl.SSLError) or not os.path.isfile(CA_BUNDLE):
+                    raise
+                resp = urllib.request.urlopen(req, timeout=20, context=ssl.create_default_context(cafile=CA_BUNDLE))
+            size = int(resp.headers.get('Content-Length') or 0)
+            resp.close()
+            return {'tag_name': tag, 'body': '', 'assets': [{'name': name, 'browser_download_url': dl, 'size': size}]}
+        except Exception:
+            continue
+    return {'tag_name': tag, 'body': '', 'assets': [{'name': candidates[0], 'browser_download_url': 'https://github.com/%s/releases/latest/download/%s' % (REPO, candidates[0]), 'size': 0}]}
+
+
+def latest_release(root=ROOT):
+    cache = _load_update_cache(root)
+    extra = {'If-None-Match': cache['etag']} if cache.get('etag') else None
+    release = None
+    try:
+        with open_url(API, timeout=30, accept_json=True, extra_headers=extra) as r:
             release = json.load(r)
+            _save_update_cache(root, r.headers.get('ETag'), release)
+    except urllib.error.HTTPError as e:
+        if e.code == 304 and cache.get('release'):
+            release = cache['release']
+        elif e.code in (403, 429):
+            # Rate limited (60 req/hr per IP): fall back to web redirect endpoint which has no API quota.
+            try:
+                release = _latest_release_web_fallback()
+            except Exception as web_err:
+                fail(T('nao consegui falar com o GitHub (%s; fallback: %s). Confira a internet e tente de novo.' % (e, web_err),
+                       'could not reach GitHub (%s; fallback: %s). Check the internet connection and try again.' % (e, web_err)))
+        else:
+            fail(T('nao consegui falar com o GitHub (%s). Confira a internet e tente de novo.' % e,
+                   'could not reach GitHub (%s). Check the internet connection and try again.' % e))
     except Exception as e:
         fail(T('nao consegui falar com o GitHub (%s). Confira a internet e tente de novo.' % e,
                'could not reach GitHub (%s). Check the internet connection and try again.' % e))
@@ -144,7 +243,7 @@ def download(asset, target):
     total = asset.get('size') or 0
     digest = hashlib.sha256()
     got = 0
-    with open_url(asset['browser_download_url'], timeout=60) as r, open(target, 'wb') as out:
+    with open_url(asset['browser_download_url'], timeout=60, accept_json=False) as r, open(target, 'wb') as out:
         while True:
             block = r.read(1 << 20)
             if not block:
@@ -225,7 +324,7 @@ def apply(zip_path, root):
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 continue
             exists = os.path.isfile(path)
-            if exists and rel.casefold() in KEEP_IF_PRESENT:
+            if exists and should_keep_existing(rel):
                 kept += 1
                 continue
             data = z.read(info)
@@ -258,7 +357,7 @@ def main():
     args = parser.parse_args()
     current = current_version(args.root)
     progress(2, T('Procurando atualizacoes no GitHub...', 'Looking for updates on GitHub...'))
-    release, asset = latest_release()
+    release, asset = latest_release(args.root)
     latest = release.get('tag_name', '').lstrip('vV')
     if version_tuple(latest) <= version_tuple(current):
         print('SEM_ATUALIZACAO %s' % current, flush=True)

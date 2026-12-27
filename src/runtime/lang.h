@@ -44,8 +44,23 @@ inline int& GameChoice() {
     return code;
 }
 
-// `--lang pt|en|es|fr|de|it|nl|da`: fora pt, os textos do port ficam em ingles.
+// `--lang pt|en|es|es-mx|fr|de|it|nl|da`: fora pt, os textos do port ficam em ingles.
 inline void SetFromCode(const char* code) {
+    if (!code || !*code) {
+        Choice() = -1;
+        return;
+    }
+    static const struct {
+        const char* name;
+        int ps4;
+    } kExactCodes[] = {{"es-mx", 20}, {"es_mx", 20}, {"es-419", 20}, {"es-la", 20}, {"mex", 20}};
+    for (const auto& entry : kExactCodes) {
+        if (!_stricmp(code, entry.name)) {
+            Choice() = 0;
+            GameChoice() = entry.ps4;
+            return;
+        }
+    }
     static const struct {
         const char* name;
         int ps4;

@@ -162,12 +162,38 @@ void Install(fs::path dest, bool desktop) {
         }
     }
     Step(ui::T(L"Extraindo (pode levar um minuto)...", L"Extracting (this can take a minute)..."), 45);
+    // Preserve user configs and trophy progress if installing over an existing directory (issues #21, #22).
+    const fs::path keep_rel[] = {
+        L"launcher.ini",
+        L"tools\\LegoToypad.ini",
+        L"tools\\LegoToypadCatalog.ini",
+        L"assets\\portal.json",
+        L"assets\\toypad_last_state.json",
+        L"assets\\trophy\\NPWR07423_00.xml",
+        L"assets\\trophy\\trophies.dat",
+        L"assets\\trophy\\.retro_done",
+        L"assets\\savedata0\\trophies.dat",
+    };
+    const fs::path keep_dir = fs::path(temp) / L"lego_dimensions_pc_keep";
+    fs::remove_all(keep_dir, ec);
+    std::vector<fs::path> preserved;
+    for (const fs::path& rel : keep_rel) {
+        const fs::path src = dest / rel;
+        if (fs::is_regular_file(src, ec)) {
+            const fs::path dst = keep_dir / rel;
+            fs::create_directories(dst.parent_path(), ec);
+            if (fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec)) {
+                preserved.push_back(rel);
+            }
+        }
+    }
     wchar_t system[MAX_PATH];
     GetSystemDirectoryW(system, MAX_PATH);
     std::wstring command = L"\"" + (fs::path(system) / L"tar.exe").wstring() + L"\" -xf \"" + zip.wstring() + L"\" -C \"" + dest.wstring() + L"\"";
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        fs::remove_all(keep_dir, ec);
         fail(ui::T(L"Nao achei o tar.exe do Windows (Windows 10 1803 ou mais novo).", L"Windows tar.exe was not found (Windows 10 1803 or newer is required)."));
         return;
     }
@@ -177,6 +203,13 @@ void Install(fs::path dest, bool desktop) {
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     DeleteFileW(zip.c_str());
+    for (const fs::path& rel : preserved) {
+        const fs::path src = keep_dir / rel;
+        const fs::path dst = dest / rel;
+        fs::create_directories(dst.parent_path(), ec);
+        fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+    }
+    fs::remove_all(keep_dir, ec);
     if (code != 0 || !fs::is_regular_file(dest / L"LegoDimensionsLauncher.exe", ec)) {
         fail(std::wstring(ui::T(L"A extracao falhou (codigo ", L"Extraction failed (code ")) + std::to_wstring(code) + ui::T(L"). Ha espaco no disco?", L"). Is there enough disk space?"));
         return;
@@ -241,14 +274,27 @@ int Uninstall() {
     RegDeleteTreeW(HKEY_CURRENT_USER, kUninstallKey);
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
         const fs::path p = it->path();
-        if (p.filename() == L"Desinstalar.exe" || (keep_saves && (p.filename() == L"saves_backup" || p.filename() == L"mods" || p.filename() == L"jogadores.txt"))) { // Fase 63/64/65: backups do LD PC Transfer, mods, apelidos
+        const std::wstring name = p.filename().wstring();
+        if (name == L"Desinstalar.exe" ||
+            (keep_saves && (name == L"saves_backup" || name == L"mods" || name == L"jogadores.txt" || name == L"launcher.ini"))) {
             continue;
         }
-        if (keep_saves && p.filename() == L"assets") {
+        if (keep_saves && name == L"assets") {
             for (fs::directory_iterator a(p, ec), aend; !ec && a != aend; a.increment(ec)) {
-                if (a->path().filename() != L"savedata0") {
+                const std::wstring aname = a->path().filename().wstring();
+                if (aname.rfind(L"savedata", 0) != 0 && aname != L"trophy" && aname != L"portal.json" && aname != L"toypad_last_state.json") {
                     std::error_code e2;
                     fs::remove_all(a->path(), e2);
+                }
+            }
+            continue;
+        }
+        if (keep_saves && name == L"tools") {
+            for (fs::directory_iterator t(p, ec), tend; !ec && t != tend; t.increment(ec)) {
+                const std::wstring tname = t->path().filename().wstring();
+                if (_wcsicmp(tname.c_str(), L"LegoToypad.ini") != 0 && _wcsicmp(tname.c_str(), L"LegoToypadCatalog.ini") != 0) {
+                    std::error_code e2;
+                    fs::remove_all(t->path(), e2);
                 }
             }
             continue;
@@ -256,8 +302,10 @@ int Uninstall() {
         std::error_code e2;
         fs::remove_all(p, e2);
     }
-    // o proprio desinstalador (e a pasta, se ficou vazia) saem depois que este processo fechar
-    std::wstring command = L"cmd.exe /c ping 127.0.0.1 -n 3 >nul & del /f /q \"" + g_self + L"\" & rmdir \"" + dir.wstring() + L"\"";
+    // Pass paths through environment variables so special characters (&, %, quotes) in install paths cannot inject into cmd.exe.
+    SetEnvironmentVariableW(L"LD_UNINST_SELF", g_self.c_str());
+    SetEnvironmentVariableW(L"LD_UNINST_DIR", dir.wstring().c_str());
+    std::wstring command = L"cmd.exe /c ping 127.0.0.1 -n 3 >nul & del /f /q \"%LD_UNINST_SELF%\" & rmdir \"%LD_UNINST_DIR%\"";
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
     if (CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {

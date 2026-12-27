@@ -219,9 +219,12 @@ void TrophyManager::PlayPreviewSound() {
 
 void TrophyManager::PlayTrophySound(char type) {
     std::string choice, style;
+    std::filesystem::path root_path;
     {
         std::lock_guard lock(m_mutex);
-        choice = m_sound_type, style = m_popup_style;
+        choice = m_sound_type;
+        style = m_popup_style;
+        root_path = m_root_path;
     }
     if (choice == "off" || choice == "desligado" || choice == "none") {
         return;
@@ -235,7 +238,7 @@ void TrophyManager::PlayTrophySound(char type) {
 
     // 1) o som que o jogador colocou: assets\trophy\sounds\<estilo>_<grau>.wav / .mp3 (ex.: ps5_platinum), depois <estilo>
     std::error_code ec;
-    const auto sounds = m_root_path / "assets" / "trophy" / "sounds";
+    const auto sounds = root_path / "assets" / "trophy" / "sounds";
     const char* tier = type == 'P' ? "_platinum" : type == 'G' ? "_gold" : type == 'S' ? "_silver" : "_bronze";
     for (const std::string& name : {file + tier, file}) {
         if (const auto wav = sounds / (name + ".wav"); std::filesystem::exists(wav, ec)) {
@@ -248,7 +251,7 @@ void TrophyManager::PlayTrophySound(char type) {
         }
     }
     // 2) o som personalizado antigo (um para todos)
-    if (const auto custom = m_root_path / "assets" / "custom_trophy" / "trophy.wav"; std::filesystem::exists(custom, ec)) {
+    if (const auto custom = root_path / "assets" / "custom_trophy" / "trophy.wav"; std::filesystem::exists(custom, ec)) {
         PlaySoundW(custom.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
         return;
     }
@@ -418,44 +421,56 @@ void TrophyManager::LoadTrophyXml() {
                 }
             }
             log::Tagged("TROPHY", "Loaded/merged trophies.dat from %s (%u in file)", p.string().c_str(), c);
-            break;
         }
     }
 }
 
 void TrophyManager::SaveTrophyXml() {
-    std::ofstream out(m_xml_path, std::ios::trunc);
-    if (!out) return;
-
-    out << "<?xml version=\"1.0\"?>\n";
-    out << "<trophyconf version=\"1.1\" platform=\"ps4\" policy=\"large\">\n";
-    out << "\t<npcommid>NPWR07423_00</npcommid>\n";
-    out << "\t<trophyset-version>01.09</trophyset-version>\n";
-    out << "\t<parental-level license-area=\"default\">0</parental-level>\n";
-    for (int g = 1; g <= 13; ++g) {
-        char buf[16];
-        std::snprintf(buf, sizeof(buf), "%03d", g);
-        out << "\t<group id=\"" << buf << "\" />\n";
-    }
-
-    size_t count = 0;
-    const TrophyDef* defs = GetTrophyDefs(&count);
-    for (size_t i = 0; i < count; ++i) {
-        const auto& d = defs[i];
-        char id_str[16];
-        std::snprintf(id_str, sizeof(id_str), "%03d", d.id);
-        const bool unlocked = IsUnlocked(d.id);
-        const char* pid = d.id == 0 ? "-1" : "000";
-
-        out << "\t<trophy id=\"" << id_str << "\" hidden=\"no\" ttype=\"" << d.type << "\" pid=\"" << pid << "\"";
-        if (unlocked) {
-            out << " unlockstate=\"true\" timestamp=\"" << m_timestamps[d.id] << "\"";
+    auto atomic_replace = [](const std::filesystem::path& tmp, const std::filesystem::path& dst) {
+        if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            std::error_code ec;
+            std::filesystem::rename(tmp, dst, ec);
         }
-        out << " />\n";
-    }
-    out << "</trophyconf>\n";
+    };
 
-    // Write binary trophies.dat
+    const auto xml_tmp = m_xml_path.wstring() + L".tmp";
+    {
+        std::ofstream out(xml_tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+
+        out << "<?xml version=\"1.0\"?>\n";
+        out << "<trophyconf version=\"1.1\" platform=\"ps4\" policy=\"large\">\n";
+        out << "\t<npcommid>NPWR07423_00</npcommid>\n";
+        out << "\t<trophyset-version>01.09</trophyset-version>\n";
+        out << "\t<parental-level license-area=\"default\">0</parental-level>\n";
+        for (int g = 1; g <= 13; ++g) {
+            char buf[16];
+            std::snprintf(buf, sizeof(buf), "%03d", g);
+            out << "\t<group id=\"" << buf << "\" />\n";
+        }
+
+        size_t count = 0;
+        const TrophyDef* defs = GetTrophyDefs(&count);
+        for (size_t i = 0; i < count; ++i) {
+            const auto& d = defs[i];
+            char id_str[16];
+            std::snprintf(id_str, sizeof(id_str), "%03d", d.id);
+            const bool unlocked = IsUnlocked(d.id);
+            const char* pid = d.id == 0 ? "-1" : "000";
+
+            out << "\t<trophy id=\"" << id_str << "\" hidden=\"no\" ttype=\"" << d.type << "\" pid=\"" << pid << "\"";
+            if (unlocked) {
+                out << " unlockstate=\"true\" timestamp=\"" << m_timestamps[d.id] << "\"";
+            }
+            out << " />\n";
+        }
+        out << "</trophyconf>\n";
+        out.flush();
+        if (!out.good()) return;
+    }
+    atomic_replace(xml_tmp, m_xml_path);
+
+    // Write binary trophies.dat atomically to all locations
     uint32_t total_unlocked = 0;
     for (int i = 0; i < 4; ++i) {
         uint32_t w = m_flags[i];
@@ -474,12 +489,21 @@ void TrophyManager::SaveTrophyXml() {
     for (const auto& p : dat_paths) {
         std::error_code ec;
         std::filesystem::create_directories(p.parent_path(), ec);
-        std::ofstream dat(p, std::ios::binary | std::ios::trunc);
-        if (dat) {
-            dat.write("LDT1", 4);
-            dat.write(reinterpret_cast<const char*>(&total_unlocked), 4);
-            dat.write(reinterpret_cast<const char*>(m_flags), sizeof(m_flags));
-            dat.write(reinterpret_cast<const char*>(m_timestamps), sizeof(m_timestamps));
+        const std::filesystem::path tmp = p.wstring() + L".tmp";
+        bool ok = false;
+        {
+            std::ofstream dat(tmp, std::ios::binary | std::ios::trunc);
+            if (dat) {
+                dat.write("LDT1", 4);
+                dat.write(reinterpret_cast<const char*>(&total_unlocked), 4);
+                dat.write(reinterpret_cast<const char*>(m_flags), sizeof(m_flags));
+                dat.write(reinterpret_cast<const char*>(m_timestamps), sizeof(m_timestamps));
+                dat.flush();
+                ok = dat.good();
+            }
+        }
+        if (ok) {
+            atomic_replace(tmp, p);
         }
     }
 }

@@ -803,10 +803,13 @@ def run_tool(snap, out_dir):
     r = subprocess.run([TOOL, BIN, out_dir, '--pairs-only', snap], cwd=ROOT, capture_output=True, text=True,
                        encoding='utf-8', errors='replace', creationflags=0x00004000)  # BELOW_NORMAL_PRIORITY_CLASS
     if r.returncode:
-        detail = (r.stderr.strip() or r.stdout.strip())[-2000:]
+        # Combine BOTH stdout and stderr: shader_compiler_tool prints ERROR: lines to stdout/stderr,
+        # and under Wine/Proton stderr often contains unrelated fixme: lines that previously hid stdout errors (issue #12).
+        parts = [p for p in (r.stdout.strip(), r.stderr.strip()) if p]
+        detail = '\n'.join(parts)[-2000:]
         raise RuntimeError(f'{os.path.basename(TOOL)}: {os.path.basename(snap)} (exit code {r.returncode}) {detail}')
-    last = [l for l in r.stdout.splitlines() if l.startswith('PARES')]
-    failures = [l.strip() for l in r.stdout.splitlines() if l.strip().startswith('par ')]
+    last = [l for l in r.stdout.splitlines() if l.startswith(('PARES', 'UI PAIRS', 'PAIRS'))]
+    failures = [l.strip() for l in r.stdout.splitlines() if l.strip().startswith(('par ', 'pair '))]
     return (last[-1] if last else 'sem resumo (codigo %d)' % r.returncode), failures
 
 

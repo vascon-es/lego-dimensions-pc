@@ -124,6 +124,8 @@ const Language kLanguages[] = {
     {L"en", L"English", L"English"},
     // 4.5.1: castelhano (codigo 3 do PS4); as vozes vem do pacote de idioma do PS3 (mods\idiomas_ps3_es_it)
     {L"es", L"Espa\u00f1ol (Castellano)", L"Espa\u00f1ol (Castellano)"},
+    // Issue #42: espanhol latino-americano (codigo 20 do PS4, nativo no dump americano CUSA00935)
+    {L"es-mx", L"Espa\u00f1ol (Latinoam\u00e9rica)", L"Espa\u00f1ol (Latinoam\u00e9rica)"},
     {L"fr", L"Fran\u00e7ais", L"Fran\u00e7ais"},
     {L"de", L"Deutsch", L"Deutsch"},
     {L"it", L"Italiano", L"Italiano"},
@@ -311,44 +313,51 @@ bool HasPatchDats(const fs::path& dir) {
 }
 
 int CountDlcs(const fs::path& dir) {
-    int n = 0;
-    std::error_code ec;
-    if (dir.empty() || !fs::is_directory(dir, ec)) {
-        return 0;
-    }
-    for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
-         !ec && it != end; it.increment(ec)) {
-        std::error_code status_ec;
-        n += fs::is_regular_file(it->path() / L"sce_sys" / L"param.sfo", status_ec);
-    }
-    return n;
+    return static_cast<int>(game_region::AddcontPacks(dir).size());
 }
 
 fs::path FindDlc(const fs::path& game) {
-    std::error_code ec;
     if (game.empty()) {
         return {};
     }
+    const std::string tid = game_region::TitleId(game);
+    const std::wstring wtid(tid.begin(), tid.end());
     const std::wstring name = game.filename().wstring();
-    for (const fs::path& dir : {game / L"dlcs", game / L"Dlcs",
-                                game.parent_path() / L"dlcs" / name,
-                                game.parent_path() / L"Dlcs" / name,
-                                game.parent_path() / L"addcont" / name,
-                                game / L"addcont" / name,
-                                game.parent_path() / L"Dlcs" / L"CUSA00935",
-                                game.parent_path() / L"Dlcs" / L"CUSA01176",
-                                game.parent_path() / L"dlcs" / L"CUSA00935",
-                                game.parent_path() / L"dlcs" / L"CUSA01176"}) {
+    std::vector<fs::path> candidates = {
+        game / L"dlcs",
+        game / L"Dlcs",
+        game.parent_path() / L"dlcs" / name,
+        game.parent_path() / L"Dlcs" / name,
+        game.parent_path() / L"addcont" / name,
+        game / L"addcont" / name,
+    };
+    if (!wtid.empty()) {
+        candidates.push_back(game.parent_path() / L"addcont" / wtid);
+        candidates.push_back(game / L"addcont" / wtid);
+        candidates.push_back(game.parent_path() / L"Dlcs" / wtid);
+        candidates.push_back(game.parent_path() / L"dlcs" / wtid);
+    } else {
+        candidates.push_back(game.parent_path() / L"Dlcs" / L"CUSA01176");
+        candidates.push_back(game.parent_path() / L"Dlcs" / L"CUSA00935");
+        candidates.push_back(game.parent_path() / L"dlcs" / L"CUSA01176");
+        candidates.push_back(game.parent_path() / L"dlcs" / L"CUSA00935");
+    }
+    for (const fs::path& dir : candidates) {
         if (CountDlcs(dir) > 0) {
             return dir;
         }
     }
     wchar_t appdata[MAX_PATH];
     if (GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH)) {
+        if (const fs::path matched = game_region::Addcont(game, appdata); !matched.empty() && CountDlcs(matched) > 0) {
+            return matched;
+        }
         const fs::path shadps4 = fs::path(appdata) / L"shadPS4" / L"addcont";
         if (CountDlcs(shadps4 / name) > 0) return shadps4 / name;
-        if (CountDlcs(shadps4 / L"CUSA00935") > 0) return shadps4 / L"CUSA00935";
-        if (CountDlcs(shadps4 / L"CUSA01176") > 0) return shadps4 / L"CUSA01176";
+        if (wtid.empty()) {
+            if (CountDlcs(shadps4 / L"CUSA01176") > 0) return shadps4 / L"CUSA01176";
+            if (CountDlcs(shadps4 / L"CUSA00935") > 0) return shadps4 / L"CUSA00935";
+        }
     }
     return {};
 }
@@ -614,6 +623,17 @@ bool RunCommand(std::wstring command, Task task, const wchar_t* fail_pt, const w
                 PostMessageW(g_main, WM_APP_LINE, 0, reinterpret_cast<LPARAM>(text));
             }
         }
+        if (!pending.empty()) {
+            while (!pending.empty() && pending.back() == '\r') {
+                pending.pop_back();
+            }
+            if (!pending.empty()) {
+                const int n = MultiByteToWideChar(CP_UTF8, 0, pending.c_str(), static_cast<int>(pending.size()), nullptr, 0);
+                auto* text = new std::wstring(n, L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, pending.c_str(), static_cast<int>(pending.size()), text->data(), n);
+                PostMessageW(g_main, WM_APP_LINE, 0, reinterpret_cast<LPARAM>(text));
+            }
+        }
         WaitForSingleObject(pi.hProcess, INFINITE);
         DWORD code = 1;
         GetExitCodeProcess(pi.hProcess, &code);
@@ -783,6 +803,9 @@ void OnLine(const std::wstring& line) {
     }
     if (line.rfind(L"ERRO ", 0) == 0) {
         AppendLog(std::wstring(ui::T(L"ERRO: ", L"ERROR: ")) + line.substr(5));
+        if (g_task == Task::kCheck && !g_manual_check) {
+            return; // Keep background startup update-check errors quiet instead of popping up a modal dialog (issue #25).
+        }
         g_step = std::wstring(ui::T(L"Erro: ", L"Error: ")) + line.substr(5);
         Redraw();
         MessageBoxW(g_main, line.substr(5).c_str(), L"LEGO Dimensions PC", MB_ICONERROR);
@@ -2351,9 +2374,12 @@ void OpenTrophiesDialog() {
         dat.read(magic, 4);
         if (std::memcmp(magic, "LDT1", 4) == 0) {
             uint32_t c = 0;
+            uint32_t file_flags[4] = {};
             dat.read(reinterpret_cast<char*>(&c), 4);
-            dat.read(reinterpret_cast<char*>(flags), 16);
-            break;
+            dat.read(reinterpret_cast<char*>(file_flags), 16);
+            for (int i = 0; i < 4; ++i) {
+                flags[i] |= file_flags[i];
+            }
         }
     }
     if (flags[0] == 0 && flags[1] == 0 && flags[2] == 0 && flags[3] == 0) {
@@ -4345,16 +4371,21 @@ bool HttpGetToStream(const std::wstring& url, std::ostream* out, std::string* te
                                                    WINHTTP_DEFAULT_ACCEPT_TYPES, parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0)) {
             if (WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
                 WinHttpReceiveResponse(request, nullptr)) {
-                std::vector<char> buffer(1 << 16);
-                DWORD available = 0;
-                ok = true;
-                while (WinHttpQueryDataAvailable(request, &available) && available > 0) {
-                    DWORD read = 0;
-                    if (!WinHttpReadData(request, buffer.data(), static_cast<DWORD>(buffer.size()), &read) || !read) break;
-                    if (out) out->write(buffer.data(), read);
-                    if (text) text->append(buffer.data(), read);
+                DWORD status_code = 0, status_size = sizeof(status_code);
+                if (WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                        WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_size, WINHTTP_NO_HEADER_INDEX) &&
+                    status_code >= 200 && status_code < 300) {
+                    std::vector<char> buffer(1 << 16);
+                    DWORD available = 0;
+                    ok = true;
+                    while (WinHttpQueryDataAvailable(request, &available) && available > 0) {
+                        DWORD read = 0;
+                        if (!WinHttpReadData(request, buffer.data(), static_cast<DWORD>(buffer.size()), &read) || !read) break;
+                        if (out) out->write(buffer.data(), read);
+                        if (text) text->append(buffer.data(), read);
+                    }
+                    if (out && !out->good()) ok = false;
                 }
-                if (out && !out->good()) ok = false;
             }
             WinHttpCloseHandle(request);
         }

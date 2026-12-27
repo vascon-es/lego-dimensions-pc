@@ -214,10 +214,35 @@ u64 DirectoryBlocks(const std::filesystem::path& dir) {
     return (bytes + kBlockSize - 1) / kBlockSize;
 }
 
+s64 DirectoryLatestUnixTime(const std::filesystem::path& dir) {
+    std::error_code ec;
+    std::filesystem::file_time_type latest{};
+    bool any = false;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const auto t = entry.last_write_time(ec);
+        if (!ec && (!any || t > latest)) {
+            latest = t;
+            any = true;
+        }
+    }
+    if (!any) {
+        latest = std::filesystem::last_write_time(dir, ec);
+        if (ec) return 0;
+    }
+    const auto sys_now = std::chrono::system_clock::now();
+    const auto file_now = std::filesystem::file_time_type::clock::now();
+    const auto sys_t = std::chrono::time_point_cast<std::chrono::seconds>(latest - file_now + sys_now);
+    return static_cast<s64>(sys_t.time_since_epoch().count());
+}
+
 Param LoadParam(const std::filesystem::path& dir) {
     Param param{};
     std::ifstream in(dir / "sce_sys" / "param.bin", std::ios::binary);
     in.read(reinterpret_cast<char*>(&param), sizeof(param));
+    if (param.mtime == 0) {
+        param.mtime = DirectoryLatestUnixTime(dir);
+    }
     return param;
 }
 
@@ -249,8 +274,8 @@ HLE_IMPL(int, sceSaveDataInitialize, const void* param) {
 HLE_OVERRIDE(sceSaveDataInitialize);
 
 HLE_IMPL(int, sceSaveDataDirNameSearch, const SearchCond* cond, SearchResult* result) {
-    // 4.5.4: o convidado ainda esta baixando o save do dono: a lista de saves da tela inicial espera (ate 20 s no total)
-    static int waited_ms = 0;
+    // 4.5.4: o convidado ainda esta baixando o save do dono: a lista de saves da tela inicial espera (ate 20 s por busca)
+    int waited_ms = 0;
     if (g_download_pending && waited_ms < 20000) {
         log::Tagged("GAME STATE", "save search waiting for the room owner's campaign save...");
         while (g_download_pending && waited_ms < 20000) {
@@ -265,15 +290,31 @@ HLE_IMPL(int, sceSaveDataDirNameSearch, const SearchCond* cond, SearchResult* re
     if (!cond || !result) {
         return kErrorParameter;
     }
-    std::vector<std::string> names;
+    struct Entry {
+        std::string name;
+        s64 mtime = 0;
+    };
+    std::vector<Entry> entries;
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(SavesRoot(), ec)) {
         const std::string name = entry.path().filename().string();
         if (entry.is_directory(ec) && name.size() < sizeof(DirName::data)) {
-            names.push_back(name);
+            entries.push_back({name, LoadParam(entry.path()).mtime});
         }
     }
-    std::sort(names.begin(), names.end());
+    const bool by_mtime = cond->key == 3; // SCE_SAVE_DATA_SORT_KEY_MTIME
+    const bool desc = cond->order == 1;   // SCE_SAVE_DATA_SORT_ORDER_DESCENT
+    std::sort(entries.begin(), entries.end(), [by_mtime, desc](const Entry& a, const Entry& b) {
+        if (by_mtime && a.mtime != b.mtime) {
+            return desc ? a.mtime > b.mtime : a.mtime < b.mtime;
+        }
+        return desc ? a.name > b.name : a.name < b.name;
+    });
+    std::vector<std::string> names;
+    names.reserve(entries.size());
+    for (const auto& e : entries) {
+        names.push_back(e.name);
+    }
     result->hit_num = static_cast<u32>(names.size());
     result->set_num = 0;
     for (u32 i = 0; result->dir_names && i < result->dir_names_num && i < names.size(); ++i) {
@@ -1014,8 +1055,11 @@ HLE_IMPL(int, sceSaveDataDialogOpen, const SaveDataDialogParam* param) {
     if (param->mode == 1 && g_save_ui_enabled && videoout::WindowHandle() && BuildSaveList(param, &ui)) {
         HLE_TRACE("mode=1 (list) type=%d: %zu item(s)%s -> selection window opened", param->disp_type, ui.entries.size(),
                   param->items->new_item ? ", with \"new save\"" : "");
+        {
+            std::lock_guard lock(g_mutex);
+            g_dialog_was_list = true;
+        }
         g_save_dialog_status = kStatusRunning;
-        g_dialog_was_list = true;
         std::thread(SaveDialogThread, std::move(ui)).detach();
         return err::OK;
     }
