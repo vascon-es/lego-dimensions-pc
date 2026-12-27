@@ -695,12 +695,46 @@ HLE_IMPL(int, scePadReadState, int handle, PadData* data, u64 guest_rbp) {
         ReadKeyboard(in);
     }
     ReadScript(in);
-    static std::atomic<bool> catalog_button_held{false}, catalog_button_consumed{false};
+    // Select/Back/TouchPad: short tap (<350ms) opens Quick-Swap HUD; hold (>=350ms) opens full Toypad catalog.
+    static bool select_down = false;
+    static bool select_hold_fired = false;
+    static bool select_wait_release = false;
+    static ULONGLONG select_press_ms = 0;
+    constexpr ULONGLONG kSelectHoldMs = 350;
+    const bool toypad_owned = videoout::ToypadOwnsInput();
     const bool catalog_button = (in.buttons & kTouchPad) != 0;
-    if (!catalog_button_held.exchange(catalog_button)) {
-        catalog_button_consumed = catalog_button && videoout::RequestToypadCatalog();
+    if (toypad_owned) {
+        select_down = false;
+        select_hold_fired = false;
+        select_wait_release = true;
+    } else if (select_wait_release) {
+        if (!catalog_button) {
+            select_wait_release = false;
+        } else {
+            in.buttons &= ~kTouchPad;
+        }
+    } else if (videoout::HasToypadCatalog()) {
+        const ULONGLONG now_ms = GetTickCount64();
+        if (catalog_button) {
+            if (!select_down) {
+                select_down = true;
+                select_hold_fired = false;
+                select_press_ms = now_ms;
+            } else if (!select_hold_fired && (now_ms - select_press_ms) >= kSelectHoldMs) {
+                select_hold_fired = true;
+                if (videoout::RequestToypadCatalog(false)) {
+                    select_wait_release = true;
+                }
+            }
+            in.buttons &= ~kTouchPad;
+        } else if (select_down) {
+            if (!select_hold_fired) {
+                videoout::RequestToypadCatalog(true);
+            }
+            select_down = false;
+            select_hold_fired = false;
+        }
     }
-    if (catalog_button_consumed.load()) in.buttons &= ~kTouchPad;
 
     // Menu de Configuracoes de Video / Imagem (L3 + R3 no controle)
     static bool s_menu_combo_held = false;

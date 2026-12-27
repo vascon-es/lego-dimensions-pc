@@ -116,7 +116,8 @@ void HandleLogsMenuController(u32 pressed_buttons);
 bool WindowHasFocus();
 bool ToypadOwnsInput();
 void ConfigureToypadCatalog(const std::filesystem::path& root, int port);
-bool RequestToypadCatalog();
+bool HasToypadCatalog();
+bool RequestToypadCatalog(bool quick_swap = false);
 // HWND da janela do jogo (nullptr se nao ha janela): dona dos dialogos do port.
 void* WindowHandle();
 

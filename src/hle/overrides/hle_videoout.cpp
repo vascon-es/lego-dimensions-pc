@@ -2624,27 +2624,31 @@ bool StartCatalogInBackground() {
     return true;
 }
 
-// So considera o pedido atendido depois que o painel aparece e assume a entrada.
+// So considera o pedido atendido depois que o painel assume a entrada (catalogo ou Quick-Swap HUD).
 bool CatalogOpened(HWND game, HWND panel) {
-    if (!panel || !IsWindowVisible(panel) || GetPropW(panel, toypad_catalog::kInputOwnerProperty) != game) return false;
+    if (!panel || GetPropW(panel, toypad_catalog::kInputOwnerProperty) != game) return false;
     g_toypad_input_window.store(panel, std::memory_order_relaxed);
     return true;
 }
 
-bool SendCatalogOpen(HWND game, HWND panel) {
+std::atomic<bool> g_toypad_open_quick_swap{false};
+
+bool SendCatalogOpen(HWND game, HWND panel, bool quick_swap) {
     if (!panel || GetForegroundWindow() != game) return false;
     g_toypad_input_window.store(panel, std::memory_order_relaxed);
-    return PostMessageW(panel, toypad_catalog::kControllerOpen, reinterpret_cast<WPARAM>(game), 0);
+    const LPARAM mode = static_cast<LPARAM>(quick_swap ? toypad_catalog::kOpenModeQuickSwap : toypad_catalog::kOpenModeCatalog);
+    return PostMessageW(panel, toypad_catalog::kControllerOpen, reinterpret_cast<WPARAM>(game), mode);
 }
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     static ULONGLONG catalog_open_until = 0;
     switch (msg) {
     case toypad_catalog::kControllerOpen: {
+        const bool quick_swap = g_toypad_open_quick_swap.load(std::memory_order_relaxed);
         const HWND foreground = GetForegroundWindow();
         if ((!foreground || foreground == hwnd) && !g_toypad_catalog_path.empty() && StartCatalogInBackground()) {
             const HWND panel = FindToypadPanelWindow();
-            if (!CatalogOpened(hwnd, panel) && !SendCatalogOpen(hwnd, panel)) {
+            if (!CatalogOpened(hwnd, panel) && !SendCatalogOpen(hwnd, panel, quick_swap)) {
                 catalog_open_until = GetTickCount64() + 15000;
                 if (SetTimer(hwnd, kToypadOpenTimer, 20, nullptr)) return 0;
             }
@@ -2669,7 +2673,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         if (wparam == kToypadOpenTimer) {
             const HWND panel = FindToypadPanelWindow();
             const HWND foreground = GetForegroundWindow();
-            if (CatalogOpened(hwnd, panel) || SendCatalogOpen(hwnd, panel) ||
+            const bool quick_swap = g_toypad_open_quick_swap.load(std::memory_order_relaxed);
+            if (CatalogOpened(hwnd, panel) || SendCatalogOpen(hwnd, panel, quick_swap) ||
                 (foreground && foreground != hwnd && foreground != panel) || GetTickCount64() >= catalog_open_until) {
                 KillTimer(hwnd, kToypadOpenTimer);
                 g_toypad_open_queued = false;
@@ -2761,7 +2766,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         break;
     case WM_KEYDOWN:
-        if (wparam == VK_TAB && !(lparam & (1LL << 30)) && !ToypadOwnsInput() && RequestToypadCatalog()) return 0;
+        if (wparam == VK_TAB && !(lparam & (1LL << 30)) && !ToypadOwnsInput() &&
+            RequestToypadCatalog((GetKeyState(VK_SHIFT) & 0x8000) == 0)) return 0;
         if (ToypadOwnsInput()) {
             // O Toy Pad fica sobre o jogo sem tomar o foco do Windows.
             const HWND panel = g_toypad_input_window.load(std::memory_order_relaxed);
@@ -5736,7 +5742,11 @@ void ConfigureToypadCatalog(const std::filesystem::path& root, int port) {
     }
 }
 
-bool RequestToypadCatalog() {
+bool HasToypadCatalog() {
+    return !g_toypad_catalog_path.empty() || FindToypadPanelWindow() != nullptr;
+}
+
+bool RequestToypadCatalog(bool quick_swap) {
     const HWND game = g_hwnd.load();
     if (!game) return false;
     const HWND foreground = GetForegroundWindow();
@@ -5744,9 +5754,10 @@ bool RequestToypadCatalog() {
     const HWND panel = FindToypadPanelWindow();
     if (!panel && g_toypad_catalog_path.empty()) return false;
     if (CatalogOpened(game, panel)) return false;
+    g_toypad_open_quick_swap.store(quick_swap, std::memory_order_relaxed);
     if (g_toypad_open_queued.exchange(true)) return true;
     // Com a janela ja pronta, a abertura independe da fila de mensagens do jogo.
-    if (SendCatalogOpen(game, panel)) {
+    if (SendCatalogOpen(game, panel, quick_swap)) {
         g_toypad_open_queued = false;
         return true;
     }
