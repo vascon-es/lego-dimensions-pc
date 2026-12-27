@@ -3107,15 +3107,17 @@ inline bool IsPerspectiveMatrix(const float* m, float* out_l0, float* out_l1) {
 // TAA (1.9.1): depois da proporcao, o deslocamento do quadro (jx, jy em NDC) entra na projecao: x / y do recorte += j * w.
 // `camera`: e o buffer de camera do VS de um desenho com profundidade - a matriz (sem o deslocamento) vai para o TAA.
 // 4.0: so acha a matriz da camera (mesmo teste do PatchProjection) e anota, sem mudar nada (multiplayer: nomes).
-void NoteCameraOnly(const u8* data, u32 bytes, u64 depth) {
+bool NoteCameraOnly(const u8* data, u32 bytes, u64 depth, float out_m[16]) {
     const float* f = reinterpret_cast<const float*>(data);
     for (u32 i = 0; i + 16 <= bytes / 4; i += 4) {
         const float* m = f + i;
         float l0 = 0.0f, l1 = 0.0f;
         if (!IsPerspectiveMatrix(m, &l0, &l1) || std::fabs(l0 / l1 - 0.5625f) > 0.004f) continue;
         render::NoteSceneCamera(m, depth);
-        return;
+        if (out_m) std::memcpy(out_m, m, 64);
+        return true;
     }
+    return false;
 }
 
 // Texto da interface no ultrawide: o VS do texto (kTextVs) recebe as posicoes ja em NDC 16:9, sem matriz - a correcao da
@@ -5518,14 +5520,17 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
             const u32 stride = (words[1] >> 16) & 0x3FFF;
             const u64 bytes = stride ? static_cast<u64>(stride) * words[2] : words[2];
             const bool is_camera_res = &r - info->resources.data() == info->camera_resource;
+            const bool camera_only_res = camera_only && is_camera_res;
             const bool unikitty_trail = r.stage == 0 && r.binding == 8 && bytes == 20 * sizeof(u32) && info->vs_hash == 0xc8a9fccb9a67d5d5ull;
             bool cb_hit = false;
             u32 cb_slot_idx = 0;
             if (allow_cb_cache && r.source != 3 && !unikitty_trail && have && address >= 0x10000 && bytes && bytes <= 262144) {
-                cb_slot_idx = static_cast<u32>(((address >> 4) ^ (address >> 14) ^ (bytes * 31u) ^ (projection_patch ? 0x400u : 0u)) & 2047u);
+                cb_slot_idx = static_cast<u32>(((address >> 4) ^ (address >> 14) ^ (bytes * 31u) ^ (projection_patch ? 0x400u : 0u) ^
+                                                (camera_only_res ? 0x200u : 0u)) & 2047u);
                 const CbCacheSlot& cs = g_cb_cache[cb_slot_idx];
                 if (cs.gen == g_submit_cb_gen && cs.address == address && cs.bytes == bytes &&
-                    ((cs.flags & 1u) != 0) == projection_patch && cs.storage_offset != ~0ull) {
+                    ((cs.flags & 1u) != 0) == projection_patch && ((cs.flags & 16u) != 0) == camera_only_res &&
+                    cs.storage_offset != ~0ull) {
                     const bool is_affine_64 = (cs.flags & 2u) != 0;
                     const bool has_proj = (cs.flags & 4u) != 0;
                     const bool is_ui_cam = (cs.flags & 8u) != 0;
@@ -5602,8 +5607,10 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                         pinfo = PatchProjection(cb, static_cast<u32>(bytes), aspect_sx, aspect_sy, jitter_x, jitter_y,
                                                 is_camera_res && draw.depth.address != 0, draw.depth.address, ui_ctx);
                     }
-                } else if (camera_only && is_camera_res) {
-                    NoteCameraOnly(cb, static_cast<u32>(bytes), draw.depth.address);
+                } else if (camera_only_res) {
+                    if (NoteCameraOnly(cb, static_cast<u32>(bytes), draw.depth.address, pinfo.proj_m)) {
+                        pinfo.has_proj = true;
+                    }
                 }
                 if (allow_cb_cache && !unikitty_trail && !pinfo.keep_16x9 && pending_cb_count < 24) {
                     PendingCbCache& pc = pending_cb[pending_cb_count++];
@@ -5612,7 +5619,8 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                     pc.address = address;
                     pc.bytes = static_cast<u32>(bytes);
                     pc.flags = static_cast<u8>((projection_patch ? 1u : 0u) | (affine_world_64 ? 2u : 0u) |
-                                               (pinfo.has_proj ? 4u : 0u) | (pinfo.is_ui_camera ? 8u : 0u));
+                                               (pinfo.has_proj ? 4u : 0u) | (pinfo.is_ui_camera ? 8u : 0u) |
+                                               (camera_only_res ? 16u : 0u));
                     if (affine_world_64) {
                         std::memcpy(pc.proj_m, cb, 64);
                     } else if (pinfo.has_proj) {
