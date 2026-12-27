@@ -1197,11 +1197,11 @@ bool CreateSwapchain() {
         std::vector<VkPresentModeKHR> modes(mode_count);
         vk.vkGetPhysicalDeviceSurfacePresentModesKHR(g.physical, g.surface, &mode_count, modes.data());
         auto has = [&](VkPresentModeKHR m) { return std::find(modes.begin(), modes.end(), m) != modes.end(); };
-        // Desbloqueado: MAILBOX (sem teto e sem tearing) ou, sem ele (driver da AMD no Windows), FIFO = sem o limite de
-        // 30 / 60 do jogo mas no VSync (ate os Hz do monitor). IMMEDIATE so com --no-vsync: rasga a imagem (tearing), e foi
-        // o "glitch" da sessao de 09/11 (112 FPS num monitor de 60 Hz).
+        // Prefer MAILBOX (tear-free VSync without blocking vkQueuePresentKHR or triggering NVIDIA's
+        // DWM-bypassing exclusive fullscreen on FIFO, which hides topmost non-activating Toypad overlays
+        // when capped at 30/60 FPS); falls back to FIFO when MAILBOX is unavailable.
         const char* env = std::getenv("LD_PRESENT");
-        std::string wanted = env ? env : g_no_vsync.load() ? "immediate" : (g_unlocked_present.load() ? "mailbox" : "fifo");
+        std::string wanted = env ? env : g_no_vsync.load() ? "immediate" : "mailbox";
         if (wanted == "mailbox") {
             g.present_mode = has(VK_PRESENT_MODE_MAILBOX_KHR) ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_FIFO_KHR;
         } else if (wanted == "immediate" && has(VK_PRESENT_MODE_IMMEDIATE_KHR)) {

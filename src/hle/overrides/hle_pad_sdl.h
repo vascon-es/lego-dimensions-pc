@@ -26,6 +26,7 @@ constexpr int kSlots = 4;
 void SetEnabled(bool enabled);              // --no-sdl-pad
 void Start();                               // idempotente; chamado em scePadInit
 bool Read(State* out, int slot = 0);        // false se a vaga nao tem controle aberto pelo SDL
+bool ConsumeCatalogTap();                   // true se houve toque curto de Select/Touchpad entre frames
 int Count();                                // quantos controles o SDL tem abertos
 void Rumble(u8 large_motor, u8 small_motor, int slot = 0);
 const char* Name(int slot = 0);             // nome do controle da vaga ("" se nenhum)

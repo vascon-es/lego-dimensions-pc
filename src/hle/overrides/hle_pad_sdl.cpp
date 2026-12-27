@@ -27,6 +27,7 @@ constexpr u32 kTriangle = 0x1000, kCircle = 0x2000, kCross = 0x4000, kSquare = 0
 
 std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_started{false};
+std::atomic<bool> g_catalog_tap_latched{false};
 std::mutex g_mutex;
 // Fase 61: uma vaga por jogador (co-op local)
 struct Slot {
@@ -157,10 +158,26 @@ void Thread() {
                                 name ? name : "?", SDL_GetGamepadStringForType(SDL_GetGamepadType(slot.pad)),
                                 SDL_GetNumGamepadTouchpads(slot.pad));
                 }
-            } else if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && g_slots[0].pad && event.gbutton.which == g_slots[0].id &&
+            } else if ((event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+                       g_slots[0].pad && event.gbutton.which == g_slots[0].id &&
                        (event.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || event.gbutton.button == SDL_GAMEPAD_BUTTON_TOUCHPAD)) {
-                // Preserva toques curtos mesmo entre duas leituras de controle do jogo.
-                videoout::RequestToypadCatalog();
+                // Preserva toques curtos (<350ms) entre duas leituras do jogo (ex. 30 FPS) sem disputar com o
+                // detector tap/hold em hle_pad.cpp.
+                static bool s_btn_down = false;
+                static Uint64 s_btn_down_ms = 0;
+                if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                    if (!videoout::ToypadOwnsInput()) {
+                        s_btn_down = true;
+                        s_btn_down_ms = SDL_GetTicks();
+                    } else {
+                        s_btn_down = false;
+                    }
+                } else {
+                    if (s_btn_down && !videoout::ToypadOwnsInput() && (SDL_GetTicks() - s_btn_down_ms) < 350) {
+                        g_catalog_tap_latched.store(true, std::memory_order_release);
+                    }
+                    s_btn_down = false;
+                }
             } else if (event.type == SDL_EVENT_GAMEPAD_REMOVED) {
                 for (int i = 0; i < kSlots; ++i) {
                     Slot& slot = g_slots[i];
@@ -211,6 +228,10 @@ bool Read(State* out, int slot) {
     std::lock_guard lock(g_mutex);
     *out = g_slots[slot].state;
     return out->connected;
+}
+
+bool ConsumeCatalogTap() {
+    return g_catalog_tap_latched.exchange(false, std::memory_order_acq_rel);
 }
 
 int Count() {

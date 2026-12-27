@@ -703,6 +703,7 @@ HLE_IMPL(int, scePadReadState, int handle, PadData* data, u64 guest_rbp) {
     constexpr ULONGLONG kSelectHoldMs = 350;
     const bool toypad_owned = videoout::ToypadOwnsInput();
     const bool catalog_button = (in.buttons & kTouchPad) != 0;
+    const bool sdl_tapped = padsdl::ConsumeCatalogTap();
     if (toypad_owned) {
         select_down = false;
         select_hold_fired = false;
@@ -713,7 +714,7 @@ HLE_IMPL(int, scePadReadState, int handle, PadData* data, u64 guest_rbp) {
         } else {
             in.buttons &= ~kTouchPad;
         }
-    } else if (videoout::HasToypadCatalog()) {
+    } else if (pad_allowed && videoout::HasToypadCatalog()) {
         const ULONGLONG now_ms = GetTickCount64();
         if (catalog_button) {
             if (!select_down) {
@@ -733,6 +734,8 @@ HLE_IMPL(int, scePadReadState, int handle, PadData* data, u64 guest_rbp) {
             }
             select_down = false;
             select_hold_fired = false;
+        } else if (sdl_tapped) {
+            videoout::RequestToypadCatalog(true);
         }
     }
 
