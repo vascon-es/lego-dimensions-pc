@@ -69,6 +69,7 @@ add_executable(lego_dimensions
     src/runtime/multiplayer.cpp
     src/runtime/mp_net.cpp
     src/runtime/hwmon.cpp
+    src/runtime/perf_profiler.cpp
     src/hle/hle_log.cpp
     src/hle/hle_perf.cpp
     src/hle/overrides/hle_override.cpp

@@ -52,6 +52,7 @@
 #include "render/vulkan_backend.h"
 #include "runtime/crash_handler.h"
 #include "runtime/lang.h"
+#include "runtime/perf_profiler.h"
 #include "miniz.h"
 
 namespace hle::gnm {
@@ -1445,6 +1446,14 @@ __declspec(noinline) void RawCopy(void* dst, const void* src, size_t bytes) {
     std::memcpy(dst, src, bytes);
 }
 
+__declspec(noinline) void RawCopy16(void* dst, const void* src) {
+    std::memcpy(dst, src, 16);
+}
+
+__declspec(noinline) void RawCopy32(void* dst, const void* src) {
+    std::memcpy(dst, src, 32);
+}
+
 bool SafeCopyInner(void* dst, u64 src, u64 bytes) {
     __try {
         RawCopy(dst, reinterpret_cast<const void*>(src), bytes);
@@ -1454,7 +1463,40 @@ bool SafeCopyInner(void* dst, u64 src, u64 bytes) {
     }
 }
 
+bool SafeCopyInner16(void* dst, u64 src) {
+    __try {
+        RawCopy16(dst, reinterpret_cast<const void*>(src));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeCopyInner32(void* dst, u64 src) {
+    __try {
+        RawCopy32(dst, reinterpret_cast<const void*>(src));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 // Copia memoria do jogo sem VirtualQuery; endereco invalido devolve false em vez de derrubar.
+inline bool SafeCopyFast(void* dst, u64 src, u64 bytes) {
+    if (src < 0x10000 || bytes > (64u << 20)) {
+        return false;
+    }
+    return SafeCopyInner(dst, src, bytes);
+}
+
+inline bool SafeCopyFast16(void* dst, u64 src) {
+    return src >= 0x10000 && SafeCopyInner16(dst, src);
+}
+
+inline bool SafeCopyFast32(void* dst, u64 src) {
+    return src >= 0x10000 && SafeCopyInner32(dst, src);
+}
+
 bool SafeCopy(void* dst, u64 src, u64 bytes) {
     if (src < 0x10000 || bytes > (64u << 20)) {
         return false;
@@ -3046,6 +3088,22 @@ void RememberProjection(float p00, float p11, bool native) {
     g_aspect_pairs[g_aspect_next.fetch_add(1, std::memory_order_relaxed) % kAspectSlots].store(packed, std::memory_order_relaxed);
 }
 
+// Fast squared-norm check matching the perspective projection predicate without sqrt on non-matching blocks.
+inline bool IsPerspectiveMatrix(const float* m, float* out_l0, float* out_l1) {
+    const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
+    if (!(l3 > 0.98f && l3 < 1.02f)) {
+        return false;
+    }
+    const float l1_sq = m[1] * m[1] + m[5] * m[5] + m[9] * m[9];
+    if (!(l1_sq > 0.04f && l1_sq < 2500.0f)) {
+        return false;
+    }
+    const float l0_sq = m[0] * m[0] + m[4] * m[4] + m[8] * m[8];
+    *out_l0 = std::sqrt(l0_sq);
+    *out_l1 = std::sqrt(l1_sq);
+    return true;
+}
+
 // TAA (1.9.1): depois da proporcao, o deslocamento do quadro (jx, jy em NDC) entra na projecao: x / y do recorte += j * w.
 // `camera`: e o buffer de camera do VS de um desenho com profundidade - a matriz (sem o deslocamento) vai para o TAA.
 // 4.0: so acha a matriz da camera (mesmo teste do PatchProjection) e anota, sem mudar nada (multiplayer: nomes).
@@ -3053,11 +3111,8 @@ void NoteCameraOnly(const u8* data, u32 bytes, u64 depth) {
     const float* f = reinterpret_cast<const float*>(data);
     for (u32 i = 0; i + 16 <= bytes / 4; i += 4) {
         const float* m = f + i;
-        const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
-        if (!(l3 > 0.98f && l3 < 1.02f)) continue;
-        const float l0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
-        const float l1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-        if (!(l1 > 0.2f && l1 < 50.0f) || std::fabs(l0 / l1 - 0.5625f) > 0.004f) continue;
+        float l0 = 0.0f, l1 = 0.0f;
+        if (!IsPerspectiveMatrix(m, &l0, &l1) || std::fabs(l0 / l1 - 0.5625f) > 0.004f) continue;
         render::NoteSceneCamera(m, depth);
         return;
     }
@@ -3139,30 +3194,25 @@ void DecodePosition(const u8* src, render::GameDraw::Format f, float out[3]) {
 // do jogo pela matriz do objeto): feitos para cobrir o 16:9 com folga (ate ~1,7x a metade da largura); com a camera alargada
 // para 32:9 paravam em ~86% da tela, com bordas retas. O objeto cuja origem fica bem na frente da camera (a menos de 1 unidade,
 // no centro da tela) fica com a projecao 16:9, esticada ate as bordas como as camadas de CoversWideScreen.
-bool CameraAttached(const u8* data, u32 bytes, float sx, const float* world) {
+bool CameraAttachedAt(const float* m, const float* world) {
     if (!world) {
         return false;
     }
-    const float* f = reinterpret_cast<const float*>(data);
-    for (u32 i = 0; i + 16 <= bytes / 4; i += 4) {
-        const float* m = f + i;
-        const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
-        if (!(l3 > 0.98f && l3 < 1.02f)) continue;
-        const float l0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
-        const float l1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-        if (!(l1 > 0.2f && l1 < 50.0f)) continue;
-        const bool native = std::fabs(l0 / (l1 * 0.5625f * sx) - 1.0f) <= 0.007f;
-        if (!native && std::fabs(l0 / l1 - 0.5625f) > 0.004f) continue;
-        const float* o = world + 12; // origem do objeto
-        const float w = o[0] * m[3] + o[1] * m[7] + o[2] * m[11] + m[15];
-        const float x = o[0] * m[0] + o[1] * m[4] + o[2] * m[8] + m[12];
-        const float y = o[0] * m[1] + o[1] * m[5] + o[2] * m[9] + m[13];
-        const float scale = std::sqrt(world[0] * world[0] + world[1] * world[1] + world[2] * world[2]);
-        // grande para a distancia (a vinheta: 0,27 a 0,2): paineis centrais da interface (o do toy pad: 0,26 a ~1) nao entram
-        const bool attached = w > 1e-3f && w < 1.0f && scale > 0.8f * w && std::fabs(x) < 0.05f * w && std::fabs(y) < 0.05f * w;
-        return attached;
+    const float* o = world + 12; // origem do objeto
+    const float w = o[0] * m[3] + o[1] * m[7] + o[2] * m[11] + m[15];
+    if (!(w > 1e-3f && w < 1.0f)) {
+        return false;
     }
-    return false;
+    const float x = o[0] * m[0] + o[1] * m[4] + o[2] * m[8] + m[12];
+    if (!(std::fabs(x) < 0.05f * w)) {
+        return false;
+    }
+    const float y = o[0] * m[1] + o[1] * m[5] + o[2] * m[9] + m[13];
+    if (!(std::fabs(y) < 0.05f * w)) {
+        return false;
+    }
+    const float scale_sq = world[0] * world[0] + world[1] * world[1] + world[2] * world[2];
+    return scale_sq > 0.64f * w * w;
 }
 
 // Camadas de tela cheia da interface no ultrawide (o vermelho do dano, o escurecido dos menus): a interface usa uma camera
@@ -3170,71 +3220,80 @@ bool CameraAttached(const u8* data, u32 bytes, float sx, const float* world) {
 // a metade da largura). Alargada para 32:9, a camada parava em ~86% da tela. Um desenho pequeno (ate 64 vertices) cujos
 // vertices, projetados em 16:9, chegam alem da borda do 16:9 e cobrem pelo menos meia tela em x e em y fica com a projecao 16:9:
 // o quad e esticado ate as bordas da tela. Elementos do HUD sao pequenos em y; os paineis centrais nao chegam a borda.
-bool CoversWideScreen(const u8* data, u32 bytes, u64 pos, u32 stride, render::GameDraw::Format format, u32 first, u32 end, float sx,
-                      const float* world) {
+bool CoversWideScreenAt(const float* m, bool native, u64 pos, u32 stride, render::GameDraw::Format format, u32 first, u32 end, float sx,
+                        const float* world) {
     // ate 64 vertices; com a matriz do objeto, ate 1024 (a moldura escurecida do menu do titulo: ~180, posicoes em 16 bits)
     const u32 limit = world ? 1024u : 64u;
     const u32 elem = PositionBytes(format);
     if (!pos || !stride || !elem || stride > 256 || end <= first || end - first > limit) {
         return false;
     }
-    const float* f = reinterpret_cast<const float*>(data);
-    for (u32 i = 0; i + 16 <= bytes / 4; i += 4) {
-        const float* m = f + i;
-        const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
-        if (!(l3 > 0.98f && l3 < 1.02f)) continue;
-        const float l0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
-        const float l1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-        if (!(l1 > 0.2f && l1 < 50.0f)) continue;
-        const bool native = std::fabs(l0 / (l1 * 0.5625f * sx) - 1.0f) <= 0.007f;
-        if (!native && std::fabs(l0 / l1 - 0.5625f) > 0.004f) continue;
-        // so a camera da interface (perspectiva sem rotacao nem posicao); a do jogo ve o cenario (terreno, fundos), que
-        // tambem cobre a tela e nao pode sair esticado
-        if (std::fabs(m[1]) + std::fabs(m[2]) + std::fabs(m[4]) + std::fabs(m[6]) + std::fabs(m[8]) + std::fabs(m[9]) > 1e-4f ||
-            std::fabs(m[12]) + std::fabs(m[13]) > 1e-4f) {
-            return false;
-        }
-        const float to_16x9 = native ? 1.0f / sx : 1.0f; // x do recorte na projecao 16:9
-        static thread_local std::vector<u8> copy;
-        const u64 span = static_cast<u64>(end - first - 1) * stride + elem;
-        if (copy.size() < span) copy.resize(span);
-        if (!SafeCopy(copy.data(), pos + static_cast<u64>(first) * stride, span)) {
-            return false;
-        }
-        float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
-        for (u32 v = 0; v < end - first; ++v) {
-            float p[3] = {};
-            DecodePosition(copy.data() + static_cast<u64>(v) * stride, format, p);
-            if (world) { // a matriz do objeto (o quad do vermelho do dano e de +-0,5, posto na frente da camera por ela)
-                const float q[3] = {p[0], p[1], p[2]};
-                for (int k = 0; k < 3; ++k) {
-                    p[k] = q[0] * world[k] + q[1] * world[4 + k] + q[2] * world[8 + k] + world[12 + k];
-                }
-            }
-            const float w = p[0] * m[3] + p[1] * m[7] + p[2] * m[11] + m[15];
-            if (!(w > 1e-6f)) return false; // atras da camera: nao e uma camada de tela
-            const float x = (p[0] * m[0] + p[1] * m[4] + p[2] * m[8] + m[12]) / w * to_16x9;
-            const float y = (p[0] * m[1] + p[1] * m[5] + p[2] * m[9] + m[13]) / w;
-            lo[0] = std::min(lo[0], x); hi[0] = std::max(hi[0], x);
-            lo[1] = std::min(lo[1], y); hi[1] = std::max(hi[1], y);
-        }
-        return std::max(-lo[0], hi[0]) >= 1.1f && hi[0] - lo[0] >= 0.95f && hi[1] - lo[1] >= 0.95f && std::max(-lo[1], hi[1]) >= 0.95f;
+    // so a camera da interface (perspectiva sem rotacao nem posicao); a do jogo ve o cenario (terreno, fundos), que
+    // tambem cobre a tela e nao pode sair esticado
+    if (std::fabs(m[1]) + std::fabs(m[2]) + std::fabs(m[4]) + std::fabs(m[6]) + std::fabs(m[8]) + std::fabs(m[9]) > 1e-4f ||
+        std::fabs(m[12]) + std::fabs(m[13]) > 1e-4f) {
+        return false;
     }
-    return false;
+    const float to_16x9 = native ? 1.0f / sx : 1.0f; // x do recorte na projecao 16:9
+    static thread_local std::vector<u8> copy;
+    const u64 span = static_cast<u64>(end - first - 1) * stride + elem;
+    if (copy.size() < span) copy.resize(span);
+    if (!SafeCopyFast(copy.data(), pos + static_cast<u64>(first) * stride, span)) {
+        return false;
+    }
+    float lo[2] = {1e9f, 1e9f}, hi[2] = {-1e9f, -1e9f};
+    for (u32 v = 0; v < end - first; ++v) {
+        float p[3] = {};
+        DecodePosition(copy.data() + static_cast<u64>(v) * stride, format, p);
+        if (world) { // a matriz do objeto (o quad do vermelho do dano e de +-0,5, posto na frente da camera por ela)
+            const float q[3] = {p[0], p[1], p[2]};
+            for (int k = 0; k < 3; ++k) {
+                p[k] = q[0] * world[k] + q[1] * world[4 + k] + q[2] * world[8 + k] + world[12 + k];
+            }
+        }
+        const float w = p[0] * m[3] + p[1] * m[7] + p[2] * m[11] + m[15];
+        if (!(w > 1e-6f)) return false; // atras da camera: nao e uma camada de tela
+        const float x = (p[0] * m[0] + p[1] * m[4] + p[2] * m[8] + m[12]) / w * to_16x9;
+        const float y = (p[0] * m[1] + p[1] * m[5] + p[2] * m[9] + m[13]) / w;
+        lo[0] = std::min(lo[0], x); hi[0] = std::max(hi[0], x);
+        lo[1] = std::min(lo[1], y); hi[1] = std::max(hi[1], y);
+    }
+    return std::max(-lo[0], hi[0]) >= 1.1f && hi[0] - lo[0] >= 0.95f && hi[1] - lo[1] >= 0.95f && std::max(-lo[1], hi[1]) >= 0.95f;
 }
 
-// `keep_16x9`: camada de tela cheia da interface (CoversWideScreen): fica com a projecao 16:9 (a ja alargada por
-// InstallWideCamera volta a 16:9) e e esticada ate as bordas da tela.
-void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy, bool camera, u64 depth, bool keep_16x9) {
+struct WideUiContext {
+    u64 pos_address = 0;
+    u32 pos_stride = 0;
+    render::GameDraw::Format pos_format = render::GameDraw::kF32x3;
+    u32 first = 0;
+    u32 end = 0;
+    const float* world = nullptr;
+};
+
+struct PatchProjResult {
+    bool has_proj = false;
+    bool is_ui_camera = false;
+    bool keep_16x9 = false;
+    float proj_m[16]{};
+};
+
+// Single-pass projection patcher: folds CoversWideScreenAt + CameraAttachedAt into the matrix scan
+// (evaluated only when an actual perspective matrix is found) and uses cached min/max bounds for the
+// inverse-projection (1/P00, 1/P11) scan.
+PatchProjResult PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy, bool camera, u64 depth,
+                                const WideUiContext& ui_ctx) {
+    PatchProjResult res{};
     const u32 count = bytes / 4;
     float* f = reinterpret_cast<float*>(data);
-    bool found = false;
+    bool keep_16x9 = false;
+    bool keep_decided = false;
+    bool proj_m_saved = false;
+    static const bool dbg_proj = std::getenv("LD_DBG_PROJ") != nullptr;
     for (u32 i = 0; i + 16 <= count; i += 4) {
         float* m = f + i;
-        const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
-        {   // DIAGNOSTICO (LD_DBG_PROJ=1): matrizes com coluna w (perspectiva) que NAO sao reconhecidas
-            static const bool dbg_proj = std::getenv("LD_DBG_PROJ") != nullptr;
-            if (dbg_proj && l3 > 1e-4f && std::isfinite(l3)) {
+        if (dbg_proj) { // DIAGNOSTICO (LD_DBG_PROJ=1): matrizes com coluna w (perspectiva) que NAO sao reconhecidas
+            const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
+            if (l3 > 1e-4f && std::isfinite(l3)) {
                 const float a = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
                 const float b = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
                 const bool ok = l3 > 0.98f && l3 < 1.02f && b > 0.2f && b < 50.0f && std::fabs(a / b - 0.5625f) <= 0.004f;
@@ -3249,12 +3308,8 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
                 }
             }
         }
-        if (!(l3 > 0.98f && l3 < 1.02f)) {
-            continue;
-        }
-        const float l0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
-        const float l1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-        if (!(l1 > 0.2f && l1 < 50.0f)) {
+        float l0 = 0.0f, l1 = 0.0f;
+        if (!IsPerspectiveMatrix(m, &l0, &l1)) {
             continue;
         }
         // 16:9 (alargada aqui) ou ja na proporcao da tela (a camera do jogo com InstallWideCamera: P00 / P11 = 0.5625 * sx)
@@ -3262,17 +3317,33 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
         if (!native && std::fabs(l0 / l1 - 0.5625f) > 0.004f) {
             continue;
         }
+        if (!keep_decided) {
+            keep_decided = true;
+            res.has_proj = true;
+            res.is_ui_camera =
+                std::fabs(m[1]) + std::fabs(m[2]) + std::fabs(m[4]) + std::fabs(m[6]) + std::fabs(m[8]) + std::fabs(m[9]) <= 1e-4f &&
+                std::fabs(m[12]) + std::fabs(m[13]) <= 1e-4f;
+            if (sx < 1.0f) {
+                keep_16x9 = CoversWideScreenAt(m, native, ui_ctx.pos_address, ui_ctx.pos_stride, ui_ctx.pos_format, ui_ctx.first, ui_ctx.end, sx,
+                                               ui_ctx.world) ||
+                            CameraAttachedAt(m, ui_ctx.world);
+            }
+            res.keep_16x9 = keep_16x9;
+        }
         if (keep_16x9) {
             for (u32 row = 0; native && row < 4; ++row) {
                 m[row * 4] /= sx;
             }
-            found = true;
             i += 12;
             continue;
         }
         for (u32 row = 0; !native && row < 4; ++row) {
             m[row * 4] *= sx;
             m[row * 4 + 1] *= sy;
+        }
+        if (!proj_m_saved) {
+            std::memcpy(res.proj_m, m, sizeof(res.proj_m));
+            proj_m_saved = true;
         }
         if (camera && depth) {
             render::NoteSceneCamera(m, depth);
@@ -3286,11 +3357,10 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
         }
         RememberProjection(l0, l1, native);
         g_aspect_last.store((static_cast<u64>(std::bit_cast<u32>(l0)) << 32) | std::bit_cast<u32>(l1), std::memory_order_relaxed);
-        found = true;
         i += 12; // a matriz inteira ja foi vista
     }
     if ((sx == 1.0f && sy == 1.0f && jx == 0.0f && jy == 0.0f) || keep_16x9) {
-        return;
+        return res;
     }
     // 2.0: com o deslocamento do TAA / FSR, o float4 (1 / P00, 1 / P11, deslocamento x, deslocamento y) que os passes de luz e
     // sombra usam para reconstruir a posicao a partir da profundidade recebe o mesmo deslocamento da projecao. Sem isso a
@@ -3299,44 +3369,54 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
         const char* env = std::getenv("LD_JITTER_OFFSET"); // DIAGNOSTICO: 0 = nao mexe, 1 = +j, 2 = -j, 3 = -j / P, 4 = +j / P
         return env ? std::atoi(env) : 3;
     }();
-    // pares (1 / P00, 1 / P11) de QUALQUER projecao do jogo vista recentemente (nao so a ultima)
-    float known[kAspectSlots][2];
-    bool known_native[kAspectSlots] = {};
-    u32 known_count = 0;
-    for (const auto& slot : g_aspect_pairs) {
-        if (const u64 v = slot.load(std::memory_order_relaxed)) {
-            known[known_count][0] = std::fabs(std::bit_cast<float>(static_cast<u32>(v >> 32)));
-            known[known_count][1] = std::bit_cast<float>(static_cast<u32>(v));
-            known_native[known_count] = std::bit_cast<float>(static_cast<u32>(v >> 32)) < 0.0f;
-            ++known_count;
+    // Cached snapshot of recent (P00, P11) pairs with tight scalar bounds for 1/P00 and 1/P11.
+    struct AspectCache {
+        u32 seq = ~0u;
+        u32 count = 0;
+        float known[kAspectSlots][2]{};
+        bool native[kAspectSlots]{};
+        float min_inv0 = 1e9f, max_inv0 = -1e9f;
+        float min_inv1 = 1e9f, max_inv1 = -1e9f;
+    };
+    static thread_local AspectCache ac;
+    const u32 cur_seq = g_aspect_next.load(std::memory_order_relaxed);
+    if (ac.seq != cur_seq) {
+        ac.seq = cur_seq;
+        ac.count = 0;
+        ac.min_inv0 = ac.min_inv1 = 1e9f;
+        ac.max_inv0 = ac.max_inv1 = -1e9f;
+        for (const auto& slot : g_aspect_pairs) {
+            if (const u64 v = slot.load(std::memory_order_relaxed)) {
+                const float p00_signed = std::bit_cast<float>(static_cast<u32>(v >> 32));
+                const float p00 = std::fabs(p00_signed);
+                const float p11 = std::bit_cast<float>(static_cast<u32>(v));
+                ac.known[ac.count][0] = p00;
+                ac.known[ac.count][1] = p11;
+                ac.native[ac.count] = p00_signed < 0.0f;
+                const float inv0 = 1.0f / p00;
+                const float inv1 = 1.0f / p11;
+                ac.min_inv0 = std::min(ac.min_inv0, inv0 * 0.997f);
+                ac.max_inv0 = std::max(ac.max_inv0, inv0 * 1.003f);
+                ac.min_inv1 = std::min(ac.min_inv1, inv1 * 0.997f);
+                ac.max_inv1 = std::max(ac.max_inv1, inv1 * 1.003f);
+                ++ac.count;
+            }
         }
     }
-    (void)found;
-    for (u32 i = 0; i + 2 <= count && known_count; i += 2) {
-        if (!(f[i] > 0.0f && f[i + 1] > 0.0f)) {
+    if (!ac.count) {
+        return res;
+    }
+    for (u32 i = 0; i + 2 <= count; i += 2) {
+        const float a = f[i], b = f[i + 1];
+        if (!(a >= ac.min_inv0 && a <= ac.max_inv0 && b >= ac.min_inv1 && b <= ac.max_inv1)) {
             continue;
         }
         bool match = false, native = false;
-        for (u32 k = 0; k < known_count && !match; ++k) {
-            match = std::fabs(f[i] * known[k][0] - 1.0f) < 0.002f && std::fabs(f[i + 1] * known[k][1] - 1.0f) < 0.002f;
-            native = match && known_native[k];
+        for (u32 k = 0; k < ac.count && !match; ++k) {
+            match = std::fabs(a * ac.known[k][0] - 1.0f) < 0.002f && std::fabs(b * ac.known[k][1] - 1.0f) < 0.002f;
+            native = match && ac.native[k];
         }
         if (match) {
-            {   // contagem: quantos destes o codigo da 1.9.2 (so a ultima projecao) deixaria sem correcao
-                static std::atomic<u64> total{0}, old_miss{0}, last_frame{0};
-                const u64 last = g_aspect_last.load(std::memory_order_relaxed);
-                const float a = std::bit_cast<float>(static_cast<u32>(last >> 32)), b = std::bit_cast<float>(static_cast<u32>(last));
-                ++total;
-                if (!(last && std::fabs(f[i] * a - 1.0f) < 0.002f && std::fabs(f[i + 1] * b - 1.0f) < 0.002f)) {
-                    ++old_miss;
-                }
-                if (const u64 frame = g_texture_frame; frame / 600 != last_frame.load(std::memory_order_relaxed) / 600) {
-                    last_frame = frame;
-                    std::printf("[ASPECT] frame %llu: %llu inverse-projection pairs corrected, %llu of them by a camera that was not the last "
-                                "one drawn\n", static_cast<unsigned long long>(frame), static_cast<unsigned long long>(total.load()),
-                                static_cast<unsigned long long>(old_miss.load()));
-                }
-            }
             if (!native) {
                 f[i] /= sx;
                 f[i + 1] /= sy;
@@ -3350,6 +3430,7 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
             }
         }
     }
+    return res;
 }
 
 // 1.9.1: cada draw com o buffer de camera passa aqui (dados ja copiados para o anel do draw; podem ser alterados).
@@ -4273,13 +4354,76 @@ bool SampleInner(u64 address, u64 bytes, u64* out) {
     }
 }
 
-bool SafeSample(u64 address, u64 bytes, u64* out) {
+inline bool SafeSampleFast(u64 address, u64 bytes, u64* out) {
     if (address < 0x10000) {
         return false;
     }
-    const runtime::GuardedReadScope guard;
     return SampleInner(address, bytes, out);
 }
+
+struct GeomFastSlot {
+    u64 gen = 0, address = 0;
+    CachedGeometry* entry = nullptr;
+};
+GeomFastSlot g_geom_fast[2048]{};
+u64 g_geom_fast_gen = 1;
+
+// Per-Submit CB deduplication cache (maps (guest address, bytes, projection_patch) -> already-uploaded g.storage offset).
+// Invalidated at every Submit() entry, FlushDma(), and overlapping kOpWriteData.
+struct CbCacheSlot {
+    u64 gen = 0;
+    u64 address = 0;
+    u32 bytes = 0;
+    u8 flags = 0; // bit 0: projection_patch, bit 1: is_affine_64, bit 2: has_proj, bit 3: is_ui_camera
+    u64 storage_offset = ~0ull;
+    float proj_m[16]{};
+};
+CbCacheSlot g_cb_cache[2048]{};
+u64 g_submit_cb_gen = 1;
+u64 g_cb_min_addr = ~0ull;
+u64 g_cb_max_addr = 0;
+
+// Per-Submit vertex & index ring deduplication caches: when newly streamed or dynamic meshes are drawn
+// across multiple passes (shadows, main G-buffer, reflections) within the same Submit, reuse their ring
+// upload instead of re-copying the same bytes 3-5x per frame.
+struct VtxRingCacheSlot {
+    u64 gen = 0;
+    u64 address = 0;
+    u64 bytes = 0;
+    u64 ring_offset = ~0ull;
+};
+struct IdxRingCacheSlot {
+    u64 gen = 0;
+    u64 address = 0;
+    u64 bytes = 0;
+    u32 count = 0;
+    u32 index_size = 0;
+    u32 min_index = 0;
+    u32 max_index = 0;
+    u64 ring_offset = ~0ull;
+};
+VtxRingCacheSlot g_vtx_ring_cache[2048]{};
+IdxRingCacheSlot g_idx_ring_cache[1024]{};
+
+inline void InvalidateCbCache() {
+    ++g_submit_cb_gen;
+    g_cb_min_addr = ~0ull;
+    g_cb_max_addr = 0;
+}
+
+// Per-frame T# descriptor resolution cache (eliminates ~20,000 HasRenderTarget/HasTexture mutex locks per frame).
+struct TsharpCacheSlot {
+    u64 gen = 0;
+    u32 words[8]{};
+    u32 view_type = 0;
+    bool is_target = false;
+    u64 texture_key = 0;
+};
+TsharpCacheSlot g_tsharp_cache[2048]{};
+u64 g_tsharp_cache_gen = 1;
+u64 g_tsharp_cache_frame = ~0ull;
+u64 g_tsharp_cache_tex_sync = 0;
+u64 g_tsharp_cache_tex_async = 0;
 
 // Resolve um buffer do jogo. `needed` e o trecho que este draw usa a partir de `address`; `whole`
 // e o maximo que o descritor declara (os V# do jogo costumam declarar muito mais que a malha).
@@ -4305,6 +4449,7 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
         // cada buffer (dinamico ou nao) fica.
         if (g_geometry_cache.size() > 200000) {
             g_geometry_cache.clear();
+            ++g_geom_fast_gen;
         }
         for (auto& [key, entry] : g_geometry_cache) {
             entry.offset = ~0ull;
@@ -4336,7 +4481,7 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
         if (needed - skip >= 65536) {
             hitch.emplace(render::HitchClock::kGeometry);
         }
-        if (!SafeCopy(scratch, address + skip, needed - skip)) {
+        if (!SafeCopyFast(scratch, address + skip, needed - skip)) {
             return false;
         }
         *data = scratch;
@@ -4347,8 +4492,16 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
     if (needed < 1024 || !g_geometry_cache_enabled.load(std::memory_order_relaxed)) {
         return copy_to_ring(); // pequeno demais para valer a conferencia
     }
-    CachedGeometry& entry = g_geometry_cache[address];
-    *entry_out = &entry;
+    auto& gslot = g_geom_fast[((address >> 6) ^ (address >> 15)) & 2047];
+    CachedGeometry* entry_ptr = nullptr;
+    if (gslot.gen == g_geom_fast_gen && gslot.address == address) {
+        entry_ptr = gslot.entry;
+    } else {
+        entry_ptr = &g_geometry_cache[address];
+        gslot = {g_geom_fast_gen, address, entry_ptr};
+    }
+    CachedGeometry& entry = *entry_ptr;
+    *entry_out = entry_ptr;
     if (entry.dynamic) {
         return copy_to_ring();
     }
@@ -4357,7 +4510,7 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
         u64 sample = 0;
         if (entry.sampled_frame == g_cache_frame) {
             sample = entry.sampled; // Fase 59: o mesmo buffer em varios draws do frame: uma amostra so
-        } else if (!SafeSample(address, entry.bytes, &sample)) {
+        } else if (!SafeSampleFast(address, entry.bytes, &sample)) {
             return copy_to_ring();
         } else {
             entry.sampled_frame = g_cache_frame;
@@ -4377,7 +4530,7 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
         const render::HitchClock hitch(render::HitchClock::kGeometry); // Fase 59
         const GeometrySpend spend; // Fase 61
         u8* const work = room_for(entry.bytes);
-        if (!SafeCopy(work, address, entry.bytes)) {
+        if (!SafeCopyFast(work, address, entry.bytes)) {
             return copy_to_ring();
         }
         const u64 full = simd::HashBuffer(work, entry.bytes);
@@ -4391,7 +4544,7 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
             return true;
         }
         ++stats.cache_changed;
-        if (++entry.changes >= 3) { // muda toda hora: dinamico, sempre pelo anel
+        if (++entry.changes >= 2) { // muda toda hora: dinamico, sempre pelo anel
             entry.dynamic = true;
             entry.offset = ~0ull;
             return copy_to_ring();
@@ -4414,7 +4567,7 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
     if (!cached) {
         // ainda fora da GPU: conta os frames em que o comeco do buffer apareceu igual
         u64 gate = 0;
-        if (!SafeSample(address, std::min<u64>(needed, 512), &gate)) {
+        if (!SafeSampleFast(address, std::min<u64>(needed, 512), &gate)) {
             return false;
         }
         if (entry.seen == 0 || entry.gate != gate) {
@@ -4431,7 +4584,8 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
             ++entry.seen;
             entry.seen_frame = g_cache_frame;
         }
-        if (entry.seen < 3) {
+        // Wait 6 unchanged frames (~35 ms at 170 FPS) so 30/60 Hz dynamic buffers don't leak into static memory.
+        if (entry.seen < 6) {
             return copy_to_ring();
         }
     }
@@ -4445,9 +4599,9 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
     const GeometrySpend spend; // Fase 61
     u64 extent = std::max(needed, entry.bytes); // sem folga: memoria alem do que os draws usam pode ser de outro buffer
     u8* const work = room_for(extent);
-    if (!SafeCopy(work, address, extent)) {
+    if (!SafeCopyFast(work, address, extent)) {
         extent = needed;
-        if (!SafeCopy(work, address, extent)) {
+        if (!SafeCopyFast(work, address, extent)) {
             return false;
         }
     }
@@ -4621,6 +4775,15 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
     if (!g_vulkan_draws.load(std::memory_order_relaxed) || !g_game_shaders.load(std::memory_order_relaxed) ||
         !renderer.GameShadersSupported()) {
         return;
+    }
+    const runtime::GuardedReadScope draw_guard;
+    const u64 cur_async_tex = g_tex_async_uploaded.load(std::memory_order_relaxed);
+    if (g_tsharp_cache_frame != g_texture_frame || g_tsharp_cache_tex_sync != g_tex_sync_count ||
+        g_tsharp_cache_tex_async != cur_async_tex) {
+        g_tsharp_cache_frame = g_texture_frame;
+        g_tsharp_cache_tex_sync = g_tex_sync_count;
+        g_tsharp_cache_tex_async = cur_async_tex;
+        ++g_tsharp_cache_gen;
     }
     VulkanDrawStats& stats = g_vk_stats;
     u32 count = 0;
@@ -4843,7 +5006,7 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
             u32 words[4] = {};
             if (attribute.table_sgpr + 1 < 16) {
                 const u64 table = vs_ud[attribute.table_sgpr] | (static_cast<u64>(vs_ud[attribute.table_sgpr + 1]) << 32);
-                if (!SafeCopy(words, table + attribute.dword_offset * 4ull, 16)) {
+                if (!SafeCopyFast16(words, table + attribute.dword_offset * 4ull)) {
                     ++stats.game_layout;
                     return;
                 }
@@ -4983,45 +5146,70 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
     const u32 instance_count = std::max(1u, g_num_instances);
     draw.instance_count = instance_count;
     stats.instanced += instance_count > 1;
+    u32 pending_idx_slot = ~0u;
+    u64 pending_idx_addr = 0, pending_idx_bytes = 0;
+    u32 pending_idx_min = 0, pending_idx_max = 0;
     if (index_address) {
         const u64 index_bytes = static_cast<u64>(count) * g_index_size_track;
-        if (index_copy.size() < index_bytes) {
-            index_copy.resize(index_bytes);
-        }
-        u64 static_offset = ~0ull;
-        const u8* data = nullptr;
-        CachedGeometry* entry = nullptr;
         const bool quads = draw.primitive == render::DrawCall::kQuadList; // os indices sao reescritos: sem cache
-        if (quads) {
-            if (!SafeCopy(index_copy.data(), index_address, index_bytes)) {
-                ++stats.unreadable;
-                return;
-            }
-            data = index_copy.data();
-            stats.ring_bytes += index_bytes;
-        } else if (u64 used = 0; !ResolveGeometry(index_address, index_bytes, index_bytes, 0, index_copy.data(), &static_offset, &data, &used, &entry)) {
-            ++stats.unreadable;
-            return;
-        }
+        u64 static_offset = ~0ull;
+        u64 idx_ring_offset = ~0ull;
         u32 max_index = 0, min_index = ~0u;
-        if (static_offset != ~0ull && entry && entry->max_index != ~0u && entry->max_count == count) {
-            max_index = entry->max_index; // ja medidos quando o buffer foi enviado
-            min_index = entry->min_index;
-        } else {
-            // (num acerto do cache sem maximo guardado nao ha copia local: mede direto na memoria do jogo)
-            if (!data && !SafeCopy(index_copy.data(), index_address, index_bytes)) {
+        bool idx_ring_hit = false;
+        if (!quads) {
+            const u32 islot = static_cast<u32>(((index_address >> 4) ^ (index_address >> 14) ^ (index_bytes * 31u)) & 1023u);
+            const IdxRingCacheSlot& ic = g_idx_ring_cache[islot];
+            if (ic.gen == g_submit_cb_gen && ic.address == index_address && ic.bytes == index_bytes && ic.count == count &&
+                ic.index_size == g_index_size_track && ic.ring_offset != ~0ull) {
+                idx_ring_offset = ic.ring_offset;
+                min_index = ic.min_index;
+                max_index = ic.max_index;
+                idx_ring_hit = true;
+            }
+        }
+        if (!idx_ring_hit) {
+            if (index_copy.size() < index_bytes) {
+                index_copy.resize(index_bytes);
+            }
+            const u8* data = nullptr;
+            CachedGeometry* entry = nullptr;
+            if (quads) {
+                if (!SafeCopyFast(index_copy.data(), index_address, index_bytes)) {
+                    ++stats.unreadable;
+                    return;
+                }
+                data = index_copy.data();
+                stats.ring_bytes += index_bytes;
+            } else if (u64 used = 0; !ResolveGeometry(index_address, index_bytes, index_bytes, 0, index_copy.data(), &static_offset, &data, &used, &entry)) {
                 ++stats.unreadable;
                 return;
             }
-            if (g_index_size_track == 2) {
-                simd::IndexRange16(reinterpret_cast<const u16*>(index_copy.data()), count, &min_index, &max_index);
+            if (static_offset != ~0ull && entry && entry->max_index != ~0u && entry->max_count == count) {
+                max_index = entry->max_index; // ja medidos quando o buffer foi enviado
+                min_index = entry->min_index;
             } else {
-                simd::IndexRange32(reinterpret_cast<const u32*>(index_copy.data()), count, &min_index, &max_index);
+                // (num acerto do cache sem maximo guardado nao ha copia local: mede direto na memoria do jogo)
+                if (!data && !SafeCopyFast(index_copy.data(), index_address, index_bytes)) {
+                    ++stats.unreadable;
+                    return;
+                }
+                if (g_index_size_track == 2) {
+                    simd::IndexRange16(reinterpret_cast<const u16*>(index_copy.data()), count, &min_index, &max_index);
+                } else {
+                    simd::IndexRange32(reinterpret_cast<const u32*>(index_copy.data()), count, &min_index, &max_index);
+                }
+                if (entry) {
+                    entry->min_index = min_index;
+                    entry->max_index = max_index;
+                    entry->max_count = count; // o maximo vale para esta quantidade de indices
+                }
             }
-            if (entry) {
-                entry->min_index = min_index;
-                entry->max_index = max_index;
-                entry->max_count = count; // o maximo vale para esta quantidade de indices
+            if (!quads && static_offset == ~0ull && index_bytes >= 256) {
+                pending_idx_slot = static_cast<u32>(((index_address >> 4) ^ (index_address >> 14) ^ (index_bytes * 31u)) & 1023u);
+                pending_idx_addr = index_address;
+                pending_idx_bytes = index_bytes;
+                pending_idx_min = min_index;
+                pending_idx_max = max_index;
             }
         }
         const s32 base_vertex = static_cast<s32>(g_ctx_track[0x102]); // VGT_INDX_OFFSET
@@ -5034,8 +5222,9 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         draw.base_vertex = base_vertex;
         vertex_count = max_index + 1 + base_vertex;
         draw.first_vertex = std::min(min_index, max_index) + base_vertex; // o que vai pelo anel comeca aqui
-        draw.index_data = static_offset != ~0ull ? nullptr : index_copy.data();
+        draw.index_data = (static_offset != ~0ull || idx_ring_offset != ~0ull) ? nullptr : index_copy.data();
         draw.index_static_offset = static_offset;
+        draw.index_ring_offset = idx_ring_offset;
         draw.index_count = count;
         draw.index_size = g_index_size_track;
     }
@@ -5049,13 +5238,14 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         u32 records; // quantos elementos o V# declara (o menor entre os atributos do buffer)
         u32 step;    // Fase 44: o elemento avanca a cada `step` instancias (VGT_INSTANCE_STEP_RATE)
     } bindings[8];
-    for (const auto& attribute : info->attributes) {
-        u32 words[4];
-        GuestVsharp v;
-        if (!SafeCopy(words, pointer_of(vs_ud, attribute.table_sgpr) + attribute.dword * 4ull, 16) || !ReadVsharp(words, &v)) {
-            ++stats.game_layout;
-            return;
-        }
+    {
+        for (const auto& attribute : info->attributes) {
+            u32 words[4];
+            GuestVsharp v;
+            if (!SafeCopyFast(words, pointer_of(vs_ud, attribute.table_sgpr) + attribute.dword * 4ull, 16) || !ReadVsharp(words, &v)) {
+                ++stats.game_layout;
+                return;
+            }
         if ((v.format & 0x7FFFF) != attribute.format) {
             ++stats.game_format; // o VS foi especializado para outro formato / ordem de canais
             return;
@@ -5136,6 +5326,7 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
             ui_pos_offset = offset;
         }
     }
+    }
     ui_first = draw.first_vertex;
     ui_end = vertex_count;
     // Fase 77: malha que comeca longe do inicio do buffer (o mar de pecas do Prime Time, 12 Foundation Prime: 5 draws
@@ -5188,6 +5379,14 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         vertex_arena.resize(arena_bytes);
     }
     size_t arena_used = 0;
+    struct PendingVtxRing {
+        u32 slot = 0;
+        u32 binding = 0;
+        u64 address = 0;
+        u64 bytes = 0;
+    };
+    PendingVtxRing pending_vtx[8];
+    u32 pending_vtx_count = 0;
     for (u32 b = 0; b < draw.binding_count; ++b) {
         if (bindings[b].step > 1) {
             // Fase 44: o Vulkan le um elemento por instancia; o elemento k vale para as instancias
@@ -5196,7 +5395,7 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
             arena_used += (binding_bytes[b] + 15) & ~u64{15};
             u8* expanded = vertex_arena.data() + arena_used;
             arena_used += (binding_needed[b] + 15) & ~u64{15};
-            if (!SafeCopy(source, bindings[b].base, binding_bytes[b])) {
+            if (!SafeCopyFast(source, bindings[b].base, binding_bytes[b])) {
                 ++stats.unreadable;
                 return;
             }
@@ -5215,20 +5414,34 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
             }
             continue;
         }
+        const u64 skip = bindings[b].per_instance ? 0 : static_cast<u64>(draw.first_vertex) * bindings[b].stride;
+        const bool is_text_pos = b == ui_pos_binding && info->vs_hash == kTextVs && ui_pos_format <= render::GameDraw::kF32x4;
+        const u64 ring_addr = bindings[b].base + skip;
+        const u64 ring_len = binding_needed[b] - skip;
+        if (!is_text_pos && ring_len >= 256) {
+            const u32 vslot = static_cast<u32>(((ring_addr >> 4) ^ (ring_addr >> 14) ^ (ring_len * 31u)) & 2047u);
+            const VtxRingCacheSlot& vc = g_vtx_ring_cache[vslot];
+            if (vc.gen == g_submit_cb_gen && vc.address == ring_addr && vc.bytes == ring_len && vc.ring_offset != ~0ull) {
+                draw.bindings[b] = {nullptr, bindings[b].stride, ring_len, ~0ull, bindings[b].per_instance, vc.ring_offset};
+                continue;
+            }
+        }
         u64 static_offset = ~0ull;
         const u8* data = nullptr;
         CachedGeometry* entry = nullptr;
         u64 used = 0;
-        const u64 skip = bindings[b].per_instance ? 0 : static_cast<u64>(draw.first_vertex) * bindings[b].stride;
         if (!ResolveGeometry(bindings[b].base, binding_bytes[b], binding_needed[b], skip, vertex_arena.data() + arena_used, &static_offset,
                              &data, &used, &entry)) {
             ++stats.unreadable;
             return;
         }
         draw.bindings[b] = {data, bindings[b].stride, used, static_offset, bindings[b].per_instance};
-        if (b == ui_pos_binding && info->vs_hash == kTextVs && ui_pos_format <= render::GameDraw::kF32x4) {
+        if (is_text_pos) {
             NarrowScreenText(draw, b, ui_pos_offset, ui_pos_comps, vertex_arena.data() + arena_used, bindings[b].base + skip,
                              binding_needed[b] - skip);
+        } else if (static_offset == ~0ull && used >= 256 && pending_vtx_count < 8) {
+            const u32 vslot = static_cast<u32>(((ring_addr >> 4) ^ (ring_addr >> 14) ^ (used * 31u)) & 2047u);
+            pending_vtx[pending_vtx_count++] = {vslot, b, ring_addr, used};
         }
         arena_used += (binding_bytes[b] + 15) & ~size_t{15};
     }
@@ -5273,6 +5486,20 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                              (render::NeedsSceneCamera() || runtime::multiplayer::Enabled()) &&
                              render::IsScreenTarget(draw.color_count ? draw.colors[0].width : draw.depth.width,
                                                     draw.color_count ? draw.colors[0].height : draw.depth.height);
+    struct PendingCbCache {
+        u32 slot = 0;
+        u32 buf_index = 0;
+        u64 address = 0;
+        u32 bytes = 0;
+        u8 flags = 0;
+        float proj_m[16]{};
+    };
+    PendingCbCache pending_cb[24];
+    u32 pending_cb_count = 0;
+    static const bool copy_stats_enabled = std::getenv("LD_COPY_STATS") != nullptr;
+    static const u64 dbg_vs_cb = std::getenv("LD_DBG_VS") ? std::strtoull(std::getenv("LD_DBG_VS"), nullptr, 16) : 0;
+    const bool allow_cb_cache = !g_dbg_cb_record && !copy_stats_enabled && !dbg_vs_cb;
+    const bool allow_tsharp_cache = !g_target_diagnostics && !dbg_lut_enabled;
     for (const auto& r : info->resources) {
         const u32* ud = stage_ud[r.stage];
         const u32 dwords = r.kind == render::GamePairLayout::kImage ? 8 : 4;
@@ -5282,13 +5509,47 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
             std::memcpy(words, ud + r.reg, dwords * 4);
             have = true;
         } else if (r.source == 2) {
-            have = SafeCopy(words, pointer_of(ud, r.reg) + r.dword * 4ull, dwords * 4);
+            const u64 desc_addr = pointer_of(ud, r.reg) + r.dword * 4ull;
+            have = dwords == 8 ? SafeCopyFast32(words, desc_addr) : SafeCopyFast16(words, desc_addr);
         }
         if (r.kind == render::GamePairLayout::kBuffer) {
-            render::GameDraw::Buffer buffer{r.binding, nullptr, 0};
+            render::GameDraw::Buffer buffer{r.binding, nullptr, 0, ~0ull};
             const u64 address = words[0] | (static_cast<u64>(words[1] & 0xFFF) << 32);
             const u32 stride = (words[1] >> 16) & 0x3FFF;
             const u64 bytes = stride ? static_cast<u64>(stride) * words[2] : words[2];
+            const bool is_camera_res = &r - info->resources.data() == info->camera_resource;
+            const bool unikitty_trail = r.stage == 0 && r.binding == 8 && bytes == 20 * sizeof(u32) && info->vs_hash == 0xc8a9fccb9a67d5d5ull;
+            bool cb_hit = false;
+            u32 cb_slot_idx = 0;
+            if (allow_cb_cache && r.source != 3 && !unikitty_trail && have && address >= 0x10000 && bytes && bytes <= 262144) {
+                cb_slot_idx = static_cast<u32>(((address >> 4) ^ (address >> 14) ^ (bytes * 31u) ^ (projection_patch ? 0x400u : 0u)) & 2047u);
+                const CbCacheSlot& cs = g_cb_cache[cb_slot_idx];
+                if (cs.gen == g_submit_cb_gen && cs.address == address && cs.bytes == bytes &&
+                    ((cs.flags & 1u) != 0) == projection_patch && cs.storage_offset != ~0ull) {
+                    const bool is_affine_64 = (cs.flags & 2u) != 0;
+                    const bool has_proj = (cs.flags & 4u) != 0;
+                    const bool is_ui_cam = (cs.flags & 8u) != 0;
+                    if (is_affine_64) {
+                        ui_world = cs.proj_m;
+                        cb_hit = true;
+                    } else if (!has_proj) {
+                        cb_hit = true;
+                    } else if (!is_ui_cam && !(aspect_sx < 1.0f && CameraAttachedAt(cs.proj_m, ui_world))) {
+                        if (is_camera_res && draw.depth.address != 0) {
+                            render::NoteSceneCamera(cs.proj_m, draw.depth.address);
+                        }
+                        cb_hit = true;
+                    }
+                    if (cb_hit) {
+                        buffer.bytes = static_cast<u32>(bytes);
+                        buffer.storage_offset = cs.storage_offset;
+                    }
+                }
+            }
+            if (cb_hit) {
+                draw.buffers[draw.buffer_count++] = buffer;
+                continue;
+            }
             if (r.source == 3) {
                 // Fase 32: buffer achatado = os 16 registradores de user data do estagio + o que o
                 // walker copia seguindo os ponteiros deles.
@@ -5306,8 +5567,8 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                     ++stats.flatbuf_built;
                 }
             } else if (have && address >= 0x10000 && bytes && bytes <= 262144 && used + bytes <= arena.size() &&
-                SafeCopy(arena.data() + used, address, bytes)) {
-                if (r.stage == 0 && r.binding == 8 && bytes == 20 * sizeof(u32) && info->vs_hash == 0xc8a9fccb9a67d5d5ull) {
+                SafeCopyFast(arena.data() + used, address, bytes)) {
+                if (unikitty_trail) {
                     // O rastro da Unigata recebe 0xfffffffe no RGB da luz ambiente quando a sonda nao tem valor.
                     // Use contribuicao zero nesses canais para preservar a cor da particula e as luzes diretas.
                     for (const size_t channel : {8u, 9u, 10u, 12u, 13u, 14u, 16u, 17u, 18u}) {
@@ -5319,64 +5580,75 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                         }
                     }
                 }
-                buffer.data = arena.data() + used;
+                u8* const cb = arena.data() + used;
+                buffer.data = cb;
                 buffer.bytes = static_cast<u32>(bytes);
                 used += (bytes + 15) & ~15ull;
-                if (&r - info->resources.data() == info->camera_resource && bytes >= info->camera_offset + 64) {
-                    NoteCamera(arena.data() + used - ((bytes + 15) & ~15ull), static_cast<u32>(bytes), info, draw);
+                if (is_camera_res && bytes >= info->camera_offset + 64) {
+                    NoteCamera(cb, static_cast<u32>(bytes), info, draw);
                 }
+                bool affine_world_64 = false;
+                PatchProjResult pinfo{};
                 if (projection_patch) { // 1.9.1: tela que nao e 16:9 e / ou TAA (ver PatchProjection)
-                    u8* const cb = arena.data() + used - ((bytes + 15) & ~15ull);
                     if (bytes == 64) { // buffer so com a matriz do objeto (afim): entra na conta do CoversWideScreen
                         const float* m = reinterpret_cast<const float*>(cb);
                         if (m[3] == 0.0f && m[7] == 0.0f && m[11] == 0.0f && m[15] == 1.0f) {
                             ui_world = m;
+                            affine_world_64 = true;
                         }
                     }
-                    const bool keep_16x9 = aspect_sx < 1.0f && CoversWideScreen(cb, static_cast<u32>(bytes), ui_pos_address, ui_pos_stride,
-                                                                                 ui_pos_format, ui_first, ui_end, aspect_sx, ui_world) ||
-                                           (aspect_sx < 1.0f && CameraAttached(cb, static_cast<u32>(bytes), aspect_sx, ui_world));
-                    PatchProjection(cb, static_cast<u32>(bytes), aspect_sx, aspect_sy, jitter_x, jitter_y,
-                                    &r - info->resources.data() == info->camera_resource && draw.depth.address != 0, draw.depth.address,
-                                    keep_16x9);
-                } else if (camera_only && &r - info->resources.data() == info->camera_resource) {
-                    NoteCameraOnly(arena.data() + used - ((bytes + 15) & ~15ull), static_cast<u32>(bytes), draw.depth.address);
+                    if (!affine_world_64) {
+                        const WideUiContext ui_ctx{ui_pos_address, ui_pos_stride, ui_pos_format, ui_first, ui_end, ui_world};
+                        pinfo = PatchProjection(cb, static_cast<u32>(bytes), aspect_sx, aspect_sy, jitter_x, jitter_y,
+                                                is_camera_res && draw.depth.address != 0, draw.depth.address, ui_ctx);
+                    }
+                } else if (camera_only && is_camera_res) {
+                    NoteCameraOnly(cb, static_cast<u32>(bytes), draw.depth.address);
+                }
+                if (allow_cb_cache && !unikitty_trail && !pinfo.keep_16x9 && pending_cb_count < 24) {
+                    PendingCbCache& pc = pending_cb[pending_cb_count++];
+                    pc.slot = cb_slot_idx;
+                    pc.buf_index = draw.buffer_count;
+                    pc.address = address;
+                    pc.bytes = static_cast<u32>(bytes);
+                    pc.flags = static_cast<u8>((projection_patch ? 1u : 0u) | (affine_world_64 ? 2u : 0u) |
+                                               (pinfo.has_proj ? 4u : 0u) | (pinfo.is_ui_camera ? 8u : 0u));
+                    if (affine_world_64) {
+                        std::memcpy(pc.proj_m, cb, 64);
+                    } else if (pinfo.has_proj) {
+                        std::memcpy(pc.proj_m, pinfo.proj_m, 64);
+                    }
                 }
                 if (g_dbg_cb_record) { // DIAGNOSTICO Fase 60 (LD_DBG_CB=1): o jogo muda as constantes depois da copia?
-                    DbgCbRecord(address, static_cast<u32>(bytes), arena.data() + used - ((bytes + 15) & ~15ull), info->vs_hash, info->ps_hash,
-                                r.stage, r.binding, r.source);
+                    DbgCbRecord(address, static_cast<u32>(bytes), cb, info->vs_hash, info->ps_hash, r.stage, r.binding, r.source);
                 }
-                {   // DIAGNOSTICO Fase 59 (LD_COPY_STATS=1): bytes de constantes copiados por frame e quantos sao repetidos
-                    static const bool copy_stats = std::getenv("LD_COPY_STATS") != nullptr;
-                    if (copy_stats) {
-                        static std::unordered_set<u64> seen;
-                        static u64 frame = ~0ull, total = 0, unique = 0, count = 0, frames = 0;
-                        if (frame != g_texture_frame) {
-                            frame = g_texture_frame;
-                            seen.clear();
-                            if (++frames % 300 == 0) {
-                                static u64 last_ring = 0;
-                                std::printf("[COPIES] per frame: %.0f constant buffers, %.0f KB copied, %.0f KB unique | geometry via ring %.0f KB\n",
-                                            count / 300.0, total / 300.0 / 1024.0, unique / 300.0 / 1024.0,
-                                            (g_vk_stats.ring_bytes - last_ring) / 300.0 / 1024.0);
-                                last_ring = g_vk_stats.ring_bytes;
-                                total = unique = count = 0;
-                            }
+                if (copy_stats_enabled) {
+                    static std::unordered_set<u64> seen;
+                    static u64 frame = ~0ull, total = 0, unique = 0, count = 0, frames = 0;
+                    if (frame != g_texture_frame) {
+                        frame = g_texture_frame;
+                        seen.clear();
+                        if (++frames % 300 == 0) {
+                            static u64 last_ring = 0;
+                            std::printf("[COPIES] per frame: %.0f constant buffers, %.0f KB copied, %.0f KB unique | geometry via ring %.0f KB\n",
+                                        count / 300.0, total / 300.0 / 1024.0, unique / 300.0 / 1024.0,
+                                        (g_vk_stats.ring_bytes - last_ring) / 300.0 / 1024.0);
+                            last_ring = g_vk_stats.ring_bytes;
+                            total = unique = count = 0;
                         }
-                        ++count;
-                        total += bytes;
-                        if (seen.insert(address ^ (bytes << 48)).second) {
-                            unique += bytes;
-                        }
+                    }
+                    ++count;
+                    total += bytes;
+                    if (seen.insert(address ^ (bytes << 48)).second) {
+                        unique += bytes;
                     }
                 }
             } else if (r.source != 0) {
                 ++stats.game_zero_buffers;
             }
-            {
-                static const u64 dbg_vs = std::getenv("LD_DBG_VS") ? std::strtoull(std::getenv("LD_DBG_VS"), nullptr, 16) : 0;
+            if (dbg_vs_cb) {
                 static u32 dbg_buffers = 0;
-                if (dbg_vs && dbg_buffers < 60 && ContentHashOfShader(0, vs_address) == dbg_vs) {
+                if (dbg_buffers < 60 && ContentHashOfShader(0, vs_address) == dbg_vs_cb) {
                     ++dbg_buffers;
                     float f[8] = {};
                     if (buffer.data) {
@@ -5411,47 +5683,80 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
             GuestTexture texture;
             if (have && ((type == 0x9 && (r.view_type == 0 || r.view_type == 2)) || (type == 0xA && r.view_type == 3) || // 2D como array: Fase 32
                          (type == 0xB && r.view_type <= 2))) { // cubo: como cubo, como array 2D ou (face 0) como 2D
-                const bool is_target = type == 0x9 && renderer.HasRenderTarget(address);
-                if (is_target || (type == 0x9 && ((words[3] >> 20) & 0x1F) == 14)) {
-                    NoteTargetHint(address, (words[2] & 0x3FFF) + 1, ((words[2] >> 14) & 0x3FFF) + 1);
-                }
-                if (g_target_diagnostics && (is_target || ((words[3] >> 20) & 0x1F) == 14)) {
-                    static std::set<std::tuple<u64, u32, u64>> logged;
-                    const u64 into = draw.color_count ? draw.colors[0].address : draw.depth.address;
-                    if (logged.size() < 4000 && logged.insert(std::make_tuple(address, words[2], into)).second) {
-                        std::printf("[TARGET] sample 0x%llx T# %ux%u pitch %u tiling %u (known target: %d) sampler-binding ? | drawing to "
-                                    "0x%llx %ux%u\n",
-                                    static_cast<unsigned long long>(address), (words[2] & 0x3FFF) + 1, ((words[2] >> 14) & 0x3FFF) + 1,
-                                    ((words[4] >> 13) & 0x3FFF) + 1, (words[3] >> 20) & 0x1F, is_target,
-                                    static_cast<unsigned long long>(into), draw.color_count ? draw.colors[0].width : draw.depth.width,
-                                    draw.color_count ? draw.colors[0].height : draw.depth.height);
+                u32 ts_idx = 0;
+                bool ts_hit = false;
+                if (allow_tsharp_cache) {
+                    const u32 h = words[0] ^ (words[1] * 2654435761u) ^ (words[2] * 2246822519u) ^ words[3] ^ (r.view_type * 131u);
+                    ts_idx = (h ^ (h >> 11) ^ (h >> 22)) & 2047u;
+                    const TsharpCacheSlot& ts = g_tsharp_cache[ts_idx];
+                    if (ts.gen == g_tsharp_cache_gen && ts.view_type == r.view_type && std::memcmp(ts.words, words, 32) == 0) {
+                        if (ts.is_target) {
+                            image.target_address = address;
+                            ++stats.target_sampled;
+                        } else {
+                            image.texture_key = ts.texture_key;
+                        }
+                        ts_hit = true;
                     }
                 }
-                if (g_target_diagnostics && is_target) { // --target-log: qual par amostra qual alvo, desenhando onde
-                    static std::set<std::tuple<u64, u64, u64>> logged;
-                    const u64 into = draw.color_count ? draw.colors[0].address : draw.depth.address;
-                    if (logged.size() < 4000 && logged.insert(std::make_tuple(info->key, address, into)).second) {
-                        std::printf("[PASS] VS %016llx PS %016llx sample 0x%llx (T# format 0x%x type %u swizzle %03x, binding %u) -> draw to 0x%llx\n",
-                                    static_cast<unsigned long long>(ContentHashOfShader(0, vs_address)),
-                                    static_cast<unsigned long long>(ContentHashOfShader(1, ps_address)),
-                                    static_cast<unsigned long long>(address), (words[1] >> 20) & 0x3F, (words[1] >> 26) & 0xF, words[3] & 0xFFF, r.binding,
-                                    static_cast<unsigned long long>(into));
+                if (!ts_hit) {
+                    const bool is_target = type == 0x9 && renderer.HasRenderTarget(address);
+                    if (is_target || (type == 0x9 && ((words[3] >> 20) & 0x1F) == 14)) {
+                        NoteTargetHint(address, (words[2] & 0x3FFF) + 1, ((words[2] >> 14) & 0x3FFF) + 1);
                     }
-                }
-                if (is_target) {
-                    image.target_address = address; // a textura e um alvo de render do jogo: usa a imagem dele
-                    ++stats.target_sampled;
-                } else if (ReadTsharp(words, &texture)) {
-                    image.texture_key = EnsureGuestTexture(texture);
-                    if (image.texture_key == kTexturePending && g_tex_wait_frame) {
-                        image.texture_key = g_tex_pending_key; // Fase 45: o draw vai com a textura pendente
-                        image.pending = true;
-                        g_tex_frame_waiting.insert(g_tex_pending_key);
-                    } else if (image.texture_key == kTexturePending) {
-                        image.texture_key = 0;
-                        texture_pending = true;
+                    if (g_target_diagnostics && (is_target || ((words[3] >> 20) & 0x1F) == 14)) {
+                        static std::set<std::tuple<u64, u32, u64>> logged;
+                        const u64 into = draw.color_count ? draw.colors[0].address : draw.depth.address;
+                        if (logged.size() < 4000 && logged.insert(std::make_tuple(address, words[2], into)).second) {
+                            std::printf("[TARGET] sample 0x%llx T# %ux%u pitch %u tiling %u (known target: %d) sampler-binding ? | drawing to "
+                                        "0x%llx %ux%u\n",
+                                        static_cast<unsigned long long>(address), (words[2] & 0x3FFF) + 1, ((words[2] >> 14) & 0x3FFF) + 1,
+                                        ((words[4] >> 13) & 0x3FFF) + 1, (words[3] >> 20) & 0x1F, is_target,
+                                        static_cast<unsigned long long>(into), draw.color_count ? draw.colors[0].width : draw.depth.width,
+                                        draw.color_count ? draw.colors[0].height : draw.depth.height);
+                        }
                     }
-                    dbg_lut |= texture.format == 0x0C && texture.width == 256 && texture.height == 128;
+                    if (g_target_diagnostics && is_target) { // --target-log: qual par amostra qual alvo, desenhando onde
+                        static std::set<std::tuple<u64, u64, u64>> logged;
+                        const u64 into = draw.color_count ? draw.colors[0].address : draw.depth.address;
+                        if (logged.size() < 4000 && logged.insert(std::make_tuple(info->key, address, into)).second) {
+                            std::printf("[PASS] VS %016llx PS %016llx sample 0x%llx (T# format 0x%x type %u swizzle %03x, binding %u) -> draw to 0x%llx\n",
+                                        static_cast<unsigned long long>(ContentHashOfShader(0, vs_address)),
+                                        static_cast<unsigned long long>(ContentHashOfShader(1, ps_address)),
+                                        static_cast<unsigned long long>(address), (words[1] >> 20) & 0x3F, (words[1] >> 26) & 0xF, words[3] & 0xFFF, r.binding,
+                                        static_cast<unsigned long long>(into));
+                        }
+                    }
+                    if (is_target) {
+                        image.target_address = address; // a textura e um alvo de render do jogo: usa a imagem dele
+                        ++stats.target_sampled;
+                        if (allow_tsharp_cache) {
+                            TsharpCacheSlot& ts = g_tsharp_cache[ts_idx];
+                            ts.gen = g_tsharp_cache_gen;
+                            std::memcpy(ts.words, words, 32);
+                            ts.view_type = r.view_type;
+                            ts.is_target = true;
+                            ts.texture_key = 0;
+                        }
+                    } else if (ReadTsharp(words, &texture)) {
+                        image.texture_key = EnsureGuestTexture(texture);
+                        if (image.texture_key == kTexturePending && g_tex_wait_frame) {
+                            image.texture_key = g_tex_pending_key; // Fase 45: o draw vai com a textura pendente
+                            image.pending = true;
+                            g_tex_frame_waiting.insert(g_tex_pending_key);
+                        } else if (image.texture_key == kTexturePending) {
+                            image.texture_key = 0;
+                            texture_pending = true;
+                        } else if (allow_tsharp_cache && image.texture_key != 0) {
+                            TsharpCacheSlot& ts = g_tsharp_cache[ts_idx];
+                            ts.gen = g_tsharp_cache_gen;
+                            std::memcpy(ts.words, words, 32);
+                            ts.view_type = r.view_type;
+                            ts.is_target = false;
+                            ts.texture_key = image.texture_key;
+                        }
+                        dbg_lut |= texture.format == 0x0C && texture.width == 256 && texture.height == 128;
+                    }
                 }
             }
             if (!image.target_address && !image.texture_key && !texture_pending) {
@@ -5528,7 +5833,46 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         // viravam retangulos e silhuetas escuras. O sombreamento do menu vem da cor do proprio quad.
         draw.images[0].opaque_screen_snapshot = true;
     }
-    const bool queued_ok = renderer.QueueGameDraw(draw);
+    u64 out_storage_offsets[24];
+    u64 out_vertex_offsets[8];
+    u64 out_index_offset = ~0ull;
+    const bool queued_ok = renderer.QueueGameDraw(draw, pending_cb_count ? out_storage_offsets : nullptr,
+                                                  pending_vtx_count ? out_vertex_offsets : nullptr,
+                                                  pending_idx_slot != ~0u ? &out_index_offset : nullptr);
+    if (queued_ok) {
+        for (u32 k = 0; k < pending_cb_count; ++k) {
+            const PendingCbCache& pc = pending_cb[k];
+            const u64 off = out_storage_offsets[pc.buf_index];
+            if (off != ~0ull) {
+                CbCacheSlot& cs = g_cb_cache[pc.slot];
+                cs.gen = g_submit_cb_gen;
+                cs.address = pc.address;
+                cs.bytes = pc.bytes;
+                cs.flags = pc.flags;
+                cs.storage_offset = off;
+                g_cb_min_addr = std::min(g_cb_min_addr, pc.address);
+                g_cb_max_addr = std::max(g_cb_max_addr, pc.address + pc.bytes);
+                if (pc.flags & 6u) {
+                    std::memcpy(cs.proj_m, pc.proj_m, 64);
+                }
+            }
+        }
+        for (u32 k = 0; k < pending_vtx_count; ++k) {
+            const PendingVtxRing& pv = pending_vtx[k];
+            const u64 off = out_vertex_offsets[pv.binding];
+            if (off != ~0ull) {
+                g_vtx_ring_cache[pv.slot] = {g_submit_cb_gen, pv.address, pv.bytes, off};
+                g_cb_min_addr = std::min(g_cb_min_addr, pv.address);
+                g_cb_max_addr = std::max(g_cb_max_addr, pv.address + pv.bytes);
+            }
+        }
+        if (pending_idx_slot != ~0u && out_index_offset != ~0ull) {
+            g_idx_ring_cache[pending_idx_slot] = {g_submit_cb_gen, pending_idx_addr, pending_idx_bytes, count, g_index_size_track,
+                                                  pending_idx_min, pending_idx_max, out_index_offset};
+            g_cb_min_addr = std::min(g_cb_min_addr, pending_idx_addr);
+            g_cb_max_addr = std::max(g_cb_max_addr, pending_idx_addr + pending_idx_bytes);
+        }
+    }
     LD_LAP(3);
     if (queued_ok) {
         ++stats.game_sent;
@@ -5679,6 +6023,7 @@ void FlushDma() {
     if (g_dma_pending.empty()) {
         return;
     }
+    InvalidateCbCache();
     const render::HitchClock hitch(render::HitchClock::kDma);
     u64 bytes = 0;
     for (const DmaJob& job : g_dma_pending) {
@@ -5846,7 +6191,11 @@ void ProcessCommandBuffer(const u32* cmd, u64 size_bytes, u64 release_event) {
                 const u32 dst_sel = (body[0] >> 8) & 0xF;
                 const u64 address = body[1] | (static_cast<u64>(body[2]) << 32);
                 if (dst_sel == 1 || dst_sel == 5) { // memoria (sincrono / assincrono)
-                    WriteLabel("WRITE_DATA", address, &body[3], (body_dwords - 3) * 4ULL);
+                    const u64 write_bytes = (body_dwords - 3) * 4ULL;
+                    WriteLabel("WRITE_DATA", address, &body[3], write_bytes);
+                    if (g_cb_max_addr > g_cb_min_addr && address < g_cb_max_addr && address + write_bytes > g_cb_min_addr) {
+                        InvalidateCbCache();
+                    }
                 }
             }
             break;
@@ -5977,6 +6326,7 @@ void ProcessCommandBuffer(const u32* cmd, u64 size_bytes, u64 release_event) {
 // Fase 69: tempo de todos os Submits (com e sem flip) desde o ultimo fechamento de intervalo ([HITCH-MIN])
 std::atomic<u64> g_submit_all_ns{0};
 double WaitRenderThreadIdle(); // Fase 76 (definida mais abaixo)
+bool ParallelSubmitEnabled();
 double g_render_wait_pending_ms = 0; // Fase 76: espera pela thread de render ainda nao somada a um intervalo
 
 int Submit(u32 count, const u32* const* dcb_addrs, const u32* dcb_sizes, const u32* const* ccb_addrs,
@@ -5984,7 +6334,9 @@ int Submit(u32 count, const u32* const* dcb_addrs, const u32* dcb_sizes, const u
     static perf::Counter perf_counter("Gnm Submit (parser PM4)");
     const perf::Scope perf_scope(perf_counter);
     render::MarkRenderThread(); // Fase 69: o tempo desta thread e o que trava o quadro
-    g_render_wait_pending_ms += WaitRenderThreadIdle(); // Fase 76: o quadro anterior termina antes de mexer no estado
+    if (!ParallelSubmitEnabled() || render::VulkanRenderer::Instance().HasPendingReset()) {
+        g_render_wait_pending_ms += WaitRenderThreadIdle(); // Fase 76: o quadro anterior termina antes de mexer no estado
+    }
     struct SubmitTimer {
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
         ~SubmitTimer() { g_submit_all_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count(); }
@@ -5995,6 +6347,7 @@ int Submit(u32 count, const u32* const* dcb_addrs, const u32* dcb_sizes, const u
     const RegionCacheScope region_cache;
     DrainPairResults();
     ++g_submits;
+    InvalidateCbCache();
     for (u32 i = 0; i < count; ++i) {
         // No hardware o CCB (constantes) e consumido junto com o DCB correspondente.
         if (ccb_addrs && ccb_sizes && ccb_addrs[i] && ccb_sizes[i] && Readable(reinterpret_cast<u64>(ccb_addrs[i]), ccb_sizes[i])) {
@@ -6058,6 +6411,7 @@ struct ShaderSeen {
     s32 fetch_sgpr = -1;  // VS: registrador de user data com o ponteiro do fetch shader
 };
 std::mutex g_shader_mutex;
+std::atomic<u32> g_shader_vs_gen{1};
 std::filesystem::path g_shader_dir;
 std::unordered_map<u64, ShaderSeen> g_shader_at[kStageCount]; // endereco -> o que ja foi visto ali
 std::set<u64> g_shader_hashes[kStageCount];
@@ -6218,6 +6572,9 @@ void ExtractShader(ShaderStage stage, const u32* regs) {
             }
         }
         g_shader_at[stage][address] = seen;
+        if (stage == kStageVs) {
+            g_shader_vs_gen.fetch_add(1, std::memory_order_release);
+        }
     }
     if (!g_shader_hashes[stage].insert(hash).second) {
         ++g_extract_dup;
@@ -6529,15 +6886,50 @@ void WriteUiShaderPairs() {
                 by_hash.size(), snapshots.string().c_str(), blocks.size(), fresh, kept);
 }
 
+struct VsFetchSgprSlot {
+    u32 gen = 0;
+    u64 addr = 0;
+    s32 sgpr = -1;
+};
+VsFetchSgprSlot g_vs_fetch_sgpr_cache[256]{};
+
+struct FetchPairFastSlot {
+    u64 vs = 0, ptr = 0;
+};
+FetchPairFastSlot g_fetch_seen_fast[512]{};
+
 s32 FetchSgprOfVertexShader(u64 vs_address) {
+    const u32 gen = g_shader_vs_gen.load(std::memory_order_acquire);
+    auto& slot = g_vs_fetch_sgpr_cache[((vs_address >> 8) ^ (vs_address >> 16)) & 255];
+    if (slot.gen == gen && slot.addr == vs_address) {
+        return slot.sgpr;
+    }
     std::lock_guard lock(g_shader_mutex);
     const auto known = g_shader_at[kStageVs].find(vs_address);
-    return known == g_shader_at[kStageVs].end() ? -1 : known->second.fetch_sgpr;
+    const s32 sgpr = known == g_shader_at[kStageVs].end() ? -1 : known->second.fetch_sgpr;
+    slot = {gen, vs_address, sgpr};
+    return sgpr;
 }
 
 void CaptureFetchShader() {
     const u64 vs_address = (static_cast<u64>(g_vs_track[0x08]) << 8) | (static_cast<u64>(g_vs_track[0x09] & 0xFF) << 40);
     if (!vs_address) {
+        return;
+    }
+    // Fast lock-free path: resolve fetch_sgpr via direct-mapped cache and check seen (vs, ptr) cache before touching g_shader_mutex.
+    const s32 fast_sgpr = FetchSgprOfVertexShader(vs_address);
+    if (fast_sgpr >= 0) {
+        const u64 fast_ptr = g_vs_track[0x0C + fast_sgpr] | (static_cast<u64>(g_vs_track[0x0C + fast_sgpr + 1]) << 32);
+        if (vs_address == g_fetch_last_vs && fast_ptr == g_fetch_last_pointer) {
+            return;
+        }
+        auto& seen = g_fetch_seen_fast[((vs_address >> 8) ^ (fast_ptr >> 6)) & 511];
+        if (seen.vs == vs_address && seen.ptr == fast_ptr) {
+            g_fetch_last_vs = vs_address;
+            g_fetch_last_pointer = fast_ptr;
+            return;
+        }
+    } else if (vs_address == g_fetch_last_vs && g_fetch_last_pointer == 0) {
         return;
     }
     std::lock_guard lock(g_shader_mutex);
@@ -6561,12 +6953,8 @@ void CaptureFetchShader() {
     }
     g_fetch_last_vs = vs_address;
     g_fetch_last_pointer = pointer;
-    // Par de ENDERECOS ja examinado: nada a fazer. Sem isto cada troca de vertex shader custava
-    // duas consultas VirtualQuery (dezenas de microssegundos cada neste processo) mais um hash,
-    // milhares de vezes por frame - era o gargalo de 2 quadros/s em Vorton (Fase 14).
-    // Limite conhecido: um fetch shader diferente gravado depois no mesmo endereco, para o
-    // mesmo VS, nao e visto.
     if (!g_fetch_address_pairs.insert({vs_address, pointer}).second) {
+        g_fetch_seen_fast[((vs_address >> 8) ^ (pointer >> 6)) & 511] = {vs_address, pointer};
         return;
     }
     if (pointer < 0x10000 || (pointer & 3)) {
@@ -6749,12 +7137,21 @@ constexpr int kHitchKinds = render::HitchClock::kKinds;
 struct IntervalCost {
     double submit_ms = 0;          // todos os Submits (com e sem flip) da thread de render
     double submit_kind[kHitchKinds]{};
+    double submit_lap[4]{};        // 0=state, 1=pair, 2=resources, 3=queue
+    double submit_sub[5]{};        // 0=find_pair, 1=snapshot, 2=geometry, 3=constants, 4=textures
     double end_ms[5]{};            // leitura de volta, frame anterior, texturas pendentes, envio de texturas, DrawFrame
     double draw_frame[7]{};        // dentro do DrawFrame: pipelines, lock, fence, acquire, gravacao, submit, present
     double end_kind[kHitchKinds]{};
     double gpu_ms = 0; // Fase 75: GPU do quadro que este intervalo esperou (o anterior)
+    double gpu_sub[4]{};           // 0=uploads, 1=game_scene, 2=upscale_post, 3=present_ui
     double render_wait = 0; // Fase 76: a thread do jogo esperando a thread de render (antes do Submit)
-    bool threaded = false;  // Fase 76: fim do frame na thread de render (nao conta no tempo da thread do jogo)
+    u32 draws = 0;
+    u32 passes = 0;
+    u64 ring_bytes = 0;
+    double game_cpu_ms = 0;
+    double present_interval_ms = 0;
+    bool threaded = false;      // Fase 76: fim do frame na thread de render (nao conta no tempo da thread do jogo)
+    bool async_submit = false;  // 3-stage pipeline: GNM Submit on dedicated thread overlapping Game CPU
 };
 struct HitchMinute {
     u64 frames = 0, over25 = 0, over50 = 0;
@@ -6837,7 +7234,11 @@ void CloseHitchInterval(std::chrono::steady_clock::time_point now) {
     g_iv.render_wait += g_render_wait_pending_ms; // Fase 76
     g_render_wait_pending_ms = 0;
     if (g_iv_start.time_since_epoch().count()) {
-        const double interval = std::chrono::duration<double, std::milli>(now - g_iv_start).count();
+        const u32 fps_cap = videoout::TargetFpsCap();
+        const double raw_interval = std::chrono::duration<double, std::milli>(now - g_iv_start).count();
+        // When an FPS cap (60/30 FPS) is active, Present-side pacing absorbs Submit/Game CPU jitter so the
+        // actual on-screen cadence is the Present-to-Present interval rather than Submit-end-to-Submit-end.
+        const double interval = (fps_cap > 0 && g_iv.present_interval_ms > 0.1) ? g_iv.present_interval_ms : raw_interval;
         ++g_minute.frames;
         g_minute.all_ms += interval;
         g_minute.all_submit += g_iv.submit_ms;
@@ -6845,16 +7246,62 @@ void CloseHitchInterval(std::chrono::steady_clock::time_point now) {
         g_minute.all_gpu += g_iv.gpu_ms;
         g_minute.gpu_over += g_iv.gpu_ms > 16.7;
         g_minute.worst_gpu = std::max(g_minute.worst_gpu, g_iv.gpu_ms);
+        const double end_total = g_iv.end_ms[0] + g_iv.end_ms[1] + g_iv.end_ms[2] + g_iv.end_ms[3] + g_iv.end_ms[4];
+        const double game_ms = g_iv.async_submit
+                                   ? g_iv.game_cpu_ms
+                                   : std::max(0.0, interval - g_iv.submit_ms - (g_iv.threaded ? g_iv.render_wait : end_total));
         if (interval > 25.0) {
             ++g_minute.over25;
             g_minute.over50 += interval > 50.0;
             g_minute.worst = std::max(g_minute.worst, interval);
             g_minute.slow_ms += interval;
-            const double end_total = g_iv.end_ms[0] + g_iv.end_ms[1] + g_iv.end_ms[2] + g_iv.end_ms[3] + g_iv.end_ms[4];
             // Fase 76: com a thread de render o fim do frame corre em paralelo; na thread do jogo fica a espera por ela
-            g_minute.game_ms += std::max(0.0, interval - g_iv.submit_ms - (g_iv.threaded ? g_iv.render_wait : end_total));
+            g_minute.game_ms += game_ms;
             AddCost(g_minute.slow, g_iv);
         }
+        static u64 s_prev_packets = 0, s_prev_pending = 0, s_prev_tex_sync = 0, s_prev_tex_async = 0, s_prev_pipes = 0;
+        static u64 s_prev_worker[4]{};
+        auto& renderer = render::VulkanRenderer::Instance();
+        const u64 cur_pipes = renderer.GetSyncPipelineStats().created + renderer.AsyncPipelines();
+        const u64 cur_worker[4] = {
+            render::HitchClock::worker_ns[render::HitchClock::kDetile].load(std::memory_order_relaxed),
+            render::HitchClock::worker_ns[render::HitchClock::kTexture].load(std::memory_order_relaxed),
+            render::HitchClock::worker_ns[render::HitchClock::kPipeline].load(std::memory_order_relaxed),
+            render::HitchClock::worker_ns[render::HitchClock::kLock].load(std::memory_order_relaxed),
+        };
+        runtime::perf_profiler::FrameSample sample{};
+        sample.frame_index = g_texture_frame;
+        sample.total_ms = interval;
+        sample.game_ms = game_ms;
+        sample.submit_ms = g_iv.submit_ms;
+        for (int i = 0; i < 4; ++i) sample.submit_lap[i] = g_iv.submit_lap[i];
+        for (int i = 0; i < 5; ++i) sample.submit_sub[i] = g_iv.submit_sub[i];
+        sample.render_wait_ms = g_iv.render_wait;
+        for (int i = 0; i < 5; ++i) sample.end_ms[i] = g_iv.end_ms[i];
+        for (int i = 0; i < 7; ++i) sample.draw_frame[i] = g_iv.draw_frame[i];
+        sample.gpu_ms = g_iv.gpu_ms;
+        for (int i = 0; i < 4; ++i) sample.gpu_sub[i] = g_iv.gpu_sub[i];
+        for (int k = 0; k < kHitchKinds; ++k) sample.hitch_kind[k] = g_iv.submit_kind[k] + g_iv.end_kind[k];
+        for (int i = 0; i < 4; ++i) {
+            sample.worker_ms[i] = (cur_worker[i] - s_prev_worker[i]) / 1e6;
+            s_prev_worker[i] = cur_worker[i];
+        }
+        sample.draws = g_iv.draws;
+        sample.passes = g_iv.passes;
+        sample.pm4_packets = static_cast<u32>(g_packets - s_prev_packets);
+        sample.pending_tex_draws = static_cast<u32>(g_vk_stats.texture_pending - s_prev_pending);
+        sample.new_tex_sync = static_cast<u32>(g_tex_sync_count - s_prev_tex_sync);
+        sample.new_tex_async = static_cast<u32>(g_tex_sync_deferred - s_prev_tex_async);
+        sample.new_pipes = static_cast<u32>(cur_pipes - s_prev_pipes);
+        sample.ring_bytes = g_iv.ring_bytes;
+        sample.fps_cap = fps_cap;
+        sample.threaded = g_iv.threaded;
+        s_prev_packets = g_packets;
+        s_prev_pending = g_vk_stats.texture_pending;
+        s_prev_tex_sync = g_tex_sync_count;
+        s_prev_tex_async = g_tex_sync_deferred;
+        s_prev_pipes = cur_pipes;
+        runtime::perf_profiler::PushFrame(sample);
     } else {
         g_minute_start = now;
         for (int k = 0; k < kHitchKinds; ++k) {
@@ -6894,8 +7341,16 @@ void CloseHitchInterval(std::chrono::steady_clock::time_point now) {
 }
 
 // Depois do DrawFrame: etapas do fim do frame e as categorias que rodaram nele.
-void NoteFrameEnd(const double end_ms[5], const double draw_frame[7], double gpu_ms) {
+void NoteFrameEnd(const double end_ms[5], const double draw_frame[7], double gpu_ms, const double gpu_sub[4], u32 draws,
+                  u32 passes, u64 ring_bytes, double present_interval_ms = 0.0) {
     g_iv.gpu_ms = gpu_ms; // Fase 75
+    g_iv.present_interval_ms = present_interval_ms;
+    for (int i = 0; i < 4; ++i) {
+        g_iv.gpu_sub[i] = gpu_sub[i];
+    }
+    g_iv.draws = draws;
+    g_iv.passes = passes;
+    g_iv.ring_bytes = ring_bytes;
     for (int i = 0; i < 5; ++i) {
         g_iv.end_ms[i] += end_ms[i];
     }
@@ -6924,11 +7379,13 @@ void NoteFrameHitch(std::chrono::steady_clock::time_point submit_start) {
         lap_ms[i] = g_lap_ns[i] / ticks_per_ms;
         g_lap_ns[i] = 0;
         g_hitch.lap_ms[i] += lap_ms[i];
+        g_iv.submit_lap[i] += lap_ms[i];
     }
     double sub_ms[5];
     for (int i = 0; i < 5; ++i) {
         sub_ms[i] = g_sub_ns[i] / ticks_per_ms;
         g_sub_ns[i] = 0;
+        g_iv.submit_sub[i] += sub_ms[i];
     }
     g_hitch.submit_ms += submit_ms;
     double interval_ms = 0;
@@ -7009,18 +7466,114 @@ void StallWatchThread() {
 bool RenderThreadEnabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("LD_RENDER_THREAD");
-        return env && env[0] == '1';
+        return !(env && env[0] == '0');
     }();
     return enabled;
 }
 
-void RunFrameEnd(u32 buffer_index) {
+bool ParallelSubmitEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("LD_PARALLEL_SUBMIT");
+        return !env || env[0] != '0';
+    }();
+    return enabled;
+}
+
+struct RtEndMetrics {
+    bool valid = false;
+    double end_ms[5]{};
+    double draw_frame[7]{};
+    double gpu_ms = 0;
+    double gpu_sub[4]{};
+    u32 draws = 0, passes = 0;
+    u64 ring_bytes = 0;
+    double present_interval_ms = 0;
+};
+RtEndMetrics g_rt_end_metrics{};
+
+void CollectGameReadbacks() {
+    auto& renderer = render::VulkanRenderer::Instance();
+    renderer.CollectReadbacks([](u64 address, const unsigned char* pixels, u32 width, u32 height, u32 bytes) {
+        if (width > 8 || height > 8 || !Writable(address, 64ull * bytes)) {
+            return;
+        }
+        for (u32 y = 0; y < height; ++y) {
+            for (u32 x = 0; x < width; ++x) {
+                const u32 x0 = x & 1, x1 = (x >> 1) & 1, x2 = (x >> 2) & 1, y0 = y & 1, y1 = (y >> 1) & 1, y2 = (y >> 2) & 1;
+                u32 index = 0; // ordem dentro do microtile, por tamanho do elemento (tabela do detiler do shadPS4)
+                if (bytes == 1) {
+                    index = x0 | (x1 << 1) | (x2 << 2) | (y1 << 3) | (y0 << 4) | (y2 << 5);
+                } else if (bytes == 2) {
+                    index = x0 | (x1 << 1) | (x2 << 2) | (y0 << 3) | (y1 << 4) | (y2 << 5);
+                } else if (bytes == 4) {
+                    index = x0 | (x1 << 1) | (y0 << 2) | (x2 << 3) | (y1 << 4) | (y2 << 5);
+                } else {
+                    index = x0 | (y0 << 1) | (x1 << 2) | (y1 << 3) | (x2 << 4) | (y2 << 5);
+                }
+                std::memcpy(reinterpret_cast<void*>(address + static_cast<u64>(index) * bytes), pixels + (static_cast<size_t>(y) * width + x) * bytes,
+                            bytes);
+            }
+        }
+        static u32 logged = 0;
+        if (logged < 12) {
+            ++logged;
+            float f[2] = {};
+            if (bytes == 4) {
+                u16 halves[2];
+                std::memcpy(halves, pixels, 4);
+                std::printf("[READBACK] target 0x%llx %ux%u, %u bytes per pixel: first pixel %04x %04x\n", static_cast<unsigned long long>(address),
+                            width, height, bytes, halves[0], halves[1]);
+            } else {
+                std::memcpy(f, pixels, std::min<u32>(bytes, 8));
+                std::printf("[READBACK] target 0x%llx %ux%u, %u bytes per pixel: %g %g\n", static_cast<unsigned long long>(address), width, height,
+                            bytes, f[0], f[1]);
+            }
+        }
+        ++g_readbacks_delivered;
+    });
+}
+
+void AdvanceFrameCounters() {
+    auto& renderer = render::VulkanRenderer::Instance();
+    ++g_cache_frame;
+    ++g_texture_frame;
+    g_tex_frame_ms = 0; // Fase 39: orcamento de texturas na hora, por frame
+    g_tex_frame_new = 0;
+    g_tex_frame_spike = false;
+    g_pair_frame_ms = 0; // Fase 41
+    g_live_sync_frame_ms = 0; // Fase 56
+    if (g_texture_frame % 300 == 0) { // Fase 40: retrato do streaming a cada 300 frames (~5 s)
+        static const auto t0 = std::chrono::steady_clock::now();
+        static u64 last_sync = 0, last_async = 0, last_pending = 0, last_spikes = 0, last_pipes = 0;
+        const u64 pipes = renderer.GetSyncPipelineStats().created + renderer.AsyncPipelines();
+        PROCESS_MEMORY_COUNTERS_EX mem{}; // Fase 55: memoria do processo (sessoes longas)
+        GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem), sizeof(mem));
+        u64 failed = 0, retried = 0;
+        renderer.PipelineFailures(&failed, &retried);
+        u64 vram_used = 0, vram_budget = 0; // Fase 59
+        renderer.VideoMemory(&vram_used, &vram_budget);
+        std::printf("[STREAM] t=%.0fs: new textures %" PRIu64 " on demand + %" PRIu64 " from thread | draws waiting for texture %" PRIu64
+                    " | new pipelines %" PRIu64 " | frames with peak %" PRIu64 " | memory %llu MB (RAM in use %llu MB) | video %llu of %llu MB, "
+                    "textures %u (%llu MB, %llu discarded) | failed pipelines %" PRIu64 " (%" PRIu64 " retries)\n",
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), g_tex_sync_count - last_sync,
+                    g_tex_sync_deferred - last_async, g_vk_stats.texture_pending - last_pending, pipes - last_pipes,
+                    g_tex_spike_frames - last_spikes, static_cast<unsigned long long>(mem.PrivateUsage >> 20),
+                    static_cast<unsigned long long>(mem.WorkingSetSize >> 20), static_cast<unsigned long long>(vram_used >> 20),
+                    static_cast<unsigned long long>(vram_budget >> 20), renderer.TexturesCreated(),
+                    static_cast<unsigned long long>(renderer.TextureBytes() >> 20),
+                    static_cast<unsigned long long>(renderer.TexturesEvicted()), failed, retried);
+        last_sync = g_tex_sync_count;
+        last_async = g_tex_sync_deferred;
+        last_pending = g_vk_stats.texture_pending;
+        last_spikes = g_tex_spike_frames;
+        last_pipes = pipes;
+    }
+}
+
+void RunFrameEnd(u32 buffer_index, bool parallel_mode = false, u64 pace_deadline_ns = 0) {
     if (auto& renderer = render::VulkanRenderer::Instance(); renderer.Active()) {
         static perf::Counter perf_counter("Vulkan DrawFrame (clear + present)");
         const perf::Scope perf_scope(perf_counter);
-        // Fase 25: pixels dos alvos minusculos copiados no frame anterior voltam para a memoria do
-        // jogo, no lugar em que o tiling do PS4 os guardaria (microtile 8x8; so os primeiros pixels).
-        // Fase 59: etapas do fim do frame cronometradas; passou de 40 ms, sai uma linha [QUADRO-LENTO]
         const auto end_start = std::chrono::steady_clock::now();
         double end_ms[5] = {};
         auto end_lap = [&, last = end_start](int i) mutable {
@@ -7028,62 +7581,48 @@ void RunFrameEnd(u32 buffer_index) {
             end_ms[i] = std::chrono::duration<double, std::milli>(now - last).count();
             last = now;
         };
-        renderer.CollectReadbacks([](u64 address, const unsigned char* pixels, u32 width, u32 height, u32 bytes) {
-            if (width > 8 || height > 8 || !Writable(address, 64ull * bytes)) {
-                return;
-            }
-            for (u32 y = 0; y < height; ++y) {
-                for (u32 x = 0; x < width; ++x) {
-                    const u32 x0 = x & 1, x1 = (x >> 1) & 1, x2 = (x >> 2) & 1, y0 = y & 1, y1 = (y >> 1) & 1, y2 = (y >> 2) & 1;
-                    u32 index = 0; // ordem dentro do microtile, por tamanho do elemento (tabela do detiler do shadPS4)
-                    if (bytes == 1) {
-                        index = x0 | (x1 << 1) | (x2 << 2) | (y1 << 3) | (y0 << 4) | (y2 << 5);
-                    } else if (bytes == 2) {
-                        index = x0 | (x1 << 1) | (x2 << 2) | (y0 << 3) | (y1 << 4) | (y2 << 5);
-                    } else if (bytes == 4) {
-                        index = x0 | (x1 << 1) | (y0 << 2) | (x2 << 3) | (y1 << 4) | (y2 << 5);
-                    } else {
-                        index = x0 | (y0 << 1) | (x1 << 2) | (y1 << 3) | (x2 << 4) | (y2 << 5);
-                    }
-                    std::memcpy(reinterpret_cast<void*>(address + static_cast<u64>(index) * bytes), pixels + (static_cast<size_t>(y) * width + x) * bytes,
-                                bytes);
-                }
-            }
-            static u32 logged = 0;
-            if (logged < 12) {
-                ++logged;
-                float f[2] = {};
-                if (bytes == 4) {
-                    u16 halves[2];
-                    std::memcpy(halves, pixels, 4);
-                    std::printf("[READBACK] target 0x%llx %ux%u, %u bytes per pixel: first pixel %04x %04x\n", static_cast<unsigned long long>(address),
-                                width, height, bytes, halves[0], halves[1]);
-                } else {
-                    std::memcpy(f, pixels, std::min<u32>(bytes, 8));
-                    std::printf("[READBACK] target 0x%llx %ux%u, %u bytes per pixel: %g %g\n", static_cast<unsigned long long>(address), width, height,
-                                bytes, f[0], f[1]);
-                }
-            }
-            ++g_readbacks_delivered;
-        });
-        // Fase 35: texturas prontas vao para a GPU aqui, com o frame anterior ja terminado.
+        if (!parallel_mode) {
+            CollectGameReadbacks();
+        }
         end_lap(0);
         renderer.WaitPreviousFrame();
         end_lap(1);
-        const double texture_wait = WaitFrameTextures(); // texturas pendentes dos draws deste frame
-        renderer.NoteFrameWait(texture_wait);
+        if (!parallel_mode) {
+            const double texture_wait = WaitFrameTextures(); // texturas pendentes dos draws deste frame
+            renderer.NoteFrameWait(texture_wait);
+        }
         end_lap(2);
-        DrainTextureResults(8.0); // Fase 39 (4.5: de volta ao orcamento da 4.4)
+        if (!parallel_mode) {
+            DrainTextureResults(8.0); // Fase 39 (4.5: de volta ao orcamento da 4.4)
+        }
         end_lap(3);
         videoout::QueueStatsOverlay(); // Fase 65: contador de FPS / info por cima do quadro
         {
             const RegionCacheScope cache;
-            renderer.DrawFrame(videoout::BufferAddress(static_cast<int>(buffer_index)));
+            renderer.DrawFrame(videoout::BufferAddress(static_cast<int>(buffer_index)), pace_deadline_ns);
         }
         end_lap(4);
-        double df[7];
+        // Exclude intentional FPS-cap pacing sleep from DrawFrame work duration so profiler and [SLOW-FRAME] stay accurate.
+        end_ms[4] = std::max(0.0, end_ms[4] - renderer.LastPaceWaitMs());
+        double df[7], gpu_sub[4];
         renderer.LastDrawFrameTimes(df);
-        NoteFrameEnd(end_ms, df, renderer.LastGpuFrameMs()); // Fase 69 / 75
+        renderer.LastGpuSubTimes(gpu_sub);
+        if (parallel_mode) {
+            RtEndMetrics m{};
+            m.valid = true;
+            std::memcpy(m.end_ms, end_ms, sizeof(end_ms));
+            std::memcpy(m.draw_frame, df, sizeof(df));
+            m.gpu_ms = renderer.LastGpuFrameMs();
+            std::memcpy(m.gpu_sub, gpu_sub, sizeof(gpu_sub));
+            m.draws = renderer.LastFrameDraws();
+            m.passes = renderer.LastFramePasses();
+            m.ring_bytes = renderer.LastFrameRingBytes();
+            m.present_interval_ms = renderer.LastPresentIntervalMs();
+            g_rt_end_metrics = m;
+        } else {
+            NoteFrameEnd(end_ms, df, renderer.LastGpuFrameMs(), gpu_sub, renderer.LastFrameDraws(), renderer.LastFramePasses(),
+                         renderer.LastFrameRingBytes(), renderer.LastPresentIntervalMs()); // Fase 69 / 75
+        }
         if (const double total = end_ms[0] + end_ms[1] + end_ms[2] + end_ms[3] + end_ms[4]; total > 40.0) {
             static u32 logged = 0;
             if (logged++ < 400) {
@@ -7095,38 +7634,8 @@ void RunFrameEnd(u32 buffer_index) {
                             end_ms[3], end_ms[4], df[0], df[1], df[2], df[3], df[4], df[5], df[6], renderer.LastGpuFrameMs());
             }
         }
-        ++g_cache_frame;
-        ++g_texture_frame;
-        g_tex_frame_ms = 0; // Fase 39: orcamento de texturas na hora, por frame
-        g_tex_frame_new = 0;
-        g_tex_frame_spike = false;
-        g_pair_frame_ms = 0; // Fase 41
-        g_live_sync_frame_ms = 0; // Fase 56
-        if (g_texture_frame % 300 == 0) { // Fase 40: retrato do streaming a cada 300 frames (~5 s)
-            static const auto t0 = std::chrono::steady_clock::now();
-            static u64 last_sync = 0, last_async = 0, last_pending = 0, last_spikes = 0, last_pipes = 0;
-            const u64 pipes = renderer.GetSyncPipelineStats().created + renderer.AsyncPipelines();
-            PROCESS_MEMORY_COUNTERS_EX mem{}; // Fase 55: memoria do processo (sessoes longas)
-            GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem), sizeof(mem));
-            u64 failed = 0, retried = 0;
-            renderer.PipelineFailures(&failed, &retried);
-            u64 vram_used = 0, vram_budget = 0; // Fase 59
-            renderer.VideoMemory(&vram_used, &vram_budget);
-            std::printf("[STREAM] t=%.0fs: new textures %" PRIu64 " on demand + %" PRIu64 " from thread | draws waiting for texture %" PRIu64
-                        " | new pipelines %" PRIu64 " | frames with peak %" PRIu64 " | memory %llu MB (RAM in use %llu MB) | video %llu of %llu MB, "
-                        "textures %u (%llu MB, %llu discarded) | failed pipelines %" PRIu64 " (%" PRIu64 " retries)\n",
-                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), g_tex_sync_count - last_sync,
-                        g_tex_sync_deferred - last_async, g_vk_stats.texture_pending - last_pending, pipes - last_pipes,
-                        g_tex_spike_frames - last_spikes, static_cast<unsigned long long>(mem.PrivateUsage >> 20),
-                        static_cast<unsigned long long>(mem.WorkingSetSize >> 20), static_cast<unsigned long long>(vram_used >> 20),
-                        static_cast<unsigned long long>(vram_budget >> 20), renderer.TexturesCreated(),
-                        static_cast<unsigned long long>(renderer.TextureBytes() >> 20),
-                        static_cast<unsigned long long>(renderer.TexturesEvicted()), failed, retried);
-            last_sync = g_tex_sync_count;
-            last_async = g_tex_sync_deferred;
-            last_pending = g_vk_stats.texture_pending;
-            last_spikes = g_tex_spike_frames;
-            last_pipes = pipes;
+        if (!parallel_mode) {
+            AdvanceFrameCounters();
         }
     }
 }
@@ -7134,11 +7643,21 @@ void RunFrameEnd(u32 buffer_index) {
 struct FrameEndJob {
     u32 handle, buffer_index, flip_mode;
     s64 flip_arg;
+    bool parallel_mode = false;
+    u64 pace_deadline_ns = 0;
 };
 std::mutex g_rt_mutex;
 std::condition_variable g_rt_cv;
 std::optional<FrameEndJob> g_rt_job;
 bool g_rt_busy = false; // g_rt_mutex
+
+bool EarlyFlipEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("LD_EARLY_FLIP");
+        return !env || env[0] != '0';
+    }();
+    return enabled;
+}
 
 void RenderThreadMain() {
     render::MarkRenderThread(); // o tempo dela tambem trava o quadro (HitchClock)
@@ -7150,8 +7669,10 @@ void RenderThreadMain() {
             job = *g_rt_job;
             g_rt_job.reset();
         }
-        RunFrameEnd(job.buffer_index);
-        videoout::SubmitFlip(static_cast<int>(job.handle), static_cast<int>(job.buffer_index), static_cast<int>(job.flip_mode), job.flip_arg);
+        RunFrameEnd(job.buffer_index, job.parallel_mode, job.pace_deadline_ns);
+        if (!EarlyFlipEnabled()) {
+            videoout::SubmitFlip(static_cast<int>(job.handle), static_cast<int>(job.buffer_index), static_cast<int>(job.flip_mode), job.flip_arg);
+        }
         {
             std::lock_guard lock(g_rt_mutex);
             g_rt_busy = false;
@@ -7185,9 +7706,129 @@ double WaitRenderThreadIdle() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
+// 3-stage pipeline: run GNM Submit (PM4 parsing + Vulkan draw queueing) on a dedicated SubmitThread
+// in parallel with both Game Thread (frame N+1 game logic) and RenderThread (frame N-1 DrawFrame).
+// Fallback toggle: LD_ASYNC_SUBMIT=0 runs Submit synchronously on the Game Thread.
+bool AsyncSubmitEnabled() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("LD_ASYNC_SUBMIT");
+        return !env || env[0] != '0';
+    }();
+    return enabled;
+}
+
+struct AsyncSubmitJob {
+    u32 count = 0;
+    const u32* dcb_addrs[8]{};
+    u32 dcb_sizes[8]{};
+    const u32* ccb_addrs[8]{};
+    u32 ccb_sizes[8]{};
+    bool has_ccb = false;
+    u32 video_out_handle = 0;
+    u32 buffer_index = 0;
+    u32 flip_mode = 0;
+    s64 flip_arg = 0;
+    double game_cpu_ms = 0;
+    u64 pace_deadline_ns = 0;
+};
+std::mutex g_submit_thr_mutex;
+std::condition_variable g_submit_thr_cv;
+std::optional<AsyncSubmitJob> g_submit_thr_job;
+bool g_submit_thr_busy = false;
+
+void RunEndFrameWindowLog() {
+    const render::TimedLock lock(g_mutex); // Fase 69
+    EndFrame();
+    if (++g_window_frames >= kWindowFrames) {
+        const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_epoch).count();
+        log::Tagged("GAME STATE", "t=%.0fs frame %" PRIu64 ": %.1f draws/frame, %.0f PM4 packets/frame", seconds,
+                    g_submits, static_cast<double>(g_window_draws) / g_window_frames,
+                    static_cast<double>(g_window_packets) / g_window_frames);
+        const double window_seconds = seconds - g_window_start_seconds;
+        perf::PrintWindow(window_seconds, g_window_frames);
+        const double fps = window_seconds > 0 ? g_window_frames / window_seconds : 0.0;
+        if (fps < 12.0 && seconds > 40.0 && g_auto_profiles < 4 && !g_window_had_dump) {
+            ++g_auto_profiles;
+            g_profile_request = true;
+        }
+        g_window_start_seconds = seconds;
+        g_window_had_dump = false;
+        g_window_draws = g_window_frames = g_window_packets = 0;
+    }
+}
+
+void RunAsyncSubmitJob(const AsyncSubmitJob& job) {
+    auto& renderer = render::VulkanRenderer::Instance();
+    const auto submit_start = std::chrono::steady_clock::now();
+    const int result = Submit(job.count, job.dcb_addrs, job.dcb_sizes, job.has_ccb ? job.ccb_addrs : nullptr,
+                              job.has_ccb ? job.ccb_sizes : nullptr);
+    if (result != err::OK) {
+        return;
+    }
+    const double texture_wait = WaitFrameTextures();
+    renderer.NoteFrameWait(texture_wait);
+    DrainTextureResults(8.0);
+    AdvanceFrameCounters();
+    g_render_wait_pending_ms += WaitRenderThreadIdle();
+    CollectGameReadbacks();
+    NoteFrameHitch(submit_start);
+    if (g_rt_end_metrics.valid) {
+        NoteFrameEnd(g_rt_end_metrics.end_ms, g_rt_end_metrics.draw_frame, g_rt_end_metrics.gpu_ms, g_rt_end_metrics.gpu_sub,
+                     g_rt_end_metrics.draws, g_rt_end_metrics.passes, g_rt_end_metrics.ring_bytes,
+                     g_rt_end_metrics.present_interval_ms);
+        g_rt_end_metrics.valid = false;
+    }
+    g_iv.threaded = true;
+    g_iv.async_submit = true;
+    g_iv.game_cpu_ms = job.game_cpu_ms;
+    CloseHitchInterval(std::chrono::steady_clock::now());
+    RunEndFrameWindowLog();
+    renderer.CommitQueuedFrame();
+    QueueFrameEnd({job.video_out_handle, job.buffer_index, job.flip_mode, job.flip_arg, true, job.pace_deadline_ns});
+}
+
+void SubmitThreadMain() {
+    render::MarkRenderThread();
+    for (;;) {
+        AsyncSubmitJob job;
+        {
+            std::unique_lock lock(g_submit_thr_mutex);
+            g_submit_thr_cv.wait(lock, [] { return g_submit_thr_job.has_value(); });
+            job = *g_submit_thr_job;
+            g_submit_thr_job.reset();
+        }
+        RunAsyncSubmitJob(job);
+        {
+            std::lock_guard lock(g_submit_thr_mutex);
+            g_submit_thr_busy = false;
+        }
+        g_submit_thr_cv.notify_all();
+    }
+}
+
+void QueueAsyncSubmit(const AsyncSubmitJob& job) {
+    static std::once_flag started;
+    std::call_once(started, [] { std::thread(SubmitThreadMain).detach(); });
+    {
+        std::lock_guard lock(g_submit_thr_mutex);
+        g_submit_thr_job = job;
+        g_submit_thr_busy = true;
+    }
+    g_submit_thr_cv.notify_all();
+}
+
+void WaitSubmitThreadIdle() {
+    std::unique_lock lock(g_submit_thr_mutex);
+    if (!g_submit_thr_busy) {
+        return;
+    }
+    g_submit_thr_cv.wait(lock, [] { return !g_submit_thr_busy; });
+}
+
 HLE_IMPL(int, sceGnmSubmitCommandBuffers, u32 count, const u32* const* dcb_addrs, const u32* dcb_sizes,
          const u32* const* ccb_addrs, const u32* ccb_sizes) {
     HLE_QUIET("%u buffers", count);
+    WaitSubmitThreadIdle();
     return Submit(count, dcb_addrs, dcb_sizes, ccb_addrs, ccb_sizes);
 }
 HLE_OVERRIDE(sceGnmSubmitCommandBuffers);
@@ -7198,9 +7839,18 @@ HLE_IMPL(int, sceGnmSubmitAndFlipCommandBuffers, u32 count, const u32* const* dc
          s64 flip_arg) {
     HLE_QUIET("%u buffers, flip handle=%u buffer=%u mode=%u arg=%" PRId64, count, video_out_handle, buffer_index,
               flip_mode, flip_arg);
-    g_render_wait_pending_ms += WaitRenderThreadIdle(); // Fase 76: antes de fechar a conta do quadro anterior
-    const auto submit_start = std::chrono::steady_clock::now();
-    CloseHitchInterval(submit_start); // Fase 69
+    const auto entry_now = std::chrono::steady_clock::now();
+    static std::chrono::steady_clock::time_point s_last_return{};
+    const double measured_game_ms =
+        s_last_return.time_since_epoch().count()
+            ? std::chrono::duration<double, std::milli>(entry_now - s_last_return).count()
+            : 0.0;
+    struct ReturnStamp {
+        std::chrono::steady_clock::time_point* out;
+        ~ReturnStamp() { *out = std::chrono::steady_clock::now(); }
+    } return_stamp{&s_last_return};
+
+    WaitSubmitThreadIdle();
     g_last_flip_submit_ms = NowMs(); // Fase 59
     ++g_flip_submits;
     static std::once_flag stall_once;
@@ -7210,6 +7860,58 @@ HLE_IMPL(int, sceGnmSubmitAndFlipCommandBuffers, u32 count, const u32* const* dc
         }
     });
     static const bool dbg_cb = std::getenv("LD_DBG_CB") != nullptr; // DIAGNOSTICO Fase 60
+    auto& renderer = render::VulkanRenderer::Instance();
+    const bool threaded = RenderThreadEnabled() && renderer.Active() &&
+                          videoout::CheckFlip(static_cast<int>(video_out_handle), static_cast<int>(buffer_index)) == err::OK;
+    const bool parallel = threaded && ParallelSubmitEnabled() && !renderer.HasPendingReset();
+    auto compute_pace_deadline = []() -> u64 {
+        const u32 cap = videoout::TargetFpsCap();
+        const u64 tick = videoout::LastVsyncTickNs();
+        if (!cap || !tick) return 0;
+        // Target Present at a fixed phase offset after the VSync tick that began this frame (14.5 ms at 60 FPS,
+        // 29.0 ms at 30 FPS), absorbing up to ~10 ms of Submit/Game jitter into a flat 16.67/33.33 ms cadence.
+        const u64 offset_ns = (cap == 30) ? 29'000'000ull : 14'500'000ull;
+        return tick + offset_ns;
+    };
+    const u64 pace_deadline_ns = compute_pace_deadline();
+    if (parallel && AsyncSubmitEnabled() && !dbg_cb && count <= 8) {
+        AsyncSubmitJob job{};
+        job.count = count;
+        job.has_ccb = ccb_addrs != nullptr && ccb_sizes != nullptr;
+        for (u32 i = 0; i < count; ++i) {
+            job.dcb_addrs[i] = dcb_addrs ? dcb_addrs[i] : nullptr;
+            job.dcb_sizes[i] = dcb_sizes ? dcb_sizes[i] : 0;
+            if (job.has_ccb) {
+                job.ccb_addrs[i] = ccb_addrs[i];
+                job.ccb_sizes[i] = ccb_sizes[i];
+            }
+        }
+        job.video_out_handle = video_out_handle;
+        job.buffer_index = buffer_index;
+        job.flip_mode = flip_mode;
+        job.flip_arg = flip_arg;
+        job.game_cpu_ms = measured_game_ms;
+        job.pace_deadline_ns = pace_deadline_ns;
+        QueueAsyncSubmit(job);
+        if (EarlyFlipEnabled()) {
+            return videoout::SubmitFlip(static_cast<int>(video_out_handle), static_cast<int>(buffer_index),
+                                        static_cast<int>(flip_mode), flip_arg);
+        }
+        return err::OK;
+    }
+    if (!parallel) {
+        g_render_wait_pending_ms += WaitRenderThreadIdle(); // Fase 76: antes de fechar a conta do quadro anterior
+        if (g_rt_end_metrics.valid) {
+            NoteFrameEnd(g_rt_end_metrics.end_ms, g_rt_end_metrics.draw_frame, g_rt_end_metrics.gpu_ms, g_rt_end_metrics.gpu_sub,
+                         g_rt_end_metrics.draws, g_rt_end_metrics.passes, g_rt_end_metrics.ring_bytes,
+                         g_rt_end_metrics.present_interval_ms);
+            g_rt_end_metrics.valid = false;
+        }
+    }
+    const auto submit_start = std::chrono::steady_clock::now();
+    if (!parallel) {
+        CloseHitchInterval(submit_start); // Fase 69
+    }
     auto dbg_cb_check = [](const char* when) {
         std::lock_guard lock(g_dbg_cb_mutex);
         std::map<std::tuple<u64, u64, u32, u32>, std::pair<u32, u32>> groups; // (VS, PS, estagio, binding) -> (mudaram, total)
@@ -7258,43 +7960,44 @@ HLE_IMPL(int, sceGnmSubmitAndFlipCommandBuffers, u32 count, const u32* const* dc
     if (result != err::OK) {
         return result;
     }
-    NoteFrameHitch(submit_start);
+    if (parallel) {
+        const double texture_wait = WaitFrameTextures();
+        renderer.NoteFrameWait(texture_wait);
+        DrainTextureResults(8.0);
+        AdvanceFrameCounters();
+        g_render_wait_pending_ms += WaitRenderThreadIdle();
+        CollectGameReadbacks();
+        NoteFrameHitch(submit_start);
+        if (g_rt_end_metrics.valid) {
+            NoteFrameEnd(g_rt_end_metrics.end_ms, g_rt_end_metrics.draw_frame, g_rt_end_metrics.gpu_ms, g_rt_end_metrics.gpu_sub,
+                         g_rt_end_metrics.draws, g_rt_end_metrics.passes, g_rt_end_metrics.ring_bytes,
+                         g_rt_end_metrics.present_interval_ms);
+            g_rt_end_metrics.valid = false;
+        }
+        g_iv.threaded = true;
+        CloseHitchInterval(std::chrono::steady_clock::now());
+    } else {
+        NoteFrameHitch(submit_start);
+    }
     // Frame do Vulkan, logo depois de os pacotes PM4 serem processados na CPU: por enquanto so
     // limpa a tela e apresenta. O swapchain e FIFO, entao esta chamada espera o VSync real do
     // monitor, e o flip do jogo so e enfileirado (SubmitFlip, abaixo) depois da apresentacao.
     // Fase 76: com a thread de render, o fim do frame (leituras de volta, texturas pendentes, DrawFrame com o present e o
     // flip) roda nela e o jogo volta a montar o proximo quadro na hora. O proximo Submit espera essa thread terminar.
-    const bool threaded = RenderThreadEnabled() && render::VulkanRenderer::Instance().Active() &&
-                          videoout::CheckFlip(static_cast<int>(video_out_handle), static_cast<int>(buffer_index)) == err::OK;
     if (!threaded) {
-        RunFrameEnd(buffer_index);
+        RunFrameEnd(buffer_index, false, pace_deadline_ns);
     }
-    {
-        const render::TimedLock lock(g_mutex); // Fase 69
-        EndFrame();
-        if (++g_window_frames >= kWindowFrames) {
-            const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_epoch).count();
-            log::Tagged("GAME STATE", "t=%.0fs frame %" PRIu64 ": %.1f draws/frame, %.0f PM4 packets/frame", seconds,
-                        g_submits, static_cast<double>(g_window_draws) / g_window_frames,
-                        static_cast<double>(g_window_packets) / g_window_frames);
-            // Desempenho da janela: quadros/s, tempo por funcao medida e HLE mais chamados.
-            const double window_seconds = seconds - g_window_start_seconds;
-            perf::PrintWindow(window_seconds, g_window_frames);
-            const double fps = window_seconds > 0 ? g_window_frames / window_seconds : 0.0;
-            // Janela lenta (menos de 12 quadros/s) fora de um dump: pede um perfil de CPU a
-            // thread do watchdog, no maximo 4 vezes por execucao.
-            if (fps < 12.0 && seconds > 40.0 && g_auto_profiles < 4 && !g_window_had_dump) {
-                ++g_auto_profiles;
-                g_profile_request = true;
-            }
-            g_window_start_seconds = seconds;
-            g_window_had_dump = false;
-            g_window_draws = g_window_frames = g_window_packets = 0;
-        }
-    }
+    RunEndFrameWindowLog();
     if (threaded) {
         g_iv.threaded = true;
-        QueueFrameEnd({video_out_handle, buffer_index, flip_mode, flip_arg});
+        // Isolate frame N's draw queue synchronously while RenderThread is idle so frame N+1's concurrent Submit
+        // can immediately fill g.queue_game without racing against DrawFrame's WaitForFences / AcquireNextImage.
+        renderer.CommitQueuedFrame();
+        QueueFrameEnd({video_out_handle, buffer_index, flip_mode, flip_arg, parallel, pace_deadline_ns});
+        if (EarlyFlipEnabled()) {
+            return videoout::SubmitFlip(static_cast<int>(video_out_handle), static_cast<int>(buffer_index),
+                                        static_cast<int>(flip_mode), flip_arg);
+        }
         return err::OK;
     }
     return videoout::SubmitFlip(static_cast<int>(video_out_handle), static_cast<int>(buffer_index),

@@ -45,6 +45,8 @@ bool RegisteredBufferSize(u64 address, u32* width, u32* height);
 void SetForce60Hz(bool enabled);
 void SetUnlockedFps(bool enabled);
 bool IsUnlockedFps();
+u32 TargetFpsCap();
+u64 LastVsyncTickNs();
 void SetBlankFrequency(int hz);
 int GetBlankFrequency();
 void InitVideoDefaults();

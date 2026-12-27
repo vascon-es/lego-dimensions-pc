@@ -141,6 +141,8 @@ struct FixedState {
     VkStencilOpState front_ops{}, back_ops{};
 };
 
+constexpr u32 kMaxFramesInFlight = 2;
+constexpr u32 kFrameStagingSlices = 4;
 constexpr u32 kDepthSampleQueries = 2048;
 constexpr u64 kConservativeDepthSamples = 0x2ffffff;
 
@@ -172,8 +174,9 @@ struct State {
     // (dynamic rendering, nucleo do Vulkan 1.3) direto nas VkImageView.
 
     VkCommandPool pool = VK_NULL_HANDLE;
-    VkCommandBuffer command = VK_NULL_HANDLE;
-    VkSemaphore image_available = VK_NULL_HANDLE;
+    VkCommandBuffer command = VK_NULL_HANDLE; // alias para commands[frame_slot] durante a gravacao
+    VkCommandBuffer commands[kMaxFramesInFlight]{};
+    VkSemaphore image_available[kMaxFramesInFlight]{};
     // Fase 83: o acquire tambem sinaliza esta fence, e a CPU espera por ela antes do submit (ver DrawFrame)
     VkFence acquire_fence = VK_NULL_HANDLE;
     std::vector<VkSemaphore> abandoned_semaphores; // de acquires que nunca terminaram (so destruidos no fim)
@@ -182,13 +185,19 @@ struct State {
     // semaforo ate a imagem voltar, entao um unico semaforo podia ser sinalizado ainda em uso
     // (VUID-vkQueueSubmit-pSignalSemaphores-00067, apontado pela validacao na Fase 19).
     std::vector<VkSemaphore> render_finished;
-    VkFence in_flight = VK_NULL_HANDLE;
+    VkFence in_flight[kMaxFramesInFlight]{};
+    u32 frames_in_flight = kMaxFramesInFlight;
+    u32 frame_slot = 0;
+    u32 slot_serial[kMaxFramesInFlight]{};
+    u32 completed_serial = 0;
 
     VkClearColorValue clear{{0.05f, 0.05f, 0.07f, 1.0f}};
     std::atomic<u64> presented{0};
     std::atomic<u64> skipped{0};
     u32 swapchain_rebuilds = 0;
     std::atomic<bool> swapchain_dirty{false};
+    std::atomic<bool> samplers_dirty{false};
+    std::atomic<bool> render_config_dirty{false};
 
     // ---- geometria do jogo (Fase 17) ----
     struct HostBuffer {
@@ -226,14 +235,14 @@ struct State {
     VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
     HostBuffer staging; // 40 MiB, origem das copias buffer -> imagem
-    // Fase 39: staging dos envios gravados no proprio frame. Duas metades alternadas: a do frame em
-    // voo so e reescrita depois da fence dele (um frame em voo por vez).
+    // Fase 39: staging dos envios gravados no proprio frame. Tres fatias alternadas: com ate 2 frames
+    // em voo, a fatia em escrita so volta depois que a fence do frame que a leu ja sinalizou.
     HostBuffer frame_staging;
     u32 frame_half = 0;
     u64 frame_head = 0;
-    // Fase 59: copias para o staging reservadas por threads de textura e ainda em andamento (por metade).
-    // O DrawFrame espera zerar as da metade dele antes do vkQueueSubmit.
-    std::atomic<int> staging_inflight[2]{};
+    // Fase 59: copias para o staging reservadas por threads de textura e ainda em andamento (por fatia).
+    // O DrawFrame espera zerar as da fatia dele antes do vkQueueSubmit.
+    std::atomic<int> staging_inflight[kFrameStagingSlices]{};
     // Fase 59: buffers temporarios de envio (textura que nao coube no staging do frame) e o frame que os
     // gravou (0 = ainda nao gravado); destruidos depois que a fence desse frame volta.
     struct TempStaging {
@@ -262,8 +271,8 @@ struct State {
     // "frame anterior" do [QUADRO-LENTO] dominava os quadros lentos de um jogador (RX 9070 XT, 5 h): este numero
     // diz se a GPU demorou mesmo naquele quadro. LD_GPU_TIME=0 desliga.
     std::atomic<bool> native_boot_raster{true}; // as telas de licenca usam coordenadas 2D do PS4
-    VkQueryPool timestamps = VK_NULL_HANDLE;
-    VkQueryPool depth_samples = VK_NULL_HANDLE;
+    VkQueryPool timestamps[kMaxFramesInFlight]{};
+    VkQueryPool depth_samples[kMaxFramesInFlight]{};
     bool precise_depth_samples = false;
     struct DepthDump {
         size_t position; // entre draws na fila, entre consultas depois de gravar o frame
@@ -271,12 +280,17 @@ struct State {
         VulkanRenderer::DepthSampleSink sink;
         u32 unmeasured = 0;
     };
-    std::vector<DepthDump> queued_depth_dumps, submitted_depth_dumps;
-    u32 submitted_depth_queries = 0;
+    std::vector<DepthDump> queued_depth_dumps, draw_depth_dumps, submitted_depth_dumps[kMaxFramesInFlight];
+    u32 submitted_depth_queries[kMaxFramesInFlight]{};
     u64 depth_sample_counter = 0;
     double timestamp_period_ns = 0;
-    bool timestamps_written = false;
+    bool timestamps_written[kMaxFramesInFlight]{};
     std::atomic<double> last_gpu_ms{0};
+    double last_gpu_sub_ms[4] = {}; // 0=uploads, 1=scene, 2=upscale/post, 3=present/UI
+    std::atomic<u64> last_frame_ring_bytes{0};
+    std::chrono::steady_clock::time_point last_present_time{};
+    std::atomic<double> last_present_interval_ms{0};
+    std::atomic<double> last_pace_wait_ms{0};
     // ---- shaders do jogo (Fase 19) ----
     bool game_shaders = false; // o dispositivo foi criado com os recursos que os modulos pedem
     bool validation = false;
@@ -292,19 +306,21 @@ struct State {
     std::unordered_map<u64, VkPipeline> game_pipelines; // hash de 64 bits do estado (Fase 28: antes, um vetor por draw)
     HostBuffer storage;                           // anel de storage buffers (constantes do jogo)
     HostBuffer statics;                           // geometria que nao muda (cache por endereco do jogo)
-    bool static_reset = false;                    // encheu: esvazia depois do proximo frame
+    std::atomic<bool> static_reset{false};          // encheu: esvazia depois do proximo frame (somente com queue_game vazia)
     std::atomic<u32> static_generation{1};
-    VkDescriptorPool frame_pool = VK_NULL_HANDLE; // sets dos draws do jogo; esvaziado a cada frame
+    VkDescriptorPool frame_pool = VK_NULL_HANDLE; // alias para frame_pools[frame_slot] durante a gravacao
+    VkDescriptorPool frame_pools[kMaxFramesInFlight]{}; // sets dos draws do jogo; esvaziado a cada frame
     std::unordered_map<u64, VkSampler> game_samplers;
     // ---- leitura de volta de alvos minusculos (Fase 25) ----
     struct Readback {
         u64 address = 0;
         u32 width = 0, height = 0, bytes_per_pixel = 0;
-        bool pending = false; // copiado neste frame: os bytes estao no buffer quando a fence sinalizar
+        bool pending = false;
     };
     Readback readbacks[8];
+    Readback readback_slots[kMaxFramesInFlight][8]{}; // copias pendentes por slot em voo
     u32 readback_count = 0;
-    HostBuffer readback; // 8 x 256 bytes
+    HostBuffer readback; // kMaxFramesInFlight x 8 x 256 bytes
     std::atomic<u64> game_draws{0};
     // ---- alvos de render do jogo (Fase 20) ----
     struct RenderTarget {
@@ -330,6 +346,10 @@ struct State {
         VkImageView copy_view = VK_NULL_HANDLE;
         VkImageLayout copy_layout = VK_IMAGE_LAYOUT_UNDEFINED;
         bool copy_fresh = false; // a copia ainda vale (nada novo foi desenhado no alvo por fora dela)
+        u32 pool_chunk = ~0u;
+        u64 pool_offset = 0, pool_size = 0;
+        u32 copy_pool_chunk = ~0u;
+        u64 copy_pool_offset = 0, copy_pool_size = 0;
     };
     std::unordered_map<u64, RenderTarget> targets;            // (endereco, tamanho, formato) -> alvo (no estavel: ponteiros valem)
     std::unordered_map<u64, RenderTarget*> target_by_address; // o alvo mais recente de cada endereco
@@ -383,11 +403,14 @@ struct State {
     u64 staged_bytes_last_frame = 0;
     u32 immediate_since_frame = 0; // submissoes proprias desde o ultimo frame enviado
     u64 frame_vertex_bytes = 0, frame_index_bytes = 0, frame_storage_bytes = 0;
+    u64 draw_frame_vertex_bytes = 0, draw_frame_index_bytes = 0, draw_frame_storage_bytes = 0;
+    bool draw_queue_committed = false;
     u64 peak_vertex_bytes = 0, peak_index_bytes = 0, peak_storage_bytes = 0; // Fase 54f: maior frame
     std::atomic<u64> feedback_skipped{0}, ring_rejected{0}, feedback_copies{0}, feedback_draws{0};
     std::atomic<u32> last_frame_passes{0};
     std::atomic<bool> last_frame_showed_target{false};
     struct QueuedGame {
+        QueuedGame() noexcept {}
         const GamePair* pair;
         u64 pair_key; // Fase 54: para o relatorio de GPU travada
         VkPipeline pipeline;
@@ -442,7 +465,44 @@ struct State {
         VkRect2D scissor;
         float blend_constants[4];
     };
-    std::vector<QueuedGame> queue_game;
+    std::vector<QueuedGame> queue_game, draw_queue_game;
+    VkImageView white_view = VK_NULL_HANDLE;
+    struct TargetAddrCacheEntry {
+        u64 gen = 0, addr = 0;
+        RenderTarget* target = nullptr;
+    };
+    TargetAddrCacheEntry target_addr_cache[128]{};
+    // Fast direct-mapped hot-path lookup caches (all accessed under g.mutex, invalidated via generation bumps).
+    struct TargetCacheEntry {
+        u64 gen = 0, key = 0;
+        RenderTarget* target = nullptr;
+        RenderTarget** latest_ptr = nullptr;
+    };
+    TargetCacheEntry target_cache[128]{};
+    u64 target_cache_gen = 1;
+    struct PipeCacheEntry {
+        u64 gen = 0, key = 0;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+    };
+    PipeCacheEntry pipe_cache[1024]{};
+    u64 pipe_cache_gen = 1;
+    struct SamplerCacheEntry {
+        u64 gen = 0, key = 0;
+        VkSampler sampler = VK_NULL_HANDLE;
+    };
+    SamplerCacheEntry sampler_cache[512]{};
+    u64 sampler_cache_gen = 1;
+    struct TexCacheEntry {
+        u64 gen = 0, key = 0;
+        u32 view_type = 0;
+        VkImageView view = VK_NULL_HANDLE;
+        Texture* tex = nullptr;
+    };
+    TexCacheEntry tex_cache[2048]{};
+    u64 tex_cache_gen = 1;
+    u64 pair_cache_gen = 1;
+    u64 pair_cache_key = 0;
+    const GamePair* pair_cache_ptr = nullptr;
     struct Queued { // draw do pipeline base: desenhado por cima, direto na imagem da janela
         VkPipeline pipeline;
         u64 vertex_offset, index_offset;
@@ -454,17 +514,18 @@ struct State {
         float mvp[16];
         VkViewport viewport;
     };
-    std::vector<Queued> queue_draws;
+    std::vector<Queued> queue_draws, draw_queue_draws;
     std::atomic<u64> draws_queued{0}, draws_rendered{0}, bytes_uploaded{0};
     std::atomic<u32> last_frame_draws{0};
+    u64 pending_bytes_uploaded = 0, pending_textured_draws = 0, pending_draws_queued = 0, pending_game_draws = 0;
     u32 pipelines_created = 0;
 } g;
 
 VkResult QueueWaitIdle(); // Fase 70b: fila do Vulkan com mutex proprio (ver g_queue_mutex)
 VkResult QueueSubmit(u32 count, const VkSubmitInfo* submits, VkFence fence);
 
-constexpr u64 kVertexRingBytes = 256ull << 20; // a cena 3D copia os vertices de cada draw (Fase 20)
-constexpr u64 kIndexRingBytes = 128ull << 20; // Fase 54f: 64 -> 128 MiB (metade por frame)
+constexpr u64 kVertexRingBytes = 512ull << 20; // 512 MiB (96 MiB/frame budget with 4 overlapping frames)
+constexpr u64 kIndexRingBytes = 256ull << 20;  // 256 MiB (48 MiB/frame budget with 4 overlapping frames)
 // Inicio do anel de vertices: 4 bytes 0xFF (cor branca dos draws sem cor) e, a partir do byte 16,
 // o quad que copia o alvo de render do jogo para a janela (4 vertices: posicao float3 + UV float2).
 constexpr u64 kWhiteBytes = 128;
@@ -473,7 +534,7 @@ constexpr u64 kIndexReserved = 16; // inicio do anel de indices: os 6 indices do
 constexpr size_t kMaxDrawsPerFrame = 16384;
 constexpr u32 kMaxTargets = 256;
 constexpr u64 kStagingBytes = 40ull << 20;
-constexpr u64 kFrameStagingHalf = 256ull << 20; // Fase 39: por metade; Fase 45: 48 -> 128 -> 256 MiB (sem overflow na troca de area)
+constexpr u64 kFrameStagingSlice = 128ull << 20; // 4 fatias x 128 MiB = 512 MiB (seguro para 2 frames em voo + Submit paralelo + workers)
 VulkanRenderer::UploadStats g_upload_stats; // com g.mutex
 // Fase 43: modulos e layouts compartilhados entre pares (ver SharedModule)
 std::mutex g_shared_mutex;
@@ -481,7 +542,7 @@ std::unordered_map<u64, VkShaderModule> g_module_cache;                         
 std::map<std::vector<u32>, std::pair<VkDescriptorSetLayout, VkPipelineLayout>> g_layout_cache; // bindings
 constexpr u32 kMaxTextures = 4096;
 constexpr u64 kStorageRingBytes = 128ull << 20; // Fase 54f: 64 -> 128 MiB (metade por frame)
-constexpr u64 kStaticBytes = 768ull << 20;
+constexpr u64 kStaticBytes = 1024ull << 20;
 constexpr u64 kZeroBytes = 4096; // inicio do anel de storage: zeros, para bindings sem buffer do jogo
 
 void DestroyPipelines();
@@ -1211,7 +1272,7 @@ bool CreateSwapchain() {
 
     VkSwapchainCreateInfoKHR info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     info.surface = g.surface;
-    info.minImageCount = caps.minImageCount + 1;
+    info.minImageCount = std::max<u32>(caps.minImageCount + 1, 3u);
     if (caps.maxImageCount && info.minImageCount > caps.maxImageCount) {
         info.minImageCount = caps.maxImageCount;
     }
@@ -1273,6 +1334,18 @@ bool CreateSwapchain() {
 }
 
 bool CreateFrameObjects() {
+    g.frames_in_flight = kMaxFramesInFlight;
+    if (const char* env = std::getenv("LD_FRAMES_IN_FLIGHT"); env && env[0] == '1') {
+        g.frames_in_flight = 1;
+    }
+    g.frame_slot = 0;
+    g.completed_serial = 0;
+    for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+        g.slot_serial[i] = 0;
+        g.timestamps_written[i] = false;
+        g.submitted_depth_queries[i] = 0;
+    }
+    std::printf("[RENDER] frames in flight: %u\n", g.frames_in_flight);
     VkCommandPoolCreateInfo pool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pool.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pool.queueFamilyIndex = g.queue_family;
@@ -1283,35 +1356,55 @@ bool CreateFrameObjects() {
     VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     allocate.commandPool = g.pool;
     allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocate.commandBufferCount = 1;
-    result = vk.vkAllocateCommandBuffers(g.device, &allocate, &g.command);
+    allocate.commandBufferCount = kMaxFramesInFlight;
+    result = vk.vkAllocateCommandBuffers(g.device, &allocate, g.commands);
     if (result != VK_SUCCESS) {
         return Fail("vkAllocateCommandBuffers", result);
     }
-    // Fase 75: dois timestamps por quadro (so ha um quadro em voo: a fence do frame anterior e esperada antes)
+    g.command = g.commands[0];
+    // Fase 75: timestamps por slot em voo (5 queries por frame: uploads, cena, pos, present, fim)
     if (const char* env = std::getenv("LD_GPU_TIME"); !(env && env[0] == '0') && g.properties.limits.timestampComputeAndGraphics &&
                                                        g.properties.limits.timestampPeriod > 0) {
         VkQueryPoolCreateInfo query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         query.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        query.queryCount = 2;
-        if (vk.vkCreateQueryPool(g.device, &query, nullptr, &g.timestamps) == VK_SUCCESS) {
+        query.queryCount = 5;
+        bool ok = true;
+        for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+            if (vk.vkCreateQueryPool(g.device, &query, nullptr, &g.timestamps[i]) != VK_SUCCESS) {
+                g.timestamps[i] = VK_NULL_HANDLE;
+                ok = false;
+            }
+        }
+        if (ok) {
             g.timestamp_period_ns = g.properties.limits.timestampPeriod;
         } else {
-            g.timestamps = VK_NULL_HANDLE;
+            for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+                if (g.timestamps[i]) vk.vkDestroyQueryPool(g.device, g.timestamps[i], nullptr);
+                g.timestamps[i] = VK_NULL_HANDLE;
+            }
         }
     }
     VkQueryPoolCreateInfo depth_query{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     depth_query.queryType = VK_QUERY_TYPE_OCCLUSION;
     depth_query.queryCount = kDepthSampleQueries;
-    if (vk.vkCreateQueryPool(g.device, &depth_query, nullptr, &g.depth_samples) != VK_SUCCESS) {
-        g.depth_samples = VK_NULL_HANDLE;
+    for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+        if (vk.vkCreateQueryPool(g.device, &depth_query, nullptr, &g.depth_samples[i]) != VK_SUCCESS) {
+            for (u32 j = 0; j < i; ++j) {
+                if (g.depth_samples[j]) vk.vkDestroyQueryPool(g.device, g.depth_samples[j], nullptr);
+                g.depth_samples[j] = VK_NULL_HANDLE;
+            }
+            g.depth_samples[i] = VK_NULL_HANDLE;
+            break;
+        }
     }
     VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     fence.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-    if (vk.vkCreateSemaphore(g.device, &semaphore, nullptr, &g.image_available) != VK_SUCCESS ||
-        vk.vkCreateFence(g.device, &fence, nullptr, &g.in_flight) != VK_SUCCESS) {
-        return Fail("semaphore / fence creation");
+    for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+        if (vk.vkCreateSemaphore(g.device, &semaphore, nullptr, &g.image_available[i]) != VK_SUCCESS ||
+            vk.vkCreateFence(g.device, &fence, nullptr, &g.in_flight[i]) != VK_SUCCESS) {
+            return Fail("semaphore / fence creation");
+        }
     }
     VkFenceCreateInfo acquire_fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (vk.vkCreateFence(g.device, &acquire_fence, nullptr, &g.acquire_fence) != VK_SUCCESS) {
@@ -1840,11 +1933,12 @@ bool CreateGeometryObjects() {
     if (!CreateHostBuffer(g.staging, kStagingBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, "vkCreateBuffer (texture staging, 40 MiB)")) {
         return false;
     }
-    if (!CreateHostBuffer(g.frame_staging, 2 * kFrameStagingHalf, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                          "vkCreateBuffer (frame texture staging, 96 MiB)")) {
+    if (!CreateHostBuffer(g.frame_staging, kFrameStagingSlices * kFrameStagingSlice, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                          "vkCreateBuffer (frame texture staging, 512 MiB)")) {
         return false;
     }
-    if (!CreateHostBuffer(g.readback, 8 * 256, VK_BUFFER_USAGE_TRANSFER_DST_BIT, "vkCreateBuffer (target readback)")) {
+    if (!CreateHostBuffer(g.readback, kMaxFramesInFlight * 8 * 256, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          "vkCreateBuffer (target readback)")) {
         return false;
     }
     VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
@@ -1869,7 +1963,7 @@ bool CreateGeometryObjects() {
     // Shaders do jogo: anel de storage buffers e um pool de descriptor sets refeito a cada frame.
     if (!CreateHostBuffer(g.storage, kStorageRingBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "vkCreateBuffer (storage)") ||
         !CreateHostBuffer(g.statics, kStaticBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                          "vkCreateBuffer (static geometry, 768 MiB)")) {
+                          "vkCreateBuffer (static geometry, 1024 MiB)")) {
         return false;
     }
     std::memset(g.storage.mapped, 0, kZeroBytes);
@@ -1881,10 +1975,13 @@ bool CreateGeometryObjects() {
     frame_pool.maxSets = static_cast<u32>(kMaxDrawsPerFrame);
     frame_pool.poolSizeCount = 3;
     frame_pool.pPoolSizes = frame_sizes;
-    result = vk.vkCreateDescriptorPool(g.device, &frame_pool, nullptr, &g.frame_pool);
-    if (result != VK_SUCCESS) {
-        return Fail("vkCreateDescriptorPool (frame)", result);
+    for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+        result = vk.vkCreateDescriptorPool(g.device, &frame_pool, nullptr, &g.frame_pools[i]);
+        if (result != VK_SUCCESS) {
+            return Fail("vkCreateDescriptorPool (frame)", result);
+        }
     }
+    g.frame_pool = g.frame_pools[0];
     if (!CreateFallbackViews()) {
         return false;
     }
@@ -1978,7 +2075,7 @@ bool StageFrameUpload(VkImage image, VkImageLayout old_layout, const TextureData
     }
     u64 base = 0;
     VkBuffer source = VK_NULL_HANDLE;
-    if (offset + data.bytes > kFrameStagingHalf) {
+    if (offset + data.bytes > kFrameStagingSlice) {
         // Fase 61: o staging do frame encheu (entrada de area: centenas de texturas juntas). Antes a thread de render
         // caia no envio imediato, que espera a GPU ficar ociosa (~6 ms por textura); agora vai por um buffer proprio,
         // como as threads de textura ja faziam (UploadThroughTempStaging).
@@ -1992,7 +2089,7 @@ bool StageFrameUpload(VkImage image, VkImageLayout old_layout, const TextureData
         ++g_temp_staging_count;
         source = temp.buffer;
     } else {
-        base = g.frame_half * kFrameStagingHalf + offset;
+        base = g.frame_half * kFrameStagingSlice + offset;
         std::memcpy(g.frame_staging.mapped + base, data.data, data.bytes);
         g.frame_head = offset + data.bytes;
     }
@@ -2043,7 +2140,7 @@ void RecordFrameUploads(VkCommandBuffer command) {
             temp.recorded_serial = g.frame_serial + 1;
         }
     }
-    g.frame_half ^= 1; // o proximo frame escreve na outra metade (a deste so volta depois da fence dele)
+    g.frame_half = (g.frame_half + 1) % kFrameStagingSlices; // fatias alternadas: a deste frame so volta depois da fence dele
     g.frame_head = 0;
 }
 
@@ -2435,6 +2532,8 @@ bool RegisterTexture(u64 key, const TextureData& data, State::Texture& texture) 
     }
     texture.last_used = g.frame_serial + 1; // Fase 59: recem-chegada nao e descartada
     g.textures[key] = texture;
+    if (key == 0) g.white_view = texture.view;
+    ++g.tex_cache_gen;
     g.texture_bytes += data.bytes;
     return true;
 }
@@ -2826,7 +2925,11 @@ void TransitionTarget(State::RenderTarget* target, VkImageLayout to) {
 // propria de cada alvo (8 a 16 MiB, zerada pelo driver) levava ~1 ms cada e ate 16 ms para dois alvos grandes
 // no mesmo frame. Os alvos so sao liberados no fim do jogo (os blocos inteiros saem juntos). *memory fica
 // nulo quando veio do pool; maior que meio bloco, alocacao propria como antes.
-bool BindTargetMemory(VkImage image, VkDeviceMemory* memory) {
+bool BindTargetMemory(VkImage image, VkDeviceMemory* memory, u32* pool_chunk = nullptr, u64* pool_offset = nullptr,
+                      u64* pool_size = nullptr) {
+    if (pool_chunk) *pool_chunk = ~0u;
+    if (pool_offset) *pool_offset = 0;
+    if (pool_size) *pool_size = 0;
     VkMemoryRequirements requirements;
     vk.vkGetImageMemoryRequirements(g.device, image, &requirements);
     const u32 type = FindMemoryType(requirements);
@@ -2839,6 +2942,9 @@ bool BindTargetMemory(VkImage image, VkDeviceMemory* memory) {
     if (PoolAllocate(requirements, type, &chunk, &offset, &pooled)) {
         *memory = VK_NULL_HANDLE;
         if (vk.vkBindImageMemory(g.device, image, pooled, offset) == VK_SUCCESS) {
+            if (pool_chunk) *pool_chunk = chunk;
+            if (pool_offset) *pool_offset = offset;
+            if (pool_size) *pool_size = requirements.size;
             return true;
         }
         PoolFree(chunk, offset, requirements.size);
@@ -2926,9 +3032,64 @@ float g_target_scale_x = 1.0f, g_target_scale_y = 1.0f;
 // 1.9.1: tela que nao e 16:9 com SetFillScreen: os alvos tomam a proporcao da tela e a camera do jogo e corrigida na
 // copia do buffer de camera (hle_gnm): Hor+ (mais campo dos lados) em ultrawide, Vert- (mais campo em cima e embaixo)
 // em 16:10 / 4:3. Sem o cameras.tsv nao da para achar a camera: fica o 16:9 com barras.
-float g_camera_scale_x = 1.0f, g_camera_scale_y = 1.0f;
+std::atomic<float> g_camera_scale_x{1.0f}, g_camera_scale_y{1.0f};
 bool g_fill_screen = false;
+std::mutex g_render_cfg_mutex;
+u32 g_render_out_w = 1920, g_render_out_h = 1080, g_render_scale_pct = 100;
 std::atomic<bool> g_game_menu_paused{false};
+
+void ComputeRenderScale(u32 width, u32 height, u32 scale_pct, bool fill_screen, float* out_tx, float* out_ty,
+                        float* out_cx, float* out_cy, u32* out_rw, u32* out_rh) {
+    u32 w = static_cast<u32>(static_cast<u64>(width) * scale_pct / 100);
+    u32 h = static_cast<u32>(static_cast<u64>(height) * scale_pct / 100);
+    float cx = 1.0f, cy = 1.0f;
+    const u64 wide = static_cast<u64>(w) * 9, tall = static_cast<u64>(h) * 16;
+    if (fill_screen && wide != tall) {
+        const float r = static_cast<float>(wide) / static_cast<float>(tall);
+        if (r > 1.0f) {
+            cx = 1.0f / r;
+        } else {
+            cy = r;
+        }
+    } else if (wide > tall) {
+        w = (h * 16 + 4) / 9;
+    } else {
+        h = (w * 9 + 8) / 16;
+    }
+    const float tx = std::clamp(static_cast<float>(w) / 1920.0f, 0.25f, 4.0f);
+    const float ty = std::clamp(static_cast<float>(h) / 1080.0f, 0.25f, 4.0f);
+    *out_tx = tx;
+    *out_ty = ty;
+    *out_cx = cx;
+    *out_cy = cy;
+    *out_rw = static_cast<u32>(std::lround(1920.0f * tx));
+    *out_rh = static_cast<u32>(std::lround(1080.0f * ty));
+}
+
+void DestroyRenderTarget(State::RenderTarget& target) {
+    if (target.sample_view) vk.vkDestroyImageView(g.device, target.sample_view, nullptr);
+    if (target.opaque_sample_view) vk.vkDestroyImageView(g.device, target.opaque_sample_view, nullptr);
+    if (target.array_view) vk.vkDestroyImageView(g.device, target.array_view, nullptr);
+    if (target.copy_view) vk.vkDestroyImageView(g.device, target.copy_view, nullptr);
+    if (target.copy_image) vk.vkDestroyImage(g.device, target.copy_image, nullptr);
+    if (target.copy_memory) {
+        vk.vkFreeMemory(g.device, target.copy_memory, nullptr);
+    } else if (target.copy_pool_chunk != ~0u) {
+        PoolFree(target.copy_pool_chunk, target.copy_pool_offset, target.copy_pool_size);
+    }
+    if (target.present_set && g.descriptor_pool) {
+        vk.vkFreeDescriptorSets(g.device, g.descriptor_pool, 1, &target.present_set);
+    }
+    if (target.raw_view) vk.vkDestroyImageView(g.device, target.raw_view, nullptr);
+    if (target.view) vk.vkDestroyImageView(g.device, target.view, nullptr);
+    if (target.image) vk.vkDestroyImage(g.device, target.image, nullptr);
+    if (target.memory) {
+        vk.vkFreeMemory(g.device, target.memory, nullptr);
+    } else if (target.pool_chunk != ~0u) {
+        PoolFree(target.pool_chunk, target.pool_offset, target.pool_size);
+    }
+    target = State::RenderTarget{};
+}
 
 bool ScreenFamilyTarget(u32 width, u32 height) {
     // 1080 / 540 / 270 / 135 de altura (a cadeia de brilho segue ate 16, mas esses ficam como estao), paisagem.
@@ -2950,10 +3111,21 @@ State::RenderTarget* GetTarget(const GameDraw::Target& wanted, bool depth) {
                         ScreenFamilyTarget(wanted.width, wanted.height);
     const u64 key = wanted.address ^ (static_cast<u64>(wanted.width) << 44) ^ (static_cast<u64>(wanted.height) << 30) ^
                     (static_cast<u64>(format) << 52) ^ (depth ? 1ull << 63 : 0) ^ (scaled ? 1ull << 62 : 0);
-    if (const auto found = g.targets.find(key); found != g.targets.end()) {
-        if (State::RenderTarget*& latest = g.target_by_address[wanted.address]; latest != &found->second) {
-            latest = &found->second;
+    auto& tcache = g.target_cache[(key ^ (key >> 17) ^ (key >> 34)) & 127];
+    if (tcache.gen == g.target_cache_gen && tcache.key == key) {
+        if (*tcache.latest_ptr != tcache.target) {
+            *tcache.latest_ptr = tcache.target;
+            g.target_addr_cache[(wanted.address >> 8) & 127] = {g.target_cache_gen, wanted.address, tcache.target};
         }
+        return tcache.target;
+    }
+    if (const auto found = g.targets.find(key); found != g.targets.end()) {
+        State::RenderTarget*& latest = g.target_by_address[wanted.address];
+        if (latest != &found->second) {
+            latest = &found->second;
+            g.target_addr_cache[(wanted.address >> 8) & 127] = {g.target_cache_gen, wanted.address, &found->second};
+        }
+        tcache = {g.target_cache_gen, key, &found->second, &latest};
         return &found->second;
     }
     if (g.targets.size() >= kMaxTargets) {
@@ -2997,7 +3169,7 @@ State::RenderTarget* GetTarget(const GameDraw::Target& wanted, bool depth) {
     if (vk.vkCreateImage(g.device, &image, nullptr, &target.image) != VK_SUCCESS) {
         return nullptr;
     }
-    if (!BindTargetMemory(target.image, &target.memory)) {
+    if (!BindTargetMemory(target.image, &target.memory, &target.pool_chunk, &target.pool_offset, &target.pool_size)) {
         vk.vkDestroyImage(g.device, target.image, nullptr);
         return nullptr;
     }
@@ -3033,14 +3205,12 @@ State::RenderTarget* GetTarget(const GameDraw::Target& wanted, bool depth) {
         }
     }
     if (!ok) {
-        if (target.raw_view) vk.vkDestroyImageView(g.device, target.raw_view, nullptr);
-        if (target.view) vk.vkDestroyImageView(g.device, target.view, nullptr);
-        vk.vkDestroyImage(g.device, target.image, nullptr);
-        if (target.memory) vk.vkFreeMemory(g.device, target.memory, nullptr); // (nulo: veio do pool, fica para outro alvo)
+        DestroyRenderTarget(target);
         return nullptr;
     }
     State::RenderTarget* stored = &(g.targets[key] = target);
     g.target_by_address[wanted.address] = stored;
+    g.target_addr_cache[(wanted.address >> 8) & 31] = {g.target_cache_gen, wanted.address, stored};
     return stored;
 }
 
@@ -3083,17 +3253,25 @@ bool EnsureTargetCopy(State::RenderTarget* target) {
     view.viewType = VK_IMAGE_VIEW_TYPE_2D;
     view.format = target->format;
     view.subresourceRange = {static_cast<VkImageAspectFlags>(target->depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0, 1};
-    bool ok = BindTargetMemory(target->copy_image, &target->copy_memory);
+    bool ok = BindTargetMemory(target->copy_image, &target->copy_memory, &target->copy_pool_chunk, &target->copy_pool_offset,
+                               &target->copy_pool_size);
     if (ok) {
         view.image = target->copy_image;
         ok = vk.vkCreateImageView(g.device, &view, nullptr, &target->copy_view) == VK_SUCCESS;
     }
     if (!ok) {
-        if (target->copy_memory) vk.vkFreeMemory(g.device, target->copy_memory, nullptr);
+        if (target->copy_memory) {
+            vk.vkFreeMemory(g.device, target->copy_memory, nullptr);
+        } else if (target->copy_pool_chunk != ~0u) {
+            PoolFree(target->copy_pool_chunk, target->copy_pool_offset, target->copy_pool_size);
+        }
         vk.vkDestroyImage(g.device, target->copy_image, nullptr);
         target->copy_image = VK_NULL_HANDLE;
         target->copy_memory = VK_NULL_HANDLE;
         target->copy_view = VK_NULL_HANDLE;
+        target->copy_pool_chunk = ~0u;
+        target->copy_pool_offset = 0;
+        target->copy_pool_size = 0;
         return false;
     }
     target->copy_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -3711,13 +3889,17 @@ void FlushLevelNotes() {
     }).detach();
 }
 
-u64 HashPipelineKey(const std::vector<u32>& key) {
-    u64 key_hash = 0xcbf29ce484222325ull ^ key.size();
-    for (const u32 word : key) {
-        key_hash = (key_hash ^ word) * 0x100000001b3ull;
+u64 HashPipelineKey(const u32* data, size_t count) {
+    u64 key_hash = 0xcbf29ce484222325ull ^ count;
+    for (size_t i = 0; i < count; ++i) {
+        key_hash = (key_hash ^ data[i]) * 0x100000001b3ull;
         key_hash ^= key_hash >> 29;
     }
     return key_hash;
+}
+
+u64 HashPipelineKey(const std::vector<u32>& key) {
+    return HashPipelineKey(key.data(), key.size());
 }
 std::mutex g_pipeline_mutex;
 std::condition_variable g_pipeline_cv;
@@ -3918,6 +4100,7 @@ void ProcessPipelineJob(PipelineJob job) {
                     g_retired_pipelines.push_back({slot, g.frame_serial});
                 }
                 slot = pipeline;
+                ++g.pipe_cache_gen;
                 ++g_upgraded;
             }
             return;
@@ -3942,6 +4125,7 @@ void ProcessPipelineJob(PipelineJob job) {
         {
             const TimedLock lock(g.mutex);
             g.game_pipelines[job.hash] = pipeline; // falha tambem fica guardada: nao tenta de novo a cada draw
+            ++g.pipe_cache_gen;
             if (!pipeline) {
                 // Fase 55: antes a falha ficava para sempre (o material sumia ate fechar o jogo; cabecas
                 // "transparentes" quando so a pele falhava). Agora vai para o log e e tentada de novo.
@@ -3989,13 +4173,77 @@ std::atomic<bool> g_draw_jobs{std::getenv("LD_PIPE_DRAW_JOBS") != nullptr};
 VkPipeline GetGamePipeline(const GameDraw& draw, const State::GamePair& pair, State::RenderTarget* const* colors,
                            const State::RenderTarget* depth, u64* key_out = nullptr, bool* pending_out = nullptr) {
     const u32 depth_state = depth ? (draw.depth_control & 0x76) : 0; // z_enable, z_write, funcao
-    // Chamado uma vez por draw (milhares por frame): a chave e montada num vetor reaproveitado e
-    // reduzida a um hash de 64 bits, sem alocacao nem comparacao de vetores.
-    static thread_local std::vector<u32> key;
-    key.assign({static_cast<u32>(draw.pair), static_cast<u32>(draw.pair >> 32), static_cast<u32>(draw.primitive), draw.color_mask,
-                depth_state, draw.cull & 7, draw.depth_clamp, depth != nullptr, draw.color_count, draw.binding_count,
-                draw.attribute_count, depth != nullptr ? draw.depth_control & 0x00700781u : 0u,
-                depth != nullptr && (draw.depth_control & 1) ? draw.stencil_control : 0u});
+    // Compute exact FNV-1a pipeline key hash inline in a single pass (zero stack-buffer traffic on hot hits).
+    const size_t key_len = 13u + draw.color_count * 2u + draw.binding_count + draw.attribute_count * 4u;
+    u64 key_hash = 0xcbf29ce484222325ull ^ key_len;
+    auto mix = [&](u32 v) {
+        key_hash = (key_hash ^ v) * 0x100000001b3ull;
+        key_hash ^= key_hash >> 29;
+    };
+    mix(static_cast<u32>(draw.pair));
+    mix(static_cast<u32>(draw.pair >> 32));
+    mix(static_cast<u32>(draw.primitive));
+    mix(draw.color_mask);
+    mix(depth_state);
+    mix(draw.cull & 7);
+    mix(draw.depth_clamp);
+    mix(depth != nullptr);
+    mix(draw.color_count);
+    mix(draw.binding_count);
+    mix(draw.attribute_count);
+    mix(depth != nullptr ? draw.depth_control & 0x00700781u : 0u);
+    mix(depth != nullptr && (draw.depth_control & 1) ? draw.stencil_control : 0u);
+    for (u32 i = 0; i < draw.color_count; ++i) {
+        mix(static_cast<u32>(colors[i]->format));
+        mix((draw.blend[i] >> 30) & 1 ? draw.blend[i] & 0x7FFF1FFF : 0);
+    }
+    for (u32 i = 0; i < draw.binding_count; ++i) {
+        mix(draw.bindings[i].stride | (draw.bindings[i].per_instance ? 0x80000000u : 0));
+    }
+    for (u32 i = 0; i < draw.attribute_count; ++i) {
+        mix(draw.attributes[i].location);
+        mix(static_cast<u32>(draw.attributes[i].format));
+        mix(draw.attributes[i].offset);
+        mix(draw.attributes[i].binding);
+    }
+    if (key_out) {
+        *key_out = key_hash;
+    }
+    if (g.frame_serial < g_level_note_until.load(std::memory_order_relaxed)) {
+        NotePipelineLevel(key_hash); // Fase 72
+    }
+    auto& pcache = g.pipe_cache[(key_hash ^ (key_hash >> 19)) & 1023];
+    if (pcache.gen == g.pipe_cache_gen && pcache.key == key_hash) {
+        return pcache.pipeline;
+    }
+    if (const auto found = g.game_pipelines.find(key_hash); found != g.game_pipelines.end()) {
+        if (found->second) {
+            pcache = {g.pipe_cache_gen, key_hash, found->second};
+            return found->second;
+        }
+        if (!g_pipeline_failed_at.count(key_hash) || g.frame_serial - g_pipeline_failed_at[key_hash] < 300) {
+            return found->second;
+        }
+        g.game_pipelines.erase(found); // Fase 55: falhou ha mais de ~5 s: tenta de novo
+        ++g.pipe_cache_gen;
+        g_pipeline_failed_at.erase(key_hash);
+        ++g_pipeline_retries;
+    }
+    std::vector<u32> key;
+    key.reserve(key_len);
+    key.push_back(static_cast<u32>(draw.pair));
+    key.push_back(static_cast<u32>(draw.pair >> 32));
+    key.push_back(static_cast<u32>(draw.primitive));
+    key.push_back(draw.color_mask);
+    key.push_back(depth_state);
+    key.push_back(draw.cull & 7);
+    key.push_back(draw.depth_clamp);
+    key.push_back(depth != nullptr);
+    key.push_back(draw.color_count);
+    key.push_back(draw.binding_count);
+    key.push_back(draw.attribute_count);
+    key.push_back(depth != nullptr ? draw.depth_control & 0x00700781u : 0u);
+    key.push_back(depth != nullptr && (draw.depth_control & 1) ? draw.stencil_control : 0u);
     for (u32 i = 0; i < draw.color_count; ++i) {
         key.push_back(static_cast<u32>(colors[i]->format));
         key.push_back((draw.blend[i] >> 30) & 1 ? draw.blend[i] & 0x7FFF1FFF : 0);
@@ -4004,23 +4252,10 @@ VkPipeline GetGamePipeline(const GameDraw& draw, const State::GamePair& pair, St
         key.push_back(draw.bindings[i].stride | (draw.bindings[i].per_instance ? 0x80000000u : 0));
     }
     for (u32 i = 0; i < draw.attribute_count; ++i) {
-        key.insert(key.end(), {draw.attributes[i].location, static_cast<u32>(draw.attributes[i].format), draw.attributes[i].offset,
-                               draw.attributes[i].binding});
-    }
-    const u64 key_hash = HashPipelineKey(key);
-    if (key_out) {
-        *key_out = key_hash;
-    }
-    if (g.frame_serial < g_level_note_until.load(std::memory_order_relaxed)) {
-        NotePipelineLevel(key_hash); // Fase 72
-    }
-    if (const auto found = g.game_pipelines.find(key_hash); found != g.game_pipelines.end()) {
-        if (found->second || !g_pipeline_failed_at.count(key_hash) || g.frame_serial - g_pipeline_failed_at[key_hash] < 300) {
-            return found->second;
-        }
-        g.game_pipelines.erase(found); // Fase 55: falhou ha mais de ~5 s: tenta de novo
-        g_pipeline_failed_at.erase(key_hash);
-        ++g_pipeline_retries;
+        key.push_back(draw.attributes[i].location);
+        key.push_back(static_cast<u32>(draw.attributes[i].format));
+        key.push_back(draw.attributes[i].offset);
+        key.push_back(draw.attributes[i].binding);
     }
     VkFormat formats[8]{};
     for (u32 i = 0; i < draw.color_count; ++i) {
@@ -4033,6 +4268,7 @@ VkPipeline GetGamePipeline(const GameDraw& draw, const State::GamePair& pair, St
                                                                            pair.vs_lib, pair.fs_lib)
                                                        : VK_NULL_HANDLE;
         g.game_pipelines[key_hash] = pipeline;
+        ++g.pipe_cache_gen;
         return pipeline;
     }
     // Fase 45: o pedido vai para as threads de pipeline (na frente da fila) e o draw fica no frame
@@ -4151,17 +4387,29 @@ void WaitFramePipelines(double minimum_budget_ms = 0.0) {
 // View de uma textura enviada para o tipo que o shader declara. Com g.mutex. false = textura ainda
 // nao existe; `*view` fica com o fallback quando o tipo nao bate.
 bool ResolveTextureView(u64 key, u32 view_type, VkImageView* view) {
+    if (!key) {
+        return false;
+    }
+    auto& tc = g.tex_cache[(key ^ (key >> 16) ^ (key >> 33) ^ (static_cast<u64>(view_type) * 131ull)) & 2047];
+    if (tc.gen == g.tex_cache_gen && tc.key == key && tc.view_type == view_type) {
+        tc.tex->last_used = g.frame_serial + 1;
+        if (tc.view) {
+            *view = tc.view;
+        }
+        return true;
+    }
     const auto texture = g.textures.find(key);
-    if (!key || texture == g.textures.end()) {
+    if (texture == g.textures.end()) {
         return false;
     }
     texture->second.last_used = g.frame_serial + 1; // Fase 59: o frame em montagem (ainda nao contado)
+    VkImageView resolved = VK_NULL_HANDLE;
     if (texture->second.view_type == view_type) {
-        *view = texture->second.view;
+        resolved = texture->second.view;
     } else if ((texture->second.view_type == 1 || texture->second.view_type == 0) && view_type == 2 && texture->second.array_view) {
-        *view = texture->second.array_view; // cubo ou 2D num binding declarado como array 2D
+        resolved = texture->second.array_view; // cubo ou 2D num binding declarado como array 2D
     } else if (texture->second.view_type == 1 && view_type == 0) {
-        *view = texture->second.face_view; // cubo num binding declarado como 2D: a face 0
+        resolved = texture->second.face_view; // cubo num binding declarado como 2D: a face 0
     } else {
         static std::atomic<u32> logged{0};
         if (logged.fetch_add(1) < 20) {
@@ -4169,6 +4417,10 @@ bool ResolveTextureView(u64 key, u32 view_type, VkImageView* view) {
                         texture->second.view_type, view_type);
         }
     }
+    if (resolved) {
+        *view = resolved;
+    }
+    tc = {g.tex_cache_gen, key, view_type, resolved, &texture->second};
     return true;
 }
 
@@ -4192,7 +4444,12 @@ VkSampler GetGameSampler(u32 wrap_u, u32 wrap_v, bool point, u32 compare, u32 bo
     const u64 key = (wrap_u & 3) | ((wrap_v & 3) << 2) | (point ? 16u : 0u) | ((compare & 7) << 5) | ((border & 3) << 8) |
                     (static_cast<u64>(lod & 0xFFFFFF) << 12) | (static_cast<u64>(mip_filter) << 36) | (static_cast<u64>(filter & 0x3FFF) << 38) |
                     (static_cast<u64>(anisotropy & 31) << 52);
+    auto& scache = g.sampler_cache[(key ^ (key >> 17) ^ (key >> 34)) & 511];
+    if (scache.gen == g.sampler_cache_gen && scache.key == key) {
+        return scache.sampler;
+    }
     if (const auto found = g.game_samplers.find(key); found != g.game_samplers.end()) {
+        scache = {g.sampler_cache_gen, key, found->second};
         return found->second;
     }
     // Fase 21.5: os modos "borda" do GNM viram CLAMP_TO_BORDER com a cor que o S# pede. Antes
@@ -4249,7 +4506,7 @@ constexpr u64 RingMaxAllocation(u64 size) {
     return size / 16;
 }
 constexpr u64 RingFrameBudget(u64 size, u64 reserved) {
-    return (size - reserved) / 2 - RingMaxAllocation(size);
+    return (size - reserved) / (kMaxFramesInFlight + 2) - RingMaxAllocation(size);
 }
 
 u64 RingAllocate(State::HostBuffer& ring, u64 bytes, u64 alignment, u64 reserved) {
@@ -4265,10 +4522,12 @@ void DestroyAll() {
     if (g.device) {
         vk.vkDeviceWaitIdle(g.device);
         DestroyPipelines();
-        if (g.timestamps) { // Fase 75
-            vk.vkDestroyQueryPool(g.device, g.timestamps, nullptr);
-            g.timestamps = VK_NULL_HANDLE;
-            g.timestamps_written = false;
+        for (u32 i = 0; i < kMaxFramesInFlight; ++i) { // Fase 75
+            if (g.timestamps[i]) {
+                vk.vkDestroyQueryPool(g.device, g.timestamps[i], nullptr);
+                g.timestamps[i] = VK_NULL_HANDLE;
+            }
+            g.timestamps_written[i] = false;
         }
         if (g_vk_cache) { // Fase 70
             vk.vkDestroyPipelineCache(g.device, g_vk_cache, nullptr);
@@ -4282,6 +4541,8 @@ void DestroyAll() {
             vk.vkFreeMemory(g.device, texture.memory, nullptr);
         }
         g.textures.clear();
+        g.white_view = VK_NULL_HANDLE;
+        ++g.tex_cache_gen;
         g.texture_bytes = 0;
         {
             const TimedLock pool_lock(g_texture_pool.mutex); // Fase 59
@@ -4296,6 +4557,8 @@ void DestroyAll() {
             if (pair.fs_lib) vk.vkDestroyPipeline(g.device, pair.fs_lib, nullptr);
         }
         g.game_pairs.clear();
+        ++g.pair_cache_gen;
+        g.pair_cache_ptr = nullptr;
         {
             std::lock_guard shared_lock(g_shared_mutex); // Fase 43: modulos e layouts sao do cache
             for (auto& [hash, module] : g_module_cache) {
@@ -4318,7 +4581,15 @@ void DestroyAll() {
             libs->clear();
         }
         g.game_pipelines.clear();
+        ++g.pipe_cache_gen;
         g.queue_game.clear();
+        g.draw_queue_game.clear();
+        g.queue_draws.clear();
+        g.draw_queue_draws.clear();
+        g.draw_depth_dumps.clear();
+        g.draw_queue_committed = false;
+        g.frame_vertex_bytes = g.frame_index_bytes = g.frame_storage_bytes = 0;
+        g.draw_frame_vertex_bytes = g.draw_frame_index_bytes = g.draw_frame_storage_bytes = 0;
         for (auto& [key, target] : g.targets) {
             if (target.sample_view) vk.vkDestroyImageView(g.device, target.sample_view, nullptr);
             if (target.opaque_sample_view) vk.vkDestroyImageView(g.device, target.opaque_sample_view, nullptr);
@@ -4333,6 +4604,7 @@ void DestroyAll() {
         }
         g.targets.clear();
         g.target_by_address.clear();
+        ++g.target_cache_gen;
         g.last_screen = nullptr;
         for (VkImageView& view : g.fallback_views) {
             if (view) vk.vkDestroyImageView(g.device, view, nullptr);
@@ -4348,7 +4620,11 @@ void DestroyAll() {
             vk.vkDestroySampler(g.device, sampler, nullptr);
         }
         g.game_samplers.clear();
-        if (g.frame_pool) vk.vkDestroyDescriptorPool(g.device, g.frame_pool, nullptr);
+        ++g.sampler_cache_gen;
+        for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+            if (g.frame_pools[i]) vk.vkDestroyDescriptorPool(g.device, g.frame_pools[i], nullptr);
+            g.frame_pools[i] = VK_NULL_HANDLE;
+        }
         g.frame_pool = VK_NULL_HANDLE;
         if (g.sampler) vk.vkDestroySampler(g.device, g.sampler, nullptr);
         if (g.descriptor_pool) vk.vkDestroyDescriptorPool(g.device, g.descriptor_pool, nullptr); // libera os sets
@@ -4368,15 +4644,19 @@ void DestroyAll() {
         g.pipeline_layout = VK_NULL_HANDLE;
         g.vertex_shader = g.fragment_shader = VK_NULL_HANDLE;
         DestroySwapchainObjects();
-        if (g.depth_samples) vk.vkDestroyQueryPool(g.device, g.depth_samples, nullptr);
-        g.depth_samples = VK_NULL_HANDLE;
+        for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+            if (g.depth_samples[i]) vk.vkDestroyQueryPool(g.device, g.depth_samples[i], nullptr);
+            g.depth_samples[i] = VK_NULL_HANDLE;
+            g.submitted_depth_dumps[i].clear();
+            g.submitted_depth_queries[i] = 0;
+        }
         g.queued_depth_dumps.clear();
-        g.submitted_depth_dumps.clear();
-        g.submitted_depth_queries = 0;
         g.depth_sample_counter = 0;
         g.native_boot_raster = true;
-        if (g.in_flight) vk.vkDestroyFence(g.device, g.in_flight, nullptr);
-        if (g.image_available) vk.vkDestroySemaphore(g.device, g.image_available, nullptr);
+        for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+            if (g.in_flight[i]) vk.vkDestroyFence(g.device, g.in_flight[i], nullptr);
+            if (g.image_available[i]) vk.vkDestroySemaphore(g.device, g.image_available[i], nullptr);
+        }
         if (g.acquire_fence) vk.vkDestroyFence(g.device, g.acquire_fence, nullptr);
         for (VkSemaphore old : g.abandoned_semaphores) vk.vkDestroySemaphore(g.device, old, nullptr);
         for (VkFence old : g.abandoned_fences) vk.vkDestroyFence(g.device, old, nullptr);
@@ -4402,8 +4682,17 @@ void DestroyAll() {
         g.messenger = VK_NULL_HANDLE;
     }
     if (g.instance) vk.vkDestroyInstance(g.instance, nullptr);
-    g.in_flight = VK_NULL_HANDLE;
-    g.image_available = VK_NULL_HANDLE;
+    for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+        g.in_flight[i] = VK_NULL_HANDLE;
+        g.image_available[i] = VK_NULL_HANDLE;
+        g.commands[i] = VK_NULL_HANDLE;
+        g.slot_serial[i] = 0;
+        for (u32 j = 0; j < 8; ++j) {
+            g.readback_slots[i][j] = State::Readback{};
+        }
+    }
+    g.completed_serial = 0;
+    g.frame_slot = 0;
     g.acquire_fence = VK_NULL_HANDLE;
     g.pool = VK_NULL_HANDLE;
     g.command = VK_NULL_HANDLE;
@@ -4501,7 +4790,7 @@ void NoteGpuTimeout() {
         return;
     }
     g.hang_reported = true;
-    const VkResult status = vk.vkGetFenceStatus(g.device, g.in_flight);
+    const VkResult status = vk.vkGetFenceStatus(g.device, g.in_flight[g.frame_slot]);
     std::printf("[GPU HANG] frame %u did not finish within %.1f s (%s); %zu game draws recorded in it\n", g.frame_serial,
                 g.hang_timeouts * 0.25, status == VK_ERROR_DEVICE_LOST ? "device LOST" : "GPU is still inside it",
                 g.frame_draws.size());
@@ -4654,6 +4943,7 @@ void EvictForgottenTextures() {
         g.texture_bytes -= std::min(g.texture_bytes, texture.bytes);
         DestroyTextureObjects(texture);
         g.textures.erase(it);
+        ++g.tex_cache_gen;
         ++g_textures_evicted;
     }
 }
@@ -4674,7 +4964,7 @@ struct FsrState {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline easu = VK_NULL_HANDLE, rcas = VK_NULL_HANDLE, rcas_rt = VK_NULL_HANDLE;
     VkFormat rcas_format = VK_FORMAT_UNDEFINED;
-    VkDescriptorSet easu_set = VK_NULL_HANDLE, rcas_set = VK_NULL_HANDLE;
+    VkDescriptorSet easu_set[kMaxFramesInFlight]{}, rcas_set[kMaxFramesInFlight]{};
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
@@ -4755,17 +5045,20 @@ bool EnsureFsr() {
         layout.pSetLayouts = &g.set_layout;
         layout.pushConstantRangeCount = 1;
         layout.pPushConstantRanges = &range;
-        VkDescriptorSet sets[2]{};
-        const VkDescriptorSetLayout set_layouts[2] = {g.set_layout, g.set_layout};
+        VkDescriptorSet sets[2 * kMaxFramesInFlight]{};
+        VkDescriptorSetLayout set_layouts[2 * kMaxFramesInFlight]{};
+        for (u32 i = 0; i < 2 * kMaxFramesInFlight; ++i) set_layouts[i] = g.set_layout;
         VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         allocate.descriptorPool = g.descriptor_pool;
-        allocate.descriptorSetCount = 2;
+        allocate.descriptorSetCount = 2 * kMaxFramesInFlight;
         allocate.pSetLayouts = set_layouts;
         g_fsr.ok = g_fsr.vert && g_fsr.easu_fs && g_fsr.rcas_fs &&
                    vk.vkCreatePipelineLayout(g.device, &layout, nullptr, &g_fsr.layout) == VK_SUCCESS &&
                    vk.vkAllocateDescriptorSets(g.device, &allocate, sets) == VK_SUCCESS;
-        g_fsr.easu_set = sets[0];
-        g_fsr.rcas_set = sets[1];
+        for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+            g_fsr.easu_set[i] = sets[i];
+            g_fsr.rcas_set[i] = sets[kMaxFramesInFlight + i];
+        }
         if (g_fsr.ok) {
             g_fsr.easu = FsrPipeline(g_fsr.easu_fs, VK_FORMAT_R8G8B8A8_UNORM);
             g_fsr.rcas_rt = FsrPipeline(g_fsr.rcas_fs, VK_FORMAT_R8G8B8A8_UNORM);
@@ -4788,6 +5081,9 @@ bool EnsureFsr() {
 bool EnsureFsrImage(u32 width, u32 height) {
     if (g_fsr.image && g_fsr.width == width && g_fsr.height == height) {
         return true;
+    }
+    if (g_fsr.image && g.frames_in_flight > 1) {
+        QueueWaitIdle();
     }
     if (g_fsr.view) vk.vkDestroyImageView(g.device, g_fsr.view, nullptr);
     if (g_fsr.image) vk.vkDestroyImage(g.device, g_fsr.image, nullptr);
@@ -4831,12 +5127,15 @@ bool EnsureFsrImage(u32 width, u32 height) {
     g_fsr.width = width;
     g_fsr.height = height;
     VkDescriptorImageInfo info{g.sampler, g_fsr.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = g_fsr.rcas_set;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    write.pImageInfo = &info;
-    vk.vkUpdateDescriptorSets(g.device, 1, &write, 0, nullptr);
+    VkWriteDescriptorSet writes[kMaxFramesInFlight]{};
+    for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[i].dstSet = g_fsr.rcas_set[i];
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[i].pImageInfo = &info;
+    }
+    vk.vkUpdateDescriptorSets(g.device, kMaxFramesInFlight, writes, 0, nullptr);
     return true;
 }
 
@@ -4848,9 +5147,10 @@ bool FsrEasuPass(VkImageView source, u32 in_w, u32 in_h, u32 out_w, u32 out_h) {
         !EnsureFsrImage(out_w, out_h)) {
         return false;
     }
+    const u32 slot = g.frame_slot;
     VkDescriptorImageInfo info{g.sampler, source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = g_fsr.easu_set;
+    write.dstSet = g_fsr.easu_set[slot];
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     write.pImageInfo = &info;
@@ -4883,7 +5183,7 @@ bool FsrEasuPass(VkImageView source, u32 in_w, u32 in_h, u32 out_w, u32 out_h) {
         push.con[i / 4][i % 4] = (i >= 14) ? 0u : FloatBits(c[i]);
     }
     vk.vkCmdPushConstants(g.command, g_fsr.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
-    vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.layout, 0, 1, &g_fsr.easu_set, 0, nullptr);
+    vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.layout, 0, 1, &g_fsr.easu_set[slot], 0, nullptr);
     vk.vkCmdDraw(g.command, 3, 1, 0, 0);
     vk.vkCmdEndRendering(g.command);
     Transition(g.command, g_fsr.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -4895,7 +5195,7 @@ bool FsrEasuPass(VkImageView source, u32 in_w, u32 in_h, u32 out_w, u32 out_h) {
 void PointRcas(VkImageView view) {
     VkDescriptorImageInfo info{g.sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = g_fsr.rcas_set;
+    write.dstSet = g_fsr.rcas_set[g.frame_slot];
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     write.pImageInfo = &info;
@@ -4914,7 +5214,7 @@ void FsrRcasDraw(float x, float y, float w, float h, VkPipeline target_pipeline 
     push.origin[0] = x;
     push.origin[1] = y;
     vk.vkCmdPushConstants(g.command, g_fsr.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
-    vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.layout, 0, 1, &g_fsr.rcas_set, 0, nullptr);
+    vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.layout, 0, 1, &g_fsr.rcas_set[g.frame_slot], 0, nullptr);
     vk.vkCmdDraw(g.command, 3, 1, 0, 0);
 }
 
@@ -4957,6 +5257,9 @@ void DestroyOwnImage(OwnImage& image) {
 bool EnsureOwnImage(OwnImage& image, u32 width, u32 height, VkFormat format, VkImageUsageFlags usage) {
     if (image.image && image.width == width && image.height == height && image.format == format) {
         return true;
+    }
+    if (image.image && g.frames_in_flight > 1) {
+        QueueWaitIdle();
     }
     DestroyOwnImage(image);
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -5124,6 +5427,9 @@ bool EnsureDepthSnapshot(const State::RenderTarget* target) {
     if (g_depth_snap.image && g_depth_snap.width == target->width && g_depth_snap.height == target->height &&
         g_depth_snap.format == target->format) {
         return true;
+    }
+    if (g_depth_snap.image && g.frames_in_flight > 1) {
+        QueueWaitIdle();
     }
     if (g_depth_snap.view) vk.vkDestroyImageView(g.device, g_depth_snap.view, nullptr);
     if (g_depth_snap.image) vk.vkDestroyImage(g.device, g_depth_snap.image, nullptr);
@@ -5377,6 +5683,9 @@ bool EnsureTaaImages(u32 width, u32 height) {
     if (g_taa.images[0] && g_taa.width == width && g_taa.height == height) {
         return true;
     }
+    if ((g_taa.images[0] || g_taa.images[1]) && g.frames_in_flight > 1) {
+        QueueWaitIdle();
+    }
     for (u32 i = 0; i < 2; ++i) {
         if (g_taa.views[i]) vk.vkDestroyImageView(g.device, g_taa.views[i], nullptr);
         if (g_taa.images[i]) vk.vkDestroyImage(g.device, g_taa.images[i], nullptr);
@@ -5477,10 +5786,11 @@ bool TaaPass(State::RenderTarget* shown, VkImageView* out_view, VkDescriptorSet*
         {g.sampler, g_taa.views[past], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {g_taa.nearest, depth ? g_frame_temporal.depth_view : g_taa.views[past], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {g_taa.nearest, g_taa.depth_copy[past].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    const u32 slot = g.frame_slot;
     VkWriteDescriptorSet writes[4]{};
     for (u32 i = 0; i < 4; ++i) {
         writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        writes[i].dstSet = g_taa.sets[out];
+        writes[i].dstSet = g_taa.sets[slot];
         writes[i].dstBinding = i;
         writes[i].descriptorCount = 1;
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -5510,7 +5820,7 @@ bool TaaPass(State::RenderTarget* shown, VkImageView* out_view, VkDescriptorSet*
     vk.vkCmdSetViewport(g.command, 0, 1, &viewport);
     vk.vkCmdSetScissor(g.command, 0, 1, &scissor);
     vk.vkCmdPushConstants(g.command, g_taa.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
-    vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, g_taa.layout, 0, 1, &g_taa.sets[out], 0, nullptr);
+    vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, g_taa.layout, 0, 1, &g_taa.sets[slot], 0, nullptr);
     vk.vkCmdDraw(g.command, 3, 1, 0, 0);
     vk.vkCmdEndRendering(g.command);
     Transition(g.command, g_taa.images[out], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -5548,7 +5858,7 @@ struct FfxState {
     bool depth_valid[2] = {};
     VkPipeline inputs = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    VkDescriptorSet inputs_set = VK_NULL_HANDLE, present_set = VK_NULL_HANDLE;
+    VkDescriptorSet inputs_set[kMaxFramesInFlight]{}, present_set[kMaxFramesInFlight]{};
     std::chrono::steady_clock::time_point last{};
     bool reset = true;
     u32 last_level = 0;
@@ -5727,15 +6037,19 @@ bool EnsureFfxPipelines() {
     static VkShaderModule fs = FsrModule(kTemporalInputsFrag, sizeof(kTemporalInputsFrag));
     const VkFormat formats[4] = {VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R8_UNORM};
     g_ffx.inputs = fs ? FsrPipeline(fs, formats[0], g_taa.vert, g_taa.layout, 4, formats) : VK_NULL_HANDLE;
-    VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5};
+    VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5 * kMaxFramesInFlight};
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pool.maxSets = 2;
+    pool.maxSets = 2 * kMaxFramesInFlight;
     pool.poolSizeCount = 1;
     pool.pPoolSizes = &pool_size;
-    const VkDescriptorSetLayout layouts[2] = {g_taa.set_layout, g.set_layout};
-    VkDescriptorSet sets[2]{};
+    VkDescriptorSetLayout layouts[2 * kMaxFramesInFlight]{};
+    for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+        layouts[i] = g_taa.set_layout;
+        layouts[kMaxFramesInFlight + i] = g.set_layout;
+    }
+    VkDescriptorSet sets[2 * kMaxFramesInFlight]{};
     VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    allocate.descriptorSetCount = 2;
+    allocate.descriptorSetCount = 2 * kMaxFramesInFlight;
     allocate.pSetLayouts = layouts;
     if (!g_ffx.inputs || vk.vkCreateDescriptorPool(g.device, &pool, nullptr, &g_ffx.pool) != VK_SUCCESS) {
         g_ffx.inputs = VK_NULL_HANDLE;
@@ -5746,8 +6060,10 @@ bool EnsureFfxPipelines() {
         g_ffx.inputs = VK_NULL_HANDLE;
         return false;
     }
-    g_ffx.inputs_set = sets[0];
-    g_ffx.present_set = sets[1];
+    for (u32 i = 0; i < kMaxFramesInFlight; ++i) {
+        g_ffx.inputs_set[i] = sets[i];
+        g_ffx.present_set[i] = sets[kMaxFramesInFlight + i];
+    }
     return true;
 }
 
@@ -5784,10 +6100,11 @@ bool PrepareTemporalInputs(State::RenderTarget* shown, bool reset_history, u32* 
                                       {g.sampler, color_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                       {g_taa.nearest, depth ? frame.depth_view : color_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                                       {g_taa.nearest, g_ffx.depth[past_depth].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    const u32 slot = g.frame_slot;
     VkWriteDescriptorSet writes[4]{};
     for (u32 i = 0; i < 4; ++i) {
         writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        writes[i].dstSet = g_ffx.inputs_set;
+        writes[i].dstSet = g_ffx.inputs_set[slot];
         writes[i].dstBinding = i;
         writes[i].descriptorCount = 1;
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -5834,7 +6151,7 @@ bool PrepareTemporalInputs(State::RenderTarget* shown, bool reset_history, u32* 
     vk.vkCmdSetViewport(g.command, 0, 1, &viewport);
     vk.vkCmdSetScissor(g.command, 0, 1, &scissor);
     vk.vkCmdPushConstants(g.command, g_taa.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
-    vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, g_taa.layout, 0, 1, &g_ffx.inputs_set, 0, nullptr);
+    vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, g_taa.layout, 0, 1, &g_ffx.inputs_set[slot], 0, nullptr);
     vk.vkCmdDraw(g.command, 3, 1, 0, 0);
     vk.vkCmdEndRendering(g.command);
     for (OwnImage* image : attachments) {
@@ -5892,10 +6209,11 @@ bool FfxPass(State::RenderTarget* shown, u32 out_w, u32 out_h, VkImageView* out_
         vk.vkCmdClearColorImage(g.command, g_ffx.reactive.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
         MoveOwnImage(g_ffx.reactive, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
+    const u32 slot = g.frame_slot;
     VkDescriptorImageInfo present_info{g.sampler, show_reactive ? g_ffx.reactive.view : g_ffx.output.view,
                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet present_write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    present_write.dstSet = g_ffx.present_set;
+    present_write.dstSet = g_ffx.present_set[slot];
     present_write.descriptorCount = 1;
     present_write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     present_write.pImageInfo = &present_info;
@@ -5953,7 +6271,7 @@ bool FfxPass(State::RenderTarget* shown, u32 out_w, u32 out_h, VkImageView* out_
     g_ffx.fn.Query(&g_ffx.context, &phase_query.header);
     SetNextJitter(static_cast<u32>(std::max(phases, 1)), shown->width, shown->height);
     *out_view = g_ffx.output.view;
-    *out_set = g_ffx.present_set;
+    *out_set = g_ffx.present_set[slot];
     return true;
 }
 
@@ -5965,7 +6283,7 @@ struct XessRuntime {
     xess_context_handle_t context = nullptr;
     OwnImage output;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    VkDescriptorSet present_set = VK_NULL_HANDLE;
+    VkDescriptorSet present_set[kMaxFramesInFlight]{};
     u32 render_w = 0, render_h = 0, out_w = 0, out_h = 0;
     bool failed = false, reset = true;
     xess_quality_settings_t quality = XESS_QUALITY_SETTING_QUALITY;
@@ -6013,21 +6331,23 @@ bool EnsureXessContext(u32 render_w, u32 render_h, u32 out_w, u32 out_h) {
     g_xess.out_w = out_w;
     g_xess.out_h = out_h;
     g_xess.failed = false;
-    if (!g_xess.present_set) {
-        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    if (!g_xess.present_set[0]) {
+        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxFramesInFlight};
         VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pool.maxSets = 1;
+        pool.maxSets = kMaxFramesInFlight;
         pool.poolSizeCount = 1;
         pool.pPoolSizes = &size;
+        VkDescriptorSetLayout set_layouts[kMaxFramesInFlight]{};
+        for (u32 i = 0; i < kMaxFramesInFlight; ++i) set_layouts[i] = g.set_layout;
         VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        alloc.descriptorSetCount = 1;
-        alloc.pSetLayouts = &g.set_layout;
+        alloc.descriptorSetCount = kMaxFramesInFlight;
+        alloc.pSetLayouts = set_layouts;
         if (vk.vkCreateDescriptorPool(g.device, &pool, nullptr, &g_xess.pool) != VK_SUCCESS) {
             g_xess.failed = true;
             return false;
         }
         alloc.descriptorPool = g_xess.pool;
-        if (vk.vkAllocateDescriptorSets(g.device, &alloc, &g_xess.present_set) != VK_SUCCESS) {
+        if (vk.vkAllocateDescriptorSets(g.device, &alloc, g_xess.present_set) != VK_SUCCESS) {
             g_xess.failed = true;
             return false;
         }
@@ -6142,9 +6462,10 @@ bool XessPass(State::RenderTarget* shown, u32 out_w, u32 out_h, VkImageView* out
         }
         return false;
     }
+    const u32 slot = g.frame_slot;
     VkDescriptorImageInfo info{g.sampler, g_xess.output.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = g_xess.present_set;
+    write.dstSet = g_xess.present_set[slot];
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     write.pImageInfo = &info;
@@ -6153,7 +6474,7 @@ bool XessPass(State::RenderTarget* shown, u32 out_w, u32 out_h, VkImageView* out
     const u32 phases = std::clamp<u32>(static_cast<u32>(std::ceil(8.0f * area_scale)), 8u, 32u);
     SetNextJitter(phases, shown->width, shown->height);
     *out_view = g_xess.output.view;
-    *out_set = g_xess.present_set;
+    *out_set = g_xess.present_set[slot];
     return true;
 }
 
@@ -6166,7 +6487,7 @@ void DestroyUpscalerContexts() {
     if (g_xess.pool && g.device) {
         vk.vkDestroyDescriptorPool(g.device, g_xess.pool, nullptr);
         g_xess.pool = VK_NULL_HANDLE;
-        g_xess.present_set = VK_NULL_HANDLE;
+        for (u32 i = 0; i < kMaxFramesInFlight; ++i) g_xess.present_set[i] = VK_NULL_HANDLE;
     }
     DestroyFfxContext();
     DestroyOwnImage(g_ffx.color);
@@ -6256,6 +6577,9 @@ void GrabFlush() {
     if (!g_grab.pending) {
         return;
     }
+    if (g.frames_in_flight > 1) {
+        QueueWaitIdle();
+    }
     g_grab.pending = false;
     static const char* names[2] = {"jogo", "janela"};
     for (u32 i = 0; i < 2; ++i) {
@@ -6283,7 +6607,7 @@ struct DownState {
     VkShaderModule fs = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE, pipeline_rt = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
-    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkDescriptorSet set[kMaxFramesInFlight]{};
 } g_down;
 
 bool EnsureDown() {
@@ -6293,18 +6617,20 @@ bool EnsureDown() {
     if (!g_down.tried) {
         g_down.tried = true;
         g_down.fs = FsrModule(kDownscaleFrag, sizeof(kDownscaleFrag));
+        VkDescriptorSetLayout set_layouts[kMaxFramesInFlight]{};
+        for (u32 i = 0; i < kMaxFramesInFlight; ++i) set_layouts[i] = g.set_layout;
         VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         allocate.descriptorPool = g.descriptor_pool;
-        allocate.descriptorSetCount = 1;
-        allocate.pSetLayouts = &g.set_layout;
-        if (vk.vkAllocateDescriptorSets(g.device, &allocate, &g_down.set) != VK_SUCCESS) {
-            g_down.set = VK_NULL_HANDLE;
+        allocate.descriptorSetCount = kMaxFramesInFlight;
+        allocate.pSetLayouts = set_layouts;
+        if (vk.vkAllocateDescriptorSets(g.device, &allocate, g_down.set) != VK_SUCCESS) {
+            for (u32 i = 0; i < kMaxFramesInFlight; ++i) g_down.set[i] = VK_NULL_HANDLE;
         }
         if (g_down.fs) {
             g_down.pipeline_rt = FsrPipeline(g_down.fs, VK_FORMAT_R8G8B8A8_UNORM);
         }
     }
-    if (!g_down.fs || !g_down.set) {
+    if (!g_down.fs || !g_down.set[0]) {
         return false;
     }
     if (g_down.format != g.window_format) {
@@ -6319,9 +6645,10 @@ bool EnsureDown() {
 
 void DownscaleDraw(VkImageView view, u32 src_w, u32 src_h, float x, float y, float w, float h,
                    VkPipeline target_pipeline = VK_NULL_HANDLE) {
+    const u32 slot = g.frame_slot;
     VkDescriptorImageInfo info{g.sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = g_down.set;
+    write.dstSet = g_down.set[slot];
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     write.pImageInfo = &info;
@@ -6340,7 +6667,7 @@ void DownscaleDraw(VkImageView view, u32 src_w, u32 src_h, float x, float y, flo
     push.origin[0] = x;
     push.origin[1] = y;
     vk.vkCmdPushConstants(g.command, g_fsr.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
-    vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.layout, 0, 1, &g_down.set, 0, nullptr);
+    vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, g_fsr.layout, 0, 1, &g_down.set[slot], 0, nullptr);
     vk.vkCmdDraw(g.command, 3, 1, 0, 0);
 }
 
@@ -6420,7 +6747,7 @@ struct ColorGradeState {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
-    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkDescriptorSet set[kMaxFramesInFlight]{};
     OwnImage rt;
 } g_grade;
 
@@ -6436,13 +6763,15 @@ bool EnsureColorGrade() {
         layout.pSetLayouts = &g.set_layout;
         layout.pushConstantRangeCount = 1;
         layout.pPushConstantRanges = &range;
+        VkDescriptorSetLayout set_layouts[kMaxFramesInFlight]{};
+        for (u32 i = 0; i < kMaxFramesInFlight; ++i) set_layouts[i] = g.set_layout;
         VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         allocate.descriptorPool = g.descriptor_pool;
-        allocate.descriptorSetCount = 1;
-        allocate.pSetLayouts = &g.set_layout;
+        allocate.descriptorSetCount = kMaxFramesInFlight;
+        allocate.pSetLayouts = set_layouts;
         g_grade.ok = g_grade.vert && g_grade.fs &&
                      vk.vkCreatePipelineLayout(g.device, &layout, nullptr, &g_grade.layout) == VK_SUCCESS &&
-                     vk.vkAllocateDescriptorSets(g.device, &allocate, &g_grade.set) == VK_SUCCESS;
+                     vk.vkAllocateDescriptorSets(g.device, &allocate, g_grade.set) == VK_SUCCESS;
     }
     if (!g_grade.ok) {
         return false;
@@ -6460,9 +6789,10 @@ bool EnsureColorGrade() {
 
 void ColorGradeDraw(VkImageView view, u32 src_w, u32 src_h, float x, float y, float w, float h,
                     const ImageColorSettings& cfg, bool spatial_aa) {
+    const u32 slot = g.frame_slot;
     VkDescriptorImageInfo info{g.sampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = g_grade.set;
+    write.dstSet = g_grade.set[slot];
     write.descriptorCount = 1;
     write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     write.pImageInfo = &info;
@@ -6497,7 +6827,7 @@ void ColorGradeDraw(VkImageView view, u32 src_w, u32 src_h, float x, float y, fl
          spatial_aa ? 0.55f : 0.0f},
     };
     vk.vkCmdPushConstants(g.command, g_grade.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
-    vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, g_grade.layout, 0, 1, &g_grade.set, 0, nullptr);
+    vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, g_grade.layout, 0, 1, &g_grade.set[slot], 0, nullptr);
     vk.vkCmdDraw(g.command, 3, 1, 0, 0);
 }
 
@@ -6537,7 +6867,7 @@ struct HdrPassState {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
-    VkDescriptorSet sets[4]{}; // grade, reducao, acrescimo, saida
+    VkDescriptorSet sets[kMaxFramesInFlight][4]{}; // grade, reducao, acrescimo, saida (por slot em voo)
     VkPipeline exposure = VK_NULL_HANDLE, reduce = VK_NULL_HANDLE, delta = VK_NULL_HANDLE, output = VK_NULL_HANDLE;
     VkFormat output_format = VK_FORMAT_UNDEFINED;
     OwnImage sdr;      // o alvo SDR do jogo logo antes da interface (copia, RGBA8)
@@ -6588,9 +6918,9 @@ bool EnsureHdrPasses() {
         VkDescriptorSetLayoutCreateInfo set_layout{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         set_layout.bindingCount = kHdrBindings;
         set_layout.pBindings = bindings;
-        VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * kHdrBindings};
+        VkDescriptorPoolSize pool_size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * kMaxFramesInFlight * kHdrBindings};
         VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pool.maxSets = 4;
+        pool.maxSets = 4 * kMaxFramesInFlight;
         pool.poolSizeCount = 1;
         pool.pPoolSizes = &pool_size;
         VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(HdrPush)};
@@ -6603,13 +6933,14 @@ bool EnsureHdrPasses() {
             layout.pSetLayouts = &g_hdrp.set_layout;
             layout.pushConstantRangeCount = 1;
             layout.pPushConstantRanges = &range;
-            const VkDescriptorSetLayout layouts[4] = {g_hdrp.set_layout, g_hdrp.set_layout, g_hdrp.set_layout, g_hdrp.set_layout};
+            VkDescriptorSetLayout layouts[4 * kMaxFramesInFlight]{};
+            for (u32 i = 0; i < 4 * kMaxFramesInFlight; ++i) layouts[i] = g_hdrp.set_layout;
             VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             allocate.descriptorPool = g_hdrp.pool;
-            allocate.descriptorSetCount = 4;
+            allocate.descriptorSetCount = 4 * kMaxFramesInFlight;
             allocate.pSetLayouts = layouts;
             ok = vk.vkCreatePipelineLayout(g.device, &layout, nullptr, &g_hdrp.layout) == VK_SUCCESS &&
-                 vk.vkAllocateDescriptorSets(g.device, &allocate, g_hdrp.sets) == VK_SUCCESS;
+                 vk.vkAllocateDescriptorSets(g.device, &allocate, &g_hdrp.sets[0][0]) == VK_SUCCESS;
         }
         if (ok) {
             g_hdrp.exposure = FsrPipeline(g_hdrp.exposure_fs, VK_FORMAT_R16G16B16A16_SFLOAT, g_hdrp.vert, g_hdrp.layout);
@@ -6744,8 +7075,9 @@ bool HdrPrepare(State::RenderTarget* shown) {
     push.v[5] = 0.45f;
     g_hdrp.stats.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     MoveOwnImage(g_hdrp.stats, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    HdrBind(g_hdrp.sets[0], {sdr_view, frame.scene->view, warp_before, warp_after});
-    HdrRun(g_hdrp.exposure, g_hdrp.sets[0], g_hdrp.stats.view, kHdrGridW, kHdrGridH, push);
+    const u32 slot = g.frame_slot;
+    HdrBind(g_hdrp.sets[slot][0], {sdr_view, frame.scene->view, warp_before, warp_after});
+    HdrRun(g_hdrp.exposure, g_hdrp.sets[slot][0], g_hdrp.stats.view, kHdrGridW, kHdrGridH, push);
     MoveOwnImage(g_hdrp.stats, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     // 2. reducao 1x1, suavizada no tempo (constante de ~0,25 s, igual em 30 ou 240 FPS)
@@ -6765,8 +7097,8 @@ bool HdrPrepare(State::RenderTarget* shown) {
     push.v[3] = 2.0f; // pontos validos minimos (em fracoes de celula: ~128 pontos)
     push.v[4] = 0.03f; // diferenca media (gama) de um bloco parado da malha de distorcao
     push.v[5] = 0.6f;  // fracao de blocos parados para a cena corresponder (as faixas de cinema ocupam ~25%)
-    HdrBind(g_hdrp.sets[1], {g_hdrp.stats.view, previous.view});
-    HdrRun(g_hdrp.reduce, g_hdrp.sets[1], current.view, 1, 1, push);
+    HdrBind(g_hdrp.sets[slot][1], {g_hdrp.stats.view, previous.view});
+    HdrRun(g_hdrp.reduce, g_hdrp.sets[slot][1], current.view, 1, 1, push);
     MoveOwnImage(current, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     g_hdrp.scale_index ^= 1;
 
@@ -6788,8 +7120,8 @@ bool HdrPrepare(State::RenderTarget* shown) {
     push.v[13] = static_cast<float>(height);
     g_hdrp.gain.layout = VK_IMAGE_LAYOUT_UNDEFINED;
     MoveOwnImage(g_hdrp.gain, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    HdrBind(g_hdrp.sets[2], {final_view, sdr_view, frame.scene->view, current.view, g_hdrp.stats.view});
-    HdrRun(g_hdrp.delta, g_hdrp.sets[2], g_hdrp.gain.view, width, height, push);
+    HdrBind(g_hdrp.sets[slot][2], {final_view, sdr_view, frame.scene->view, current.view, g_hdrp.stats.view});
+    HdrRun(g_hdrp.delta, g_hdrp.sets[slot][2], g_hdrp.gain.view, width, height, push);
     MoveOwnImage(g_hdrp.gain, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     return true;
 }
@@ -6814,8 +7146,9 @@ void HdrOutput(u32 image_index, bool delta, float x, float y, float w, float h) 
     push.v[7] = g.format.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT ? 1.0f : 0.0f;
     push.v[8] = delta ? 1.0f : 0.0f;
     push.v[9] = static_cast<float>(debug);
-    HdrBind(g_hdrp.sets[3], {g_hdrp.window.view, g_hdrp.overlay.view, delta ? g_hdrp.gain.view : g_hdrp.window.view});
-    HdrRun(g_hdrp.output, g_hdrp.sets[3], g.views[image_index], g.extent.width, g.extent.height, push);
+    const u32 slot = g.frame_slot;
+    HdrBind(g_hdrp.sets[slot][3], {g_hdrp.window.view, g_hdrp.overlay.view, delta ? g_hdrp.gain.view : g_hdrp.window.view});
+    HdrRun(g_hdrp.output, g_hdrp.sets[slot][3], g.views[image_index], g.extent.width, g.extent.height, push);
 }
 
 void DestroyHdrPasses() {
@@ -6869,13 +7202,13 @@ void DestroyPostPipelines() {
     if (g_fsr.memory) vk.vkFreeMemory(g.device, g_fsr.memory, nullptr);
     g_fsr = FsrState{};
 }
-// A fence usada para reciclar o frame tambem cobre os resultados de oclusao.
-void PublishDepthSampleDumps() {
-    if (g.submitted_depth_dumps.empty()) return;
+// A fence usada para reciclar o slot tambem cobre os resultados de oclusao dele.
+void PublishDepthSampleDumps(u32 slot) {
+    if (g.submitted_depth_dumps[slot].empty()) return;
     std::array<u64, kDepthSampleQueries> samples;
-    const u32 count = g.submitted_depth_queries;
+    const u32 count = g.submitted_depth_queries[slot];
     const bool ready = count == 0 ||
-        vk.vkGetQueryPoolResults(g.device, g.depth_samples, 0, count, count * sizeof(u64), samples.data(),
+        vk.vkGetQueryPoolResults(g.device, g.depth_samples[slot], 0, count, count * sizeof(u64), samples.data(),
                                  sizeof(u64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
     static bool reported = false;
     if (ready && count && !reported) {
@@ -6886,7 +7219,7 @@ void PublishDepthSampleDumps() {
     }
     size_t query = 0;
     u32 unmeasured = 0;
-    for (const auto& dump : g.submitted_depth_dumps) {
+    for (const auto& dump : g.submitted_depth_dumps[slot]) {
         while (query < dump.position) {
             const u64 value = ready ? samples[query] : 1;
             g.depth_sample_counter += ready && g.precise_depth_samples ? value : (value ? kConservativeDepthSamples : 0);
@@ -6896,12 +7229,12 @@ void PublishDepthSampleDumps() {
         unmeasured = dump.unmeasured;
         dump.sink(dump.address, g.depth_sample_counter);
     }
-    g.submitted_depth_dumps.clear();
-    g.submitted_depth_queries = 0;
+    g.submitted_depth_dumps[slot].clear();
+    g.submitted_depth_queries[slot] = 0;
 }
 } // namespace
 
-bool VulkanRenderer::DrawFrame(u64 display_address) {
+bool VulkanRenderer::DrawFrame(u64 display_address, u64 pace_deadline_ns) {
     // Fase 59: etapas cronometradas (0 pipelines, 1 lock, 2 fence, 3 acquire, 4 gravacao, 5 submit, 6 present)
     auto lap_start = std::chrono::steady_clock::now();
     auto lap = [&](int i) {
@@ -6916,24 +7249,6 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     lap(0);
     TimedLock lock(g.mutex);
     lap(1);
-    for (State::QueuedGame& draw : g.queue_game) { // Fase 45: pendentes que ficaram prontos
-        for (u32 i = 0; i < draw.image_count && draw.pending_images; ++i) {
-            auto& image = draw.images[i];
-            if (image.texture_key && ResolveTextureView(image.texture_key, image.view_type, &image.view)) {
-                image.texture_key = 0;
-                --draw.pending_images;
-            }
-        }
-        g_draws_late_texture += draw.pending_images != 0;
-        if (!draw.pipeline && draw.pipeline_key) {
-            if (const auto found = g.game_pipelines.find(draw.pipeline_key); found != g.game_pipelines.end()) {
-                draw.pipeline = found->second;
-            }
-            if (!draw.pipeline) {
-                ++g_sync_stats.over_budget; // nao ficou pronto a tempo: o draw fica de fora deste frame
-            }
-        }
-    }
     // Fase 38: fecha a conta de criacao sincrona do frame que termina aqui
     g_sync_stats.worst_frame_ms = std::max(g_sync_stats.worst_frame_ms, g_sync_frame_ms);
     g_sync_stats.frames_with_sync += g_sync_frame_any;
@@ -6957,12 +7272,27 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     if (g.views.empty()) {
         return skip(true);
     }
+    const u32 slot = g.frame_slot;
     const u64 timeout_ns = 250'000'000ull; // nunca prende a thread de render do jogo
-    if (vk.vkWaitForFences(g.device, 1, &g.in_flight, VK_TRUE, timeout_ns) != VK_SUCCESS) {
-        NoteGpuTimeout();
-        return skip(false);
+    const bool unlock_wait = g.draw_queue_committed && !g.samplers_dirty.load(std::memory_order_relaxed) &&
+                             !g.render_config_dirty.load(std::memory_order_relaxed) &&
+                             !g.static_reset.load(std::memory_order_relaxed);
+    {
+        const VkFence in_flight_fence = g.in_flight[slot];
+        if (unlock_wait) {
+            lock.unlock();
+        }
+        const VkResult fence_res = vk.vkWaitForFences(g.device, 1, &in_flight_fence, VK_TRUE, timeout_ns);
+        if (unlock_wait) {
+            lock.lock();
+        }
+        if (fence_res != VK_SUCCESS) {
+            NoteGpuTimeout();
+            return skip(false);
+        }
     }
-    PublishDepthSampleDumps();
+    g.completed_serial = std::max(g.completed_serial, g.slot_serial[slot]);
+    PublishDepthSampleDumps(slot);
     lap(2);
     GrabFlush(); // DIAGNOSTICO (LD_GRAB_TRIGGER)
     g.hang_timeouts = 0;
@@ -6970,7 +7300,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     if (!g.temp_staging.empty()) { // Fase 59: buffers temporarios de envio cujo frame ja terminou
         size_t kept = 0;
         for (State::TempStaging& temp : g.temp_staging) {
-            if (temp.recorded_serial && temp.recorded_serial <= g.frame_serial) {
+            if (temp.recorded_serial && temp.recorded_serial <= g.completed_serial) {
                 vk.vkUnmapMemory(g.device, temp.memory);
                 temp.recorded_serial = 0;
                 std::lock_guard pool_lock(g.staging_pool_mutex);
@@ -6989,8 +7319,9 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     if (!g_retired_pipelines.empty()) { // Fase 56: versoes rapidas que nenhum frame em voo usa mais
         size_t kept = 0;
         for (const RetiredPipeline& r : g_retired_pipelines) {
-            if (g.frame_serial - r.serial >= 3) {
+            if (r.serial <= g.completed_serial && g.frame_serial - r.serial >= g.frames_in_flight + 2) {
                 vk.vkDestroyPipeline(g.device, r.pipeline, nullptr);
+                ++g.pipe_cache_gen;
             } else {
                 g_retired_pipelines[kept++] = r;
             }
@@ -7011,9 +7342,24 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     // o jogo; no jogo, picos de ~500 ms). Agora o acquire tambem sinaliza uma fence e a CPU espera a imagem ficar
     // livre de verdade antes do submit (custa ~0,2 ms). Se nao ficar em 100 ms, o quadro e descartado e o swapchain
     // refeito - a GPU nunca recebe uma espera que pode nao terminar. (Medido: 8 travadas em 24 partidas antes, 0 em 11.)
-    VkResult result = vk.vkAcquireNextImageKHR(g.device, g.swapchain, timeout_ns, g.image_available, g.acquire_fence, &image_index);
+    VkResult result = VK_SUCCESS;
+    VkResult ready = VK_SUCCESS;
+    {
+        const VkSwapchainKHR swapchain = g.swapchain;
+        const VkSemaphore img_avail = g.image_available[slot];
+        const VkFence acq_fence = g.acquire_fence;
+        if (unlock_wait) {
+            lock.unlock();
+        }
+        result = vk.vkAcquireNextImageKHR(g.device, swapchain, timeout_ns, img_avail, acq_fence, &image_index);
+        if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
+            ready = vk.vkWaitForFences(g.device, 1, &acq_fence, VK_TRUE, 100'000'000ull);
+        }
+        if (unlock_wait) {
+            lock.lock();
+        }
+    }
     if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
-        const VkResult ready = vk.vkWaitForFences(g.device, 1, &g.acquire_fence, VK_TRUE, 100'000'000ull);
         if (ready != VK_SUCCESS) {
             static u32 logged = 0;
             if (logged++ < 8) {
@@ -7022,13 +7368,13 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
                 std::fflush(stdout);
             }
             // o semaforo e a fence ainda podem ser sinalizados pelo acquire pendente: nao servem mais
-            g.abandoned_semaphores.push_back(g.image_available);
+            g.abandoned_semaphores.push_back(g.image_available[slot]);
             g.abandoned_fences.push_back(g.acquire_fence);
-            g.image_available = VK_NULL_HANDLE;
+            g.image_available[slot] = VK_NULL_HANDLE;
             g.acquire_fence = VK_NULL_HANDLE;
             VkSemaphoreCreateInfo semaphore{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
             VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-            if (vk.vkCreateSemaphore(g.device, &semaphore, nullptr, &g.image_available) != VK_SUCCESS ||
+            if (vk.vkCreateSemaphore(g.device, &semaphore, nullptr, &g.image_available[slot]) != VK_SUCCESS ||
                 vk.vkCreateFence(g.device, &fence, nullptr, &g.acquire_fence) != VK_SUCCESS) {
                 Fail("acquire semaphore / fence re-creation");
                 return false;
@@ -7043,30 +7389,97 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) {
         return skip(false);
     }
-    vk.vkResetFences(g.device, 1, &g.in_flight);
+    vk.vkResetFences(g.device, 1, &g.in_flight[slot]);
     lap(3);
-    if (g.timestamps && g.timestamps_written) { // Fase 75: o frame anterior ja terminou (fence esperada acima)
-        u64 stamps[2] = {};
-        if (vk.vkGetQueryPoolResults(g.device, g.timestamps, 0, 2, sizeof(stamps), stamps, sizeof(u64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
-            stamps[1] >= stamps[0]) {
-            g.last_gpu_ms = (stamps[1] - stamps[0]) * g.timestamp_period_ns / 1e6;
+    // Snapshot queued draws and ring byte counts into RenderThread-owned vectors so g.mutex can be released during recording.
+    // When CommitQueuedFrame() ran synchronously before waking RenderThread, draw_queue_game and draw_depth_dumps are
+    // already isolated from Frame N+1's concurrent Submit(); only queue_draws (overlays queued on RenderThread) is swapped here.
+    g.draw_queue_draws.clear();
+    g.draw_queue_draws.swap(g.queue_draws);
+    u64 snap_vertex_bytes = 0, snap_index_bytes = 0, snap_storage_bytes = 0;
+    if (g.draw_queue_committed) {
+        g.draw_queue_committed = false;
+        snap_vertex_bytes = g.draw_frame_vertex_bytes;
+        snap_index_bytes = g.draw_frame_index_bytes;
+        snap_storage_bytes = g.draw_frame_storage_bytes;
+        g.draw_frame_vertex_bytes = g.draw_frame_index_bytes = g.draw_frame_storage_bytes = 0;
+    } else {
+        g.draw_queue_game.clear();
+        g.draw_queue_game.swap(g.queue_game);
+        g.draw_depth_dumps.clear();
+        g.draw_depth_dumps.swap(g.queued_depth_dumps);
+        snap_vertex_bytes = g.frame_vertex_bytes;
+        snap_index_bytes = g.frame_index_bytes;
+        snap_storage_bytes = g.frame_storage_bytes;
+        g.frame_vertex_bytes = g.frame_index_bytes = g.frame_storage_bytes = 0;
+        if (g.pending_draws_queued) {
+            g.bytes_uploaded.fetch_add(g.pending_bytes_uploaded, std::memory_order_relaxed);
+            g.textured_draws.fetch_add(g.pending_textured_draws, std::memory_order_relaxed);
+            g.draws_queued.fetch_add(g.pending_draws_queued, std::memory_order_relaxed);
+            g.game_draws.fetch_add(g.pending_game_draws, std::memory_order_relaxed);
+            g.pending_bytes_uploaded = g.pending_textured_draws = g.pending_draws_queued = g.pending_game_draws = 0;
         }
     }
+    for (State::QueuedGame& draw : g.draw_queue_game) { // Fase 45: pendentes que ficaram prontos
+        for (u32 i = 0; i < draw.image_count && draw.pending_images; ++i) {
+            auto& image = draw.images[i];
+            if (image.texture_key && ResolveTextureView(image.texture_key, image.view_type, &image.view)) {
+                image.texture_key = 0;
+                --draw.pending_images;
+            }
+        }
+        g_draws_late_texture += draw.pending_images != 0;
+        if (!draw.pipeline && draw.pipeline_key) {
+            if (const auto found = g.game_pipelines.find(draw.pipeline_key); found != g.game_pipelines.end()) {
+                draw.pipeline = found->second;
+            }
+            if (!draw.pipeline) {
+                ++g_sync_stats.over_budget; // nao ficou pronto a tempo: o draw fica de fora deste frame
+            }
+        }
+    }
+    if (g.timestamps[slot] && g.timestamps_written[slot]) { // Fase 75: o frame deste slot ja terminou (fence esperada acima)
+        u64 stamps[5] = {};
+        if (vk.vkGetQueryPoolResults(g.device, g.timestamps[slot], 0, 5, sizeof(stamps), stamps, sizeof(u64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+            stamps[4] >= stamps[0]) {
+            const double scale = g.timestamp_period_ns / 1e6;
+            g.last_gpu_ms = (stamps[4] - stamps[0]) * scale;
+            for (int i = 0; i < 4; ++i) {
+                g.last_gpu_sub_ms[i] = stamps[i + 1] >= stamps[i] ? (stamps[i + 1] - stamps[i]) * scale : 0.0;
+            }
+        }
+        g.timestamps_written[slot] = false;
+    }
 
+    g.command = g.commands[slot];
+    g.frame_pool = g.frame_pools[slot];
     vk.vkResetCommandBuffer(g.command, 0);
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk.vkBeginCommandBuffer(g.command, &begin);
-    if (g.timestamps) {
-        vk.vkCmdResetQueryPool(g.command, g.timestamps, 0, 2);
-        vk.vkCmdWriteTimestamp(g.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.timestamps, 0);
+    if (g.frames_in_flight > 1) {
+        // Cross-frame GPU barrier: shared render targets / post buffers are reused by frame N right after frame N-1
+        // finishes on the same queue, preventing WAW/RAW hazards without stalling the CPU recording thread.
+        VkMemoryBarrier frame_barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        frame_barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        frame_barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vk.vkCmdPipelineBarrier(g.command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                                1, &frame_barrier, 0, nullptr, 0, nullptr);
     }
-    if (!g.queued_depth_dumps.empty()) {
-        vk.vkCmdResetQueryPool(g.command, g.depth_samples, 0, kDepthSampleQueries);
+    if (g.timestamps[slot]) {
+        vk.vkCmdResetQueryPool(g.command, g.timestamps[slot], 0, 5);
+        vk.vkCmdWriteTimestamp(g.command, g.frames_in_flight > 1 ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                               g.timestamps[slot], 0);
     }
-    vk.vkResetDescriptorPool(g.device, g.frame_pool, 0); // o frame anterior ja terminou (fence)
-    const u32 upload_half = g.frame_half; // Fase 59: metade do staging que este frame envia
+    if (!g.draw_depth_dumps.empty()) {
+        vk.vkCmdResetQueryPool(g.command, g.depth_samples[slot], 0, kDepthSampleQueries);
+    }
+    vk.vkResetDescriptorPool(g.device, g.frame_pool, 0); // o frame deste slot ja terminou (fence)
+    const u32 upload_half = g.frame_half; // Fase 59: fatia do staging que este frame envia
     RecordFrameUploads(g.command); // Fase 39: texturas criadas / reescritas desde o ultimo frame
+    if (g.timestamps[slot]) {
+        vk.vkCmdWriteTimestamp(g.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.timestamps[slot], 1);
+    }
 
     // ---------- 1. draws do jogo, cada um no alvo de render que o jogo escolheu ----------
     // Draws seguidos com os mesmos alvos ficam no mesmo vkCmdBeginRendering. Um passe novo comeca
@@ -7085,13 +7498,13 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     bool depth_query_open = false;
     auto end_depth_query = [&] {
         if (!depth_query_open) return;
-        vk.vkCmdEndQuery(g.command, g.depth_samples, depth_queries++);
+        vk.vkCmdEndQuery(g.command, g.depth_samples[slot], depth_queries++);
         depth_query_open = false;
     };
     auto record_depth_dumps = [&](size_t position) {
-        while (next_dump < g.queued_depth_dumps.size() && g.queued_depth_dumps[next_dump].position == position) {
+        while (next_dump < g.draw_depth_dumps.size() && g.draw_depth_dumps[next_dump].position == position) {
             end_depth_query();
-            auto& dump = g.queued_depth_dumps[next_dump++];
+            auto& dump = g.draw_depth_dumps[next_dump++];
             dump.position = depth_queries;
             dump.unmeasured = unmeasured;
         }
@@ -7123,7 +7536,29 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         float blend[4]{};
         u32 stencil_values[6]{};
         FixedState fixed{};
+        VkDescriptorSet bound_set = VK_NULL_HANDLE;
+        VkPipelineLayout bound_layout = VK_NULL_HANDLE;
+        u32 vb_count = 0;
+        VkBuffer vb_buffers[8]{};
+        VkDeviceSize vb_offsets[8]{};
     } dynamic;
+    // Per-frame direct-mapped descriptor set cache (valid for g.frame_serial while g.frame_pool is live).
+    struct DsCacheEntry {
+        u32 serial = 0;
+        u64 hash = 0;
+        VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        u8 buf_count = 0, img_count = 0, smp_count = 0;
+        u32 buf_bind[24];
+        u64 buf_off[24];
+        u32 buf_bytes[24];
+        u32 img_bind[16];
+        VkImageView img_view[16];
+        VkImageLayout img_layout[16];
+        u32 smp_bind[16];
+        VkSampler smp[16];
+    };
+    static thread_local std::array<DsCacheEntry, 512> ds_cache{};
     // 2.0: profundidade da cena guardada antes da limpeza do HUD (TAA / FSR). So com um deles ligado.
     const u64 scene_depth =
         (!GameMenuPaused() && (g_aa_mode.load(std::memory_order_relaxed) == 1 || g_ffx_wanted.load(std::memory_order_relaxed) ||
@@ -7139,9 +7574,17 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     // DIAGNOSTICO (LD_HDR_LOG=<n>): a cada n quadros, os draws depois do tonemap
     static const u32 hdr_log_every = std::getenv("LD_HDR_LOG") ? std::atoi(std::getenv("LD_HDR_LOG")) : 0;
     const bool hdr_log = hdr_track && hdr_log_every && g.frame_serial % hdr_log_every == 0;
-    for (const State::QueuedGame& draw : g.queue_game) {
+    // Release g.mutex across the game-draw recording loop so the Game Thread can run the next frame's GNM Submit
+    // (QueueGameDraw) in parallel with Vulkan command recording on RenderThread.
+    const bool unlock_record = !g.samplers_dirty.load(std::memory_order_relaxed) &&
+                               !g.render_config_dirty.load(std::memory_order_relaxed) &&
+                               !g.static_reset.load(std::memory_order_relaxed);
+    if (unlock_record) {
+        lock.unlock();
+    }
+    for (const State::QueuedGame& draw : g.draw_queue_game) {
         record_depth_dumps(queue_index);
-        const bool count_samples = next_dump < g.queued_depth_dumps.size() && draw.count_depth_samples;
+        const bool count_samples = next_dump < g.draw_depth_dumps.size() && draw.count_depth_samples;
         if (!count_samples) end_depth_query();
         ++queue_index;
         if (scene_depth && !scene_depth_saved && draw.pipeline && !draw.pending_images && draw.depth &&
@@ -7468,62 +7911,148 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
             dynamic.fixed = f;
             dynamic.fixed_valid = true;
         }
-        VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-        allocate.descriptorPool = g.frame_pool;
-        allocate.descriptorSetCount = 1;
-        allocate.pSetLayouts = &draw.pair->set_layout;
-        VkDescriptorSet set = VK_NULL_HANDLE;
-        if (vk.vkAllocateDescriptorSets(g.device, &allocate, &set) != VK_SUCCESS) {
-            unmeasured += count_samples;
-            continue;
-        }
         VkDescriptorBufferInfo buffer_infos[24];
         VkDescriptorImageInfo image_infos[32];
-        VkWriteDescriptorSet writes[56]{};
-        u32 write_count = 0, image_count = 0;
+        u64 ds_hash = 0xcbf29ce484222325ull ^ reinterpret_cast<u64>(draw.pair->set_layout);
+        ds_hash = (ds_hash ^ (draw.buffer_count | (draw.image_count << 8) | (draw.sampler_count << 16))) * 0x100000001b3ull;
         for (u32 i = 0; i < draw.buffer_count; ++i) {
             buffer_infos[i] = {g.storage.buffer, draw.buffers[i].offset, draw.buffers[i].bytes};
-            VkWriteDescriptorSet& write = writes[write_count++];
-            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            write.dstSet = set;
-            write.dstBinding = draw.buffers[i].binding;
-            write.descriptorCount = 1;
-            write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            write.pBufferInfo = &buffer_infos[i];
+            ds_hash = (ds_hash ^ (draw.buffers[i].offset ^ (static_cast<u64>(draw.buffers[i].binding) << 48) ^
+                                  (static_cast<u64>(draw.buffers[i].bytes) << 32))) * 0x100000001b3ull;
         }
+        u32 image_count = 0;
         for (u32 i = 0; i < draw.image_count; ++i) {
             const bool from_copy = (copy_mask >> i) & 1;
-            image_infos[image_count] = {VK_NULL_HANDLE, from_copy ? draw.images[i].target->copy_view : draw.images[i].view,
-                                        !from_copy && draw.images[i].target && draw.images[i].target == draw.depth
-                                            ? current_depth_layout
-                                            : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            VkWriteDescriptorSet& write = writes[write_count++];
-            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            write.dstSet = set;
-            write.dstBinding = draw.images[i].binding;
-            write.descriptorCount = 1;
-            write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-            write.pImageInfo = &image_infos[image_count++];
+            const VkImageView iv = from_copy ? draw.images[i].target->copy_view : draw.images[i].view;
+            const VkImageLayout il = !from_copy && draw.images[i].target && draw.images[i].target == draw.depth
+                                         ? current_depth_layout
+                                         : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            image_infos[image_count++] = {VK_NULL_HANDLE, iv, il};
+            ds_hash = (ds_hash ^ (reinterpret_cast<u64>(iv) ^ (static_cast<u64>(il) << 56) ^
+                                  (static_cast<u64>(draw.images[i].binding) << 48))) * 0x100000001b3ull;
         }
         for (u32 i = 0; i < draw.sampler_count; ++i) {
-            image_infos[image_count] = {draw.samplers[i].sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
-            VkWriteDescriptorSet& write = writes[write_count++];
-            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            write.dstSet = set;
-            write.dstBinding = draw.samplers[i].binding;
-            write.descriptorCount = 1;
-            write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-            write.pImageInfo = &image_infos[image_count++];
+            const VkSampler sm = draw.samplers[i].sampler;
+            image_infos[image_count++] = {sm, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+            ds_hash = (ds_hash ^ (reinterpret_cast<u64>(sm) ^ (static_cast<u64>(draw.samplers[i].binding) << 48))) * 0x100000001b3ull;
         }
-        vk.vkUpdateDescriptorSets(g.device, write_count, writes, 0, nullptr);
-        vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.pair->layout, 0, 1, &set, 0, nullptr);
+        ds_hash ^= ds_hash >> 29;
+        DsCacheEntry& dsc = ds_cache[ds_hash & 511];
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        if (dsc.serial == g.frame_serial && dsc.hash == ds_hash && dsc.layout == draw.pair->set_layout &&
+            dsc.buf_count == draw.buffer_count && dsc.img_count == draw.image_count && dsc.smp_count == draw.sampler_count) {
+            bool eq = true;
+            for (u32 i = 0; i < draw.buffer_count && eq; ++i) {
+                eq = dsc.buf_bind[i] == draw.buffers[i].binding && dsc.buf_off[i] == draw.buffers[i].offset &&
+                     dsc.buf_bytes[i] == draw.buffers[i].bytes;
+            }
+            for (u32 i = 0; i < draw.image_count && eq; ++i) {
+                eq = dsc.img_bind[i] == draw.images[i].binding && dsc.img_view[i] == image_infos[i].imageView &&
+                     dsc.img_layout[i] == image_infos[i].imageLayout;
+            }
+            for (u32 i = 0; i < draw.sampler_count && eq; ++i) {
+                eq = dsc.smp_bind[i] == draw.samplers[i].binding && dsc.smp[i] == draw.samplers[i].sampler;
+            }
+            if (eq) {
+                set = dsc.set;
+            }
+        }
+        if (set == VK_NULL_HANDLE) {
+            VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            allocate.descriptorPool = g.frame_pool;
+            allocate.descriptorSetCount = 1;
+            allocate.pSetLayouts = &draw.pair->set_layout;
+            if (vk.vkAllocateDescriptorSets(g.device, &allocate, &set) != VK_SUCCESS) {
+                unmeasured += count_samples;
+                continue;
+            }
+            VkWriteDescriptorSet writes[56];
+            u32 write_count = 0;
+            for (u32 i = 0; i < draw.buffer_count; ++i) {
+                VkWriteDescriptorSet& write = writes[write_count++];
+                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                write.pNext = nullptr;
+                write.dstSet = set;
+                write.dstBinding = draw.buffers[i].binding;
+                write.dstArrayElement = 0;
+                write.descriptorCount = 1;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                write.pImageInfo = nullptr;
+                write.pBufferInfo = &buffer_infos[i];
+                write.pTexelBufferView = nullptr;
+            }
+            for (u32 i = 0; i < draw.image_count; ++i) {
+                VkWriteDescriptorSet& write = writes[write_count++];
+                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                write.pNext = nullptr;
+                write.dstSet = set;
+                write.dstBinding = draw.images[i].binding;
+                write.dstArrayElement = 0;
+                write.descriptorCount = 1;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                write.pImageInfo = &image_infos[i];
+                write.pBufferInfo = nullptr;
+                write.pTexelBufferView = nullptr;
+            }
+            for (u32 i = 0; i < draw.sampler_count; ++i) {
+                VkWriteDescriptorSet& write = writes[write_count++];
+                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                write.pNext = nullptr;
+                write.dstSet = set;
+                write.dstBinding = draw.samplers[i].binding;
+                write.dstArrayElement = 0;
+                write.descriptorCount = 1;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+                write.pImageInfo = &image_infos[draw.image_count + i];
+                write.pBufferInfo = nullptr;
+                write.pTexelBufferView = nullptr;
+            }
+            vk.vkUpdateDescriptorSets(g.device, write_count, writes, 0, nullptr);
+            dsc.serial = g.frame_serial;
+            dsc.hash = ds_hash;
+            dsc.layout = draw.pair->set_layout;
+            dsc.set = set;
+            dsc.buf_count = static_cast<u8>(draw.buffer_count);
+            dsc.img_count = static_cast<u8>(draw.image_count);
+            dsc.smp_count = static_cast<u8>(draw.sampler_count);
+            for (u32 i = 0; i < draw.buffer_count; ++i) {
+                dsc.buf_bind[i] = draw.buffers[i].binding;
+                dsc.buf_off[i] = draw.buffers[i].offset;
+                dsc.buf_bytes[i] = static_cast<u32>(draw.buffers[i].bytes);
+            }
+            for (u32 i = 0; i < draw.image_count; ++i) {
+                dsc.img_bind[i] = draw.images[i].binding;
+                dsc.img_view[i] = image_infos[i].imageView;
+                dsc.img_layout[i] = image_infos[i].imageLayout;
+            }
+            for (u32 i = 0; i < draw.sampler_count; ++i) {
+                dsc.smp_bind[i] = draw.samplers[i].binding;
+                dsc.smp[i] = draw.samplers[i].sampler;
+            }
+        }
+        if (set != dynamic.bound_set || draw.pair->layout != dynamic.bound_layout) {
+            vk.vkCmdBindDescriptorSets(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.pair->layout, 0, 1, &set, 0, nullptr);
+            dynamic.bound_set = set;
+            dynamic.bound_layout = draw.pair->layout;
+        }
         vk.vkCmdPushConstants(g.command, draw.pair->layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 120, draw.push);
         if (draw.binding_count) {
             VkBuffer buffers[8];
+            bool vb_same = dynamic.vb_count == draw.binding_count;
             for (u32 i = 0; i < draw.binding_count; ++i) {
                 buffers[i] = draw.vertex_static[i] ? g.statics.buffer : g.vertices.buffer;
+                if (vb_same && (dynamic.vb_buffers[i] != buffers[i] || dynamic.vb_offsets[i] != draw.vertex_offsets[i])) {
+                    vb_same = false;
+                }
             }
-            vk.vkCmdBindVertexBuffers(g.command, 0, draw.binding_count, buffers, draw.vertex_offsets);
+            if (!vb_same) {
+                vk.vkCmdBindVertexBuffers(g.command, 0, draw.binding_count, buffers, draw.vertex_offsets);
+                dynamic.vb_count = draw.binding_count;
+                for (u32 i = 0; i < draw.binding_count; ++i) {
+                    dynamic.vb_buffers[i] = buffers[i];
+                    dynamic.vb_offsets[i] = draw.vertex_offsets[i];
+                }
+            }
         }
         // Fase 54: marcador antes (comecou) e depois (terminou) de cada draw; o indice vai com o numero do frame
         const u32 marker = ((g.frame_serial & 0xFFFu) << 20) | static_cast<u32>(g.frame_draws.size() + 1);
@@ -7584,7 +8113,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         }
         if (count_samples && !depth_query_open) {
             if (depth_queries < kDepthSampleQueries) {
-                vk.vkCmdBeginQuery(g.command, g.depth_samples, depth_queries,
+                vk.vkCmdBeginQuery(g.command, g.depth_samples[slot], depth_queries,
                                    g.precise_depth_samples ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
                 depth_query_open = true;
             } else {
@@ -7603,6 +8132,12 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     }
     record_depth_dumps(queue_index);
     end_pass();
+    if (unlock_record) {
+        lock.lock();
+    }
+    if (g.timestamps[slot]) {
+        vk.vkCmdWriteTimestamp(g.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.timestamps[slot], 2);
+    }
 
     TailMarker(1);
     g.tail.passes = passes;
@@ -7635,15 +8170,12 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         const VkImageLayout before = target->layout;
         TransitionTarget(target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy region{};
-        region.bufferOffset = i * 256ull;
+        region.bufferOffset = (slot * 8ull + i) * 256ull;
         region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.imageExtent = {width, height, 1};
         vk.vkCmdCopyImageToBuffer(g.command, target->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.readback.buffer, 1, &region);
         TransitionTarget(target, before);
-        readback.width = width;
-        readback.height = height;
-        readback.bytes_per_pixel = bytes;
-        readback.pending = true;
+        g.readback_slots[slot][i] = {readback.address, width, height, bytes, true};
         ++g.tail.readbacks;
     }
     TailMarker(2);
@@ -7832,6 +8364,9 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
                          EnsureOwnImage(g_hdrp.window, g.extent.width, g.extent.height, VK_FORMAT_B8G8R8A8_UNORM, hdr_usage) &&
                          EnsureOwnImage(g_hdrp.overlay, g.extent.width, g.extent.height, VK_FORMAT_B8G8R8A8_UNORM, hdr_usage);
     const bool hdr_delta = hdr_out && present_pipeline && HdrPrepare(shown);
+    if (g.timestamps[slot]) {
+        vk.vkCmdWriteTimestamp(g.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.timestamps[slot], 3);
+    }
     if (hdr_out) {
         g_hdrp.window.layout = VK_IMAGE_LAYOUT_UNDEFINED;
         MoveOwnImage(g_hdrp.window, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -7896,7 +8431,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         ResetDynamicPipelineState();
         bound = VK_NULL_HANDLE;
     }
-    for (const State::Queued& draw : g.queue_draws) {
+    for (const State::Queued& draw : g.draw_queue_draws) {
         if (draw.pipeline != bound) {
             vk.vkCmdBindPipeline(g.command, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.pipeline);
             bound = draw.pipeline;
@@ -7936,32 +8471,32 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     Transition(g.command, g.images[image_index], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     TailMarker(4);
-    g.draws_rendered += g.queue_draws.size() + g.queue_game.size();
-    g.last_frame_draws = static_cast<u32>(g.queue_draws.size() + g.queue_game.size());
+    g.draws_rendered += g.draw_queue_draws.size() + g.draw_queue_game.size();
+    g.last_frame_draws = static_cast<u32>(g.draw_queue_draws.size() + g.draw_queue_game.size());
     g.last_frame_passes = passes;
     g.last_frame_showed_target = shown != nullptr;
-    g.queue_draws.clear();
-    g.queue_game.clear();
-    g.peak_vertex_bytes = std::max(g.peak_vertex_bytes, g.frame_vertex_bytes);
-    g.peak_index_bytes = std::max(g.peak_index_bytes, g.frame_index_bytes);
-    g.peak_storage_bytes = std::max(g.peak_storage_bytes, g.frame_storage_bytes);
-    g.frame_vertex_bytes = g.frame_index_bytes = g.frame_storage_bytes = 0;
-    if (g.timestamps) {
-        vk.vkCmdWriteTimestamp(g.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.timestamps, 1);
-        g.timestamps_written = true;
+    g.draw_queue_draws.clear();
+    g.draw_queue_game.clear();
+    g.peak_vertex_bytes = std::max(g.peak_vertex_bytes, snap_vertex_bytes);
+    g.peak_index_bytes = std::max(g.peak_index_bytes, snap_index_bytes);
+    g.peak_storage_bytes = std::max(g.peak_storage_bytes, snap_storage_bytes);
+    g.last_frame_ring_bytes = snap_vertex_bytes + snap_index_bytes + snap_storage_bytes;
+    if (g.timestamps[slot]) {
+        vk.vkCmdWriteTimestamp(g.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.timestamps[slot], 4);
+        g.timestamps_written[slot] = true;
     }
     vk.vkEndCommandBuffer(g.command);
 
     const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.waitSemaphoreCount = 1;
-    submit.pWaitSemaphores = &g.image_available;
+    submit.pWaitSemaphores = &g.image_available[slot];
     submit.pWaitDstStageMask = &wait_stage;
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &g.command;
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &g.render_finished[image_index];
-    // Fase 59: copias de pixels que threads de textura reservaram nesta metade e ainda estao copiando
+    // Fase 59: copias de pixels que threads de textura reservaram nesta fatia e ainda estao copiando
     // (sem o g.mutex): a GPU so pode ler o staging depois delas.
     for (int spin = 0; g.staging_inflight[upload_half].load(std::memory_order_acquire) > 0; ++spin) {
         if (spin < 64) {
@@ -7971,13 +8506,13 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         }
     }
     lap(4);
-    result = QueueSubmit(1, &submit, g.in_flight);
+    result = QueueSubmit(1, &submit, g.in_flight[slot]);
     lap(5);
     if (result == VK_SUCCESS) {
         g.immediate_since_frame = 0; // Fase 54e
     }
     if (result != VK_SUCCESS) {
-        g.queued_depth_dumps.clear();
+        g.draw_depth_dumps.clear();
         Fail("vkQueueSubmit", result);
         std::printf("[VULKAN] ERROR: vkQueueSubmit for frame %u failed: %s\n", g.frame_serial, g.error.c_str()); // Fase 54b
         if (result == VK_ERROR_DEVICE_LOST && !g.device_lost) { // Fase 54c: relatorio na hora
@@ -7987,15 +8522,80 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         }
         return skip(false);
     }
-    g.submitted_depth_dumps.swap(g.queued_depth_dumps);
-    g.submitted_depth_queries = depth_queries;
-    if (g.static_reset) {
-        // O buffer estatico encheu: espera este frame terminar de le-lo e recomeca do zero. A
-        // geracao avanca, e quem guardou posicoes (o cache do GnmDriver) as descarta.
+    g.slot_serial[slot] = g.frame_serial;
+    g.submitted_depth_dumps[slot].swap(g.draw_depth_dumps);
+    g.submitted_depth_queries[slot] = depth_queries;
+    g.frame_slot = (slot + 1) % g.frames_in_flight;
+    if (g.static_reset.load(std::memory_order_acquire) && g.queue_game.empty()) {
+        // Only reset static geometry when no concurrent Submit has already queued draws referencing g.statics.
+        // If static_reset was triggered mid-Submit(N), DrawFrame(N-1) defers the reset; Frame N+1 sees
+        // HasPendingReset() == true, serializes until DrawFrame(N) finishes with g.queue_game empty, and resets cleanly.
         QueueWaitIdle();
         g.statics.head = 0;
-        g.static_reset = false;
+        g.static_reset.store(false, std::memory_order_release);
         ++g.static_generation;
+    }
+    const bool dirty_samplers = g.samplers_dirty.exchange(false, std::memory_order_acq_rel);
+    const bool dirty_render = g.render_config_dirty.exchange(false, std::memory_order_acq_rel);
+    if (dirty_samplers || dirty_render) {
+        QueueWaitIdle();
+        if (dirty_samplers) {
+            for (auto& [key, sampler] : g.game_samplers) {
+                if (sampler) vk.vkDestroySampler(g.device, sampler, nullptr);
+            }
+            g.game_samplers.clear();
+            ++g.sampler_cache_gen;
+            std::printf("[RENDER] rebuilt game samplers for live anisotropy change\n");
+        }
+        if (dirty_render) {
+            u32 out_w = 1920, out_h = 1080, pct = 100;
+            bool fill = false;
+            {
+                std::lock_guard cfg_lock(g_render_cfg_mutex);
+                out_w = g_render_out_w;
+                out_h = g_render_out_h;
+                pct = g_render_scale_pct;
+                fill = g_fill_screen;
+            }
+            float tx = 1.0f, ty = 1.0f, cx = 1.0f, cy = 1.0f;
+            u32 render_w = 1920, render_h = 1080;
+            ComputeRenderScale(out_w, out_h, pct, fill, &tx, &ty, &cx, &cy, &render_w, &render_h);
+            const float cur_cx = g_camera_scale_x.load(std::memory_order_relaxed);
+            const float cur_cy = g_camera_scale_y.load(std::memory_order_relaxed);
+            if (std::fabs(tx - g_target_scale_x) > 1e-5f || std::fabs(ty - g_target_scale_y) > 1e-5f ||
+                std::fabs(cx - cur_cx) > 1e-5f || std::fabs(cy - cur_cy) > 1e-5f) {
+                g_target_scale_x = tx;
+                g_target_scale_y = ty;
+                g_camera_scale_x.store(cx, std::memory_order_relaxed);
+                g_camera_scale_y.store(cy, std::memory_order_relaxed);
+                g_configured_render_size.store((static_cast<u64>(render_w) << 32) | render_h, std::memory_order_relaxed);
+                g_presented_render_size.store(0, std::memory_order_relaxed);
+                u32 rebuilt = 0;
+                for (auto it = g.targets.begin(); it != g.targets.end(); ) {
+                    if (ScreenFamilyTarget(it->second.game_width, it->second.game_height)) {
+                        DestroyRenderTarget(it->second);
+                        it = g.targets.erase(it);
+                        ++rebuilt;
+                    } else {
+                        ++it;
+                    }
+                }
+                g.target_by_address.clear();
+                for (auto& [key, target] : g.targets) {
+                    g.target_by_address[target.address] = &target;
+                }
+                ++g.target_cache_gen;
+                g.last_screen = nullptr;
+                g_depth_snap.valid = false;
+                g_taa.history_valid = false;
+                g_ffx.reset = true;
+                g_xess.reset = true;
+                g_hdr_frame = HdrFrame{};
+                g_have_previous_camera = false;
+                std::printf("[RENDER] live render resolution -> %ux%u (scale %.3f x %.3f, camera x %.3f y %.3f, rebuilt %u targets)\n",
+                            render_w, render_h, tx, ty, cx, cy, rebuilt);
+            }
+        }
     }
 
     VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -8014,9 +8614,35 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     if (!present_locked) {
         lock.unlock();
     }
+    double pace_wait_ms = 0.0;
+    if (pace_deadline_ns) {
+        const auto pace_start = std::chrono::steady_clock::now();
+        const auto deadline = std::chrono::steady_clock::time_point(std::chrono::nanoseconds(pace_deadline_ns));
+        if (deadline > pace_start) {
+            constexpr auto kSpin = std::chrono::microseconds(2000);
+            if (deadline > pace_start + kSpin) {
+                std::this_thread::sleep_until(deadline - kSpin);
+            }
+            while (std::chrono::steady_clock::now() < deadline) {
+                YieldProcessor();
+            }
+            pace_wait_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pace_start).count();
+        }
+        lap_start = std::chrono::steady_clock::now();
+    }
+    g.last_pace_wait_ms.store(pace_wait_ms, std::memory_order_relaxed);
     {
         std::lock_guard queue_lock(g_queue_mutex);
         result = vk.vkQueuePresentKHR(g.queue, &present);
+    }
+    {
+        const auto present_done = std::chrono::steady_clock::now();
+        if (g.last_present_time.time_since_epoch().count()) {
+            g.last_present_interval_ms.store(
+                std::chrono::duration<double, std::milli>(present_done - g.last_present_time).count(),
+                std::memory_order_relaxed);
+        }
+        g.last_present_time = present_done;
     }
     if (!present_locked) {
         lock.lock();
@@ -8394,12 +9020,13 @@ bool VulkanRenderer::RegisterGamePair(u64 key, const GamePairLayout& layout) {
     }
     const TimedLock lock(g.mutex);
     g.game_pairs[key] = std::move(pair);
+    g.pair_cache_ptr = nullptr;
     return true;
 }
 
 bool VulkanRenderer::QueueDepthSampleDump(u64 address, DepthSampleSink sink) {
     const TimedLock lock(g.mutex);
-    if (!g.active || !g.game_shaders || !g.depth_samples || g.queued_depth_dumps.size() >= 2 * kMaxDrawsPerFrame) return false;
+    if (!g.active || !g.game_shaders || !g.depth_samples[0] || g.queued_depth_dumps.size() >= 2 * kMaxDrawsPerFrame) return false;
     g.queued_depth_dumps.push_back({g.queue_game.size(), address, sink});
     return true;
 }
@@ -8455,18 +9082,30 @@ bool VulkanRenderer::SelftestDepthSamples() {
     return DrawFrame() && DrawFrame() && results[1] != ~0ull && results[1] > results[0] && results[2] == results[1];
 }
 
-bool VulkanRenderer::QueueGameDraw(const GameDraw& draw) {
+bool VulkanRenderer::QueueGameDraw(const GameDraw& draw, u64* out_storage_offsets, u64* out_vertex_offsets,
+                                   u64* out_index_offset) {
     const TimedLock lock(g.mutex);
     if (!g.active || !g.game_shaders || g.queue_game.size() >= kMaxDrawsPerFrame || draw.attribute_count > 16 || draw.binding_count > 8 ||
         draw.buffer_count > 24 || draw.image_count > 16 || draw.sampler_count > 16 || draw.color_count > 8 ||
         (!draw.color_count && !draw.has_depth) || static_cast<u32>(draw.primitive) > DrawCall::kPointList) {
         return false;
     }
-    const auto pair = g.game_pairs.find(draw.pair);
-    if (pair == g.game_pairs.end()) {
-        return false;
+    const State::GamePair* pair_ptr = nullptr;
+    if (g.pair_cache_ptr && g.pair_cache_key == draw.pair) {
+        pair_ptr = g.pair_cache_ptr;
+    } else {
+        const auto pair = g.game_pairs.find(draw.pair);
+        if (pair == g.game_pairs.end()) {
+            return false;
+        }
+        pair_ptr = &pair->second;
+        g.pair_cache_key = draw.pair;
+        g.pair_cache_ptr = pair_ptr;
     }
-    // Fase 28: o draw e montado direto na fila (a estrutura tem ~1,6 KiB; antes era copiada inteira)
+    if (g.queue_game.capacity() < 4096) {
+        g.queue_game.reserve(4096);
+    }
+    // Fase 28: o draw e montado direto na fila (sem zero-init de ~1.9 KiB por draw)
     g.queue_game.emplace_back();
     State::QueuedGame& queued = g.queue_game.back();
     struct Rollback {
@@ -8477,9 +9116,13 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw) {
             }
         }
     } rollback;
-    queued.pair = &pair->second;
+    queued.pair = pair_ptr;
     queued.pair_key = draw.pair;
     queued.count_depth_samples = draw.count_depth_samples;
+    queued.depth = nullptr;
+    queued.buffer_count = 0;
+    queued.image_count = 0;
+    queued.sampler_count = 0;
     // ---- alvos ----
     for (u32 i = 0; i < draw.color_count; ++i) {
         queued.colors[i] = GetTarget(draw.colors[i], false);
@@ -8513,7 +9156,7 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw) {
     }
     bool pipeline_pending = false;
     queued.pipeline_key = 0;
-    queued.pipeline = GetGamePipeline(draw, pair->second, queued.colors, queued.depth, &queued.pipeline_key, &pipeline_pending);
+    queued.pipeline = GetGamePipeline(draw, *pair_ptr, queued.colors, queued.depth, &queued.pipeline_key, &pipeline_pending);
     queued.fixed = MakeFixedState(draw, queued.depth != nullptr);
     if (!queued.pipeline && !pipeline_pending) {
         return false;
@@ -8524,27 +9167,31 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw) {
     // ---- geometria: um trecho do anel por buffer de vertices; indices do jogo, ou gerados ----
     const bool quads = draw.primitive == DrawCall::kQuadList;
     const bool static_indices = draw.index_static_offset != ~0ull && !quads;
-    const bool has_indices = draw.index_data || static_indices;
+    const bool ring_indices = !static_indices && draw.index_ring_offset != ~0ull && !quads;
+    const bool has_indices = draw.index_data || static_indices || ring_indices;
     const u32 source_count = has_indices ? draw.index_count : draw.vertex_count;
     const u32 out_count = quads ? source_count / 4 * 6 : source_count;
     const bool indexed = has_indices || quads;
     const u32 index_size = (has_indices && !quads) ? draw.index_size : 4;
-    const u64 index_bytes = indexed && !static_indices ? static_cast<u64>(out_count) * index_size : 0;
+    const u64 index_bytes = indexed && !static_indices && !ring_indices ? static_cast<u64>(out_count) * index_size : 0;
     u64 vertex_bytes = 0;
     for (u32 i = 0; i < draw.binding_count; ++i) {
         const bool is_static = draw.bindings[i].static_offset != ~0ull;
-        if ((!draw.bindings[i].data && !is_static) || !draw.bindings[i].stride || !draw.bindings[i].bytes) {
+        const bool is_ring_cached = !is_static && draw.bindings[i].ring_offset != ~0ull;
+        if ((!draw.bindings[i].data && !is_static && !is_ring_cached) || !draw.bindings[i].stride || !draw.bindings[i].bytes) {
             return false;
         }
-        if (!is_static && draw.bindings[i].bytes + 16 > RingMaxAllocation(kVertexRingBytes)) {
+        if (!is_static && !is_ring_cached && draw.bindings[i].bytes + 16 > RingMaxAllocation(kVertexRingBytes)) {
             ++g.ring_rejected; // Fase 54f: um buffer so maior que 1/16 do anel
             return false;
         }
-        vertex_bytes += is_static ? 0 : draw.bindings[i].bytes + 16;
+        vertex_bytes += (is_static || is_ring_cached) ? 0 : draw.bindings[i].bytes + 16;
     }
     u64 storage_bytes = 0;
     for (u32 i = 0; i < draw.buffer_count; ++i) {
-        storage_bytes += draw.buffers[i].bytes + 256;
+        if (draw.buffers[i].storage_offset == ~0ull && draw.buffers[i].data && draw.buffers[i].bytes) {
+            storage_bytes += draw.buffers[i].bytes + 256;
+        }
     }
     // Fase 54f: metade de cada anel por frame (o frame anterior ainda esta sendo lido pela GPU)
     if (!out_count || index_bytes + 8 > RingMaxAllocation(kIndexRingBytes) ||
@@ -8552,6 +9199,16 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw) {
         g.frame_index_bytes + index_bytes + 8 > RingFrameBudget(kIndexRingBytes, kIndexReserved) ||
         g.frame_storage_bytes + storage_bytes > RingFrameBudget(kStorageRingBytes, kZeroBytes)) {
         ++g.ring_rejected; // nao cabe no que resta dos aneis para este frame
+        static u32 ring_rej_logged = 0;
+        if (ring_rej_logged++ < 10) {
+            std::printf("[VULKAN] ring_rejected: vtx %.1f/%.1f MB, idx %.1f/%.1f MB, stg %.1f/%.1f MB (draws=%zu)\n",
+                        (g.frame_vertex_bytes + vertex_bytes) / 1048576.0,
+                        RingFrameBudget(kVertexRingBytes, kWhiteBytes) / 1048576.0,
+                        (g.frame_index_bytes + index_bytes + 8) / 1048576.0,
+                        RingFrameBudget(kIndexRingBytes, kIndexReserved) / 1048576.0,
+                        (g.frame_storage_bytes + storage_bytes) / 1048576.0,
+                        RingFrameBudget(kStorageRingBytes, kZeroBytes) / 1048576.0, g.queue_game.size());
+        }
         return false;
     }
     g.frame_vertex_bytes += vertex_bytes;
@@ -8564,10 +9221,17 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw) {
             // buffers estaticos, que estao inteiros, compensam avancando o inicio
             queued.vertex_offsets[i] = draw.bindings[i].static_offset +
                                        (draw.bindings[i].per_instance ? 0ull : static_cast<u64>(draw.first_vertex) * draw.bindings[i].stride);
+            if (out_vertex_offsets) out_vertex_offsets[i] = ~0ull;
+            continue;
+        }
+        if (draw.bindings[i].ring_offset != ~0ull) {
+            queued.vertex_offsets[i] = draw.bindings[i].ring_offset;
+            if (out_vertex_offsets) out_vertex_offsets[i] = ~0ull;
             continue;
         }
         queued.vertex_offsets[i] = RingAllocate(g.vertices, draw.bindings[i].bytes, 4, kWhiteBytes);
         std::memcpy(g.vertices.mapped + queued.vertex_offsets[i], draw.bindings[i].data, draw.bindings[i].bytes);
+        if (out_vertex_offsets) out_vertex_offsets[i] = queued.vertex_offsets[i];
     }
     queued.binding_count = draw.binding_count;
     queued.indexed = indexed;
@@ -8575,8 +9239,12 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw) {
     queued.instance_count = std::max(1u, draw.instance_count);
     queued.base_vertex = draw.base_vertex - static_cast<s32>(draw.first_vertex);
     queued.index_static = static_indices;
+    if (out_index_offset) *out_index_offset = ~0ull;
     if (static_indices) {
         queued.index_offset = draw.index_static_offset;
+        queued.index_type = index_size == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    } else if (ring_indices) {
+        queued.index_offset = draw.index_ring_offset;
         queued.index_type = index_size == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     } else if (indexed) {
         queued.index_offset = RingAllocate(g.indices, index_bytes, 4, kIndexReserved);
@@ -8584,6 +9252,7 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw) {
         u8* out = g.indices.mapped + queued.index_offset;
         if (!quads) {
             std::memcpy(out, draw.index_data, index_bytes);
+            if (out_index_offset) *out_index_offset = queued.index_offset;
         } else {
             u32* out32 = reinterpret_cast<u32*>(out);
             for (u32 q = 0; q < source_count / 4; ++q) {
@@ -8597,22 +9266,30 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw) {
             }
         }
     }
-    g.bytes_uploaded += vertex_bytes + index_bytes;
+    g.pending_bytes_uploaded += vertex_bytes + index_bytes;
     // ---- constantes ----
     const u64 alignment = std::max<u64>(16, g.properties.limits.minStorageBufferOffsetAlignment);
     for (u32 i = 0; i < draw.buffer_count; ++i) {
         const GameDraw::Buffer& buffer = draw.buffers[i];
         auto& out = queued.buffers[queued.buffer_count++];
         out.binding = buffer.binding;
+        if (buffer.storage_offset != ~0ull && buffer.bytes && buffer.bytes <= kStorageRingBytes / 16) {
+            out.offset = buffer.storage_offset;
+            out.bytes = (buffer.bytes + 3ull) & ~3ull;
+            if (out_storage_offsets) out_storage_offsets[i] = out.offset;
+            continue;
+        }
         if (!buffer.data || !buffer.bytes || buffer.bytes > kStorageRingBytes / 16) {
             out.offset = 0; // zeros
             out.bytes = kZeroBytes;
+            if (out_storage_offsets) out_storage_offsets[i] = ~0ull;
             continue;
         }
         out.bytes = (buffer.bytes + 3ull) & ~3ull;
         out.offset = RingAllocate(g.storage, out.bytes, alignment, kZeroBytes);
         std::memcpy(g.storage.mapped + out.offset, buffer.data, buffer.bytes);
-        g.bytes_uploaded += buffer.bytes;
+        if (out_storage_offsets) out_storage_offsets[i] = out.offset;
+        g.pending_bytes_uploaded += buffer.bytes;
     }
     // ---- texturas: alvo de render do jogo, textura enviada, ou branco do tipo que o shader declara ----
     bool textured = false;
@@ -8626,12 +9303,21 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw) {
         out.texture_key = 0;
         out.source_key = image.texture_key;
         out.view_type = image.view_type;
-        out.view = image.view_type >= 1 && image.view_type <= 3 ? g.fallback_views[image.view_type] : g.textures[0].view;
+        out.view = VK_NULL_HANDLE;
         if (image.target_address) {
-            if (const auto target = g.target_by_address.find(image.target_address); target != g.target_by_address.end()) {
+            State::RenderTarget* tptr = nullptr;
+            auto& ac = g.target_addr_cache[(image.target_address >> 8) & 127];
+            if (ac.gen == g.target_cache_gen && ac.addr == image.target_address) {
+                tptr = ac.target;
+            } else {
+                const auto found = g.target_by_address.find(image.target_address);
+                tptr = found != g.target_by_address.end() ? found->second : nullptr;
+                ac = {g.target_cache_gen, image.target_address, tptr};
+            }
+            if (tptr) {
                 if (image.view_type == 0) {
-                    out.target = target->second;
-                    out.view = target->second->sample_view ? target->second->sample_view : target->second->view;
+                    out.target = tptr;
+                    out.view = tptr->sample_view ? tptr->sample_view : tptr->view;
                     if (image.opaque_screen_snapshot && !out.target->depth && draw.color_count == 1 &&
                         out.target->game_width == draw.colors[0].width && out.target->game_height == draw.colors[0].height) {
                         if (!out.target->opaque_sample_view) {
@@ -8646,9 +9332,9 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw) {
                         if (out.target->opaque_sample_view) out.view = out.target->opaque_sample_view;
                     }
                     textured = true;
-                } else if (image.view_type == 2 && TargetArrayView(target->second)) {
-                    out.target = target->second;
-                    out.view = target->second->array_view;
+                } else if (image.view_type == 2 && TargetArrayView(tptr)) {
+                    out.target = tptr;
+                    out.view = tptr->array_view;
                     out.array = true;
                     textured = true;
                 }
@@ -8660,6 +9346,9 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw) {
             ++queued.pending_images;
             textured = true;
         }
+        if (!out.view) {
+            out.view = image.view_type >= 1 && image.view_type <= 3 ? g.fallback_views[image.view_type] : g.white_view;
+        }
     }
     for (u32 i = 0; i < draw.sampler_count; ++i) {
         const GameDraw::Sampler& sm = draw.samplers[i];
@@ -8667,26 +9356,26 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw) {
                                                    {sm.wrap_u, sm.wrap_v, sm.point ? 1u : 0u, sm.compare, sm.border, sm.lod, sm.filter}};
     }
     std::memcpy(queued.push, draw.push, sizeof(queued.push));
-    g.textured_draws += textured;
+    g.pending_textured_draws += textured;
     queued.viewport = {draw.viewport[0], draw.viewport[1], draw.viewport[2], draw.viewport[3], draw.viewport[4], draw.viewport[5]};
     queued.scissor = {{std::max(0, draw.scissor[0]), std::max(0, draw.scissor[1])},
                       {static_cast<u32>(std::max(0, draw.scissor[2] - std::max(0, draw.scissor[0]))),
                        static_cast<u32>(std::max(0, draw.scissor[3] - std::max(0, draw.scissor[1])))}};
     std::memcpy(queued.blend_constants, draw.blend_constants, sizeof(queued.blend_constants));
     rollback.keep = true;
-    ++g.draws_queued;
-    ++g.game_draws;
+    ++g.pending_draws_queued;
+    ++g.pending_game_draws;
     return true;
 }
 
 u64 VulkanRenderer::StaticUpload(const void* data, u64 bytes) {
     const TimedLock lock(g.mutex);
-    if (!g.active || !data || !bytes || g.static_reset) {
+    if (!g.active || !data || !bytes || g.static_reset.load(std::memory_order_relaxed)) {
         return ~0ull;
     }
     const u64 offset = (g.statics.head + 15) & ~15ull;
     if (offset + bytes > g.statics.size) {
-        g.static_reset = true; // esvaziado no fim do proximo frame; ate la, tudo vai pelo anel
+        g.static_reset.store(true, std::memory_order_release); // esvaziado no fim do proximo frame; ate la, tudo vai pelo anel
         return ~0ull;
     }
     std::memcpy(g.statics.mapped + offset, data, bytes);
@@ -8712,10 +9401,8 @@ void VulkanRenderer::RequestReadback(u64 address, u32 width, u32 height) {
     const TimedLock lock(g.mutex);
     for (u32 i = 0; i < g.readback_count; ++i) {
         if (g.readbacks[i].address == address) {
-            if (!g.readbacks[i].pending) {
-                g.readbacks[i].width = width;
-                g.readbacks[i].height = height;
-            }
+            g.readbacks[i].width = width;
+            g.readbacks[i].height = height;
             return;
         }
     }
@@ -8729,21 +9416,22 @@ u32 VulkanRenderer::CollectReadbacks(ReadbackSink sink) {
     if (!g.active || !g.readback.mapped) {
         return 0;
     }
+    const u32 slot = g.frame_slot;
     bool any = false;
-    for (u32 i = 0; i < g.readback_count; ++i) {
-        any |= g.readbacks[i].pending;
+    for (u32 i = 0; i < 8; ++i) {
+        any |= g.readback_slots[slot][i].pending;
     }
-    // os bytes so valem depois de o frame que os copiou terminar na GPU
-    if (!any || vk.vkWaitForFences(g.device, 1, &g.in_flight, VK_TRUE, 250'000'000ull) != VK_SUCCESS) {
+    // os bytes so valem depois de o frame deste slot terminar na GPU
+    if (!any || vk.vkWaitForFences(g.device, 1, &g.in_flight[slot], VK_TRUE, 250'000'000ull) != VK_SUCCESS) {
         return 0;
     }
     u32 delivered = 0;
-    for (u32 i = 0; i < g.readback_count; ++i) {
-        State::Readback& readback = g.readbacks[i];
+    for (u32 i = 0; i < 8; ++i) {
+        State::Readback& readback = g.readback_slots[slot][i];
         if (readback.pending) {
             readback.pending = false;
-            sink(readback.address, static_cast<const unsigned char*>(g.readback.mapped) + i * 256ull, readback.width, readback.height,
-                 readback.bytes_per_pixel);
+            sink(readback.address, static_cast<const unsigned char*>(g.readback.mapped) + (slot * 8ull + i) * 256ull, readback.width,
+                 readback.height, readback.bytes_per_pixel);
             ++delivered;
         }
     }
@@ -9049,7 +9737,7 @@ bool VulkanRenderer::UploadTextureFromWorker(u64 key, const TextureData& data, u
         if (!g.frame_staging.mapped) {
             return FinishTexture(key, data, *objects);
         }
-        if (offset + data.bytes > kFrameStagingHalf) {
+        if (offset + data.bytes > kFrameStagingSlice) {
             use_temp = true; // Fase 59: nao coube no staging do frame -> buffer temporario (abaixo, fora do lock)
         }
     }
@@ -9067,11 +9755,11 @@ bool VulkanRenderer::UploadTextureFromWorker(u64 key, const TextureData& data, u
             return true;
         }
         const u64 offset = (g.frame_head + 15) & ~15ull;
-        if (offset + data.bytes > kFrameStagingHalf) { // encheu enquanto o lock estava solto
+        if (offset + data.bytes > kFrameStagingSlice) { // encheu enquanto o lock estava solto
             return FinishTexture(key, data, *objects);
         }
         half = g.frame_half;
-        base = half * kFrameStagingHalf + offset;
+        base = half * kFrameStagingSlice + offset;
         g.frame_head = offset + data.bytes;
         VkBufferImageCopy regions[16]{};
         TextureRegions(data, *objects, regions);
@@ -9128,6 +9816,24 @@ u32 VulkanRenderer::TexturesCreated() const {
 
 double VulkanRenderer::LastGpuFrameMs() const {
     return g.last_gpu_ms.load(); // Fase 75: GPU do ultimo quadro terminado (0 = sem timestamps)
+}
+
+void VulkanRenderer::LastGpuSubTimes(double out[4]) const {
+    for (int i = 0; i < 4; ++i) {
+        out[i] = g.last_gpu_sub_ms[i];
+    }
+}
+
+u64 VulkanRenderer::LastFrameRingBytes() const {
+    return g.last_frame_ring_bytes.load();
+}
+
+double VulkanRenderer::LastPresentIntervalMs() const {
+    return g.last_present_interval_ms.load(std::memory_order_relaxed);
+}
+
+double VulkanRenderer::LastPaceWaitMs() const {
+    return g.last_pace_wait_ms.load(std::memory_order_relaxed);
 }
 
 void VulkanRenderer::LastDrawFrameTimes(double out[7]) const {
@@ -9567,9 +10273,7 @@ void VulkanRenderer::SetPrewarmPredicted(bool enabled) {
     g_prewarm_predicted = enabled;
 }
 
-// 1.9.1: resolucao em que o jogo e desenhado (antes de criar qualquer alvo). Por enquanto em 16:9: numa tela de outra
-// proporcao, o maior 16:9 que cabe nela (a imagem do jogo continua 16:9).
-u32 g_render_out_w = 1920, g_render_out_h = 1080, g_render_scale_pct = 100;
+// 1.9.1: resolucao em que o jogo e desenhado (agora com suporte a troca em tempo real no DrawFrame).
 
 bool GameMenuPaused() {
     return g_game_menu_paused.load(std::memory_order_relaxed);
@@ -9640,47 +10344,58 @@ bool VulkanRenderer::NoVsync() const {
     return g_no_vsync.load(std::memory_order_relaxed);
 }
 
+static void ApplyOrDeferRenderConfig() {
+    u32 out_w = 1920, out_h = 1080, pct = 100;
+    bool fill = false;
+    {
+        std::lock_guard cfg_lock(g_render_cfg_mutex);
+        out_w = g_render_out_w;
+        out_h = g_render_out_h;
+        pct = g_render_scale_pct;
+        fill = g_fill_screen;
+    }
+    float tx = 1.0f, ty = 1.0f, cx = 1.0f, cy = 1.0f;
+    u32 render_w = 1920, render_h = 1080;
+    ComputeRenderScale(out_w, out_h, pct, fill, &tx, &ty, &cx, &cy, &render_w, &render_h);
+    g_configured_render_size.store((static_cast<u64>(render_w) << 32) | render_h, std::memory_order_relaxed);
+    if (!g.active) {
+        g_target_scale_x = tx;
+        g_target_scale_y = ty;
+        g_camera_scale_x.store(cx, std::memory_order_relaxed);
+        g_camera_scale_y.store(cy, std::memory_order_relaxed);
+        std::printf("[RENDER] configured %ux%u (scale %.3f x %.3f of 1920x1080, camera x %.3f y %.3f)\n", render_w,
+                    render_h, tx, ty, cx, cy);
+    } else {
+        g.render_config_dirty.store(true, std::memory_order_release);
+    }
+}
+
 void VulkanRenderer::SetRenderScale(u32 percent) {
-    g_render_scale_pct = std::clamp(percent, 25u, 400u);
-    SetRenderResolution(g_render_out_w, g_render_out_h);
+    {
+        std::lock_guard cfg_lock(g_render_cfg_mutex);
+        g_render_scale_pct = std::clamp(percent, 25u, 400u);
+    }
+    ApplyOrDeferRenderConfig();
 }
 
 void VulkanRenderer::SetFillScreen(bool enabled) {
-    g_fill_screen = enabled;
-    SetRenderResolution(g_render_out_w, g_render_out_h);
+    {
+        std::lock_guard cfg_lock(g_render_cfg_mutex);
+        g_fill_screen = enabled;
+    }
+    ApplyOrDeferRenderConfig();
 }
 
 void VulkanRenderer::SetRenderResolution(u32 width, u32 height) {
     if (!width || !height) {
         return;
     }
-    g_render_out_w = width;
-    g_render_out_h = height;
-    // --render-scale: interna = saida x porcentagem (acima de 100 = supersampling; abaixo = para o upscaler)
-    u32 w = static_cast<u32>(static_cast<u64>(width) * g_render_scale_pct / 100);
-    u32 h = static_cast<u32>(static_cast<u64>(height) * g_render_scale_pct / 100);
-    g_camera_scale_x = g_camera_scale_y = 1.0f;
-    const u64 wide = static_cast<u64>(w) * 9, tall = static_cast<u64>(h) * 16;
-    if (g_fill_screen && wide != tall) {
-        // r = proporcao da tela / 16:9. Ultrawide (r > 1): o x do recorte encolhe (Hor+). Mais estreita: o y (Vert-).
-        const float r = static_cast<float>(wide) / static_cast<float>(tall);
-        if (r > 1.0f) {
-            g_camera_scale_x = 1.0f / r;
-        } else {
-            g_camera_scale_y = r;
-        }
-    } else if (wide > tall) {
-        w = (h * 16 + 4) / 9;
-    } else {
-        h = (w * 9 + 8) / 16;
+    {
+        std::lock_guard cfg_lock(g_render_cfg_mutex);
+        g_render_out_w = width;
+        g_render_out_h = height;
     }
-    g_target_scale_x = std::clamp(static_cast<float>(w) / 1920.0f, 0.25f, 4.0f);
-    g_target_scale_y = std::clamp(static_cast<float>(h) / 1080.0f, 0.25f, 4.0f);
-    const u32 render_w = static_cast<u32>(std::lround(1920.0f * g_target_scale_x));
-    const u32 render_h = static_cast<u32>(std::lround(1080.0f * g_target_scale_y));
-    g_configured_render_size.store((static_cast<u64>(render_w) << 32) | render_h, std::memory_order_relaxed);
-    std::printf("[RENDER] configured %ux%u (scale %.3f x %.3f of 1920x1080, camera x %.3f y %.3f)\n", render_w,
-                render_h, g_target_scale_x, g_target_scale_y, g_camera_scale_x, g_camera_scale_y);
+    ApplyOrDeferRenderConfig();
 }
 
 bool NeedsSceneCamera() {
@@ -9824,7 +10539,10 @@ int GetAnisotropy() {
 
 void SetAnisotropy(int level) {
     level = level <= 0 ? 0 : level <= 2 ? 2 : level <= 4 ? 4 : level <= 8 ? 8 : 16;
-    g_anisotropy = level;
+    const int prev = g_anisotropy.exchange(level, std::memory_order_relaxed);
+    if (prev != level && g.active) {
+        g.samplers_dirty.store(true, std::memory_order_release);
+    }
     std::printf("[RENDER] anisotropic filtering: %s\n", level ? (std::to_string(level) + "x").c_str() : "game default");
 }
 
@@ -9838,8 +10556,8 @@ bool IsScreenTarget(u32 width, u32 height) {
 }
 
 void CameraAspectScale(float* x, float* y) {
-    *x = g_camera_scale_x;
-    *y = g_camera_scale_y;
+    *x = g_camera_scale_x.load(std::memory_order_relaxed);
+    *y = g_camera_scale_y.load(std::memory_order_relaxed);
 }
 
 void VulkanRenderer::PredictedStats(u32* built, u32* failed) const {
@@ -10136,10 +10854,45 @@ u64 VulkanRenderer::AsyncPipelines() const {
 }
 
 void VulkanRenderer::WaitPreviousFrame() {
-    const TimedLock lock(g.mutex);
-    if (g.active && vk.vkWaitForFences(g.device, 1, &g.in_flight, VK_TRUE, 250'000'000ull) == VK_TIMEOUT) {
+    VkDevice dev = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    {
+        const TimedLock lock(g.mutex);
+        if (!g.active) {
+            return;
+        }
+        dev = g.device;
+        fence = g.in_flight[g.frame_slot];
+    }
+    if (vk.vkWaitForFences(dev, 1, &fence, VK_TRUE, 250'000'000ull) == VK_TIMEOUT) {
+        const TimedLock lock(g.mutex);
         NoteGpuTimeout();
     }
+}
+
+void VulkanRenderer::CommitQueuedFrame() {
+    const TimedLock lock(g.mutex);
+    g.draw_queue_game.clear();
+    g.draw_queue_game.swap(g.queue_game);
+    g.draw_depth_dumps.clear();
+    g.draw_depth_dumps.swap(g.queued_depth_dumps);
+    g.draw_frame_vertex_bytes = g.frame_vertex_bytes;
+    g.draw_frame_index_bytes = g.frame_index_bytes;
+    g.draw_frame_storage_bytes = g.frame_storage_bytes;
+    g.frame_vertex_bytes = g.frame_index_bytes = g.frame_storage_bytes = 0;
+    if (g.pending_draws_queued) {
+        g.bytes_uploaded.fetch_add(g.pending_bytes_uploaded, std::memory_order_relaxed);
+        g.textured_draws.fetch_add(g.pending_textured_draws, std::memory_order_relaxed);
+        g.draws_queued.fetch_add(g.pending_draws_queued, std::memory_order_relaxed);
+        g.game_draws.fetch_add(g.pending_game_draws, std::memory_order_relaxed);
+        g.pending_bytes_uploaded = g.pending_textured_draws = g.pending_draws_queued = g.pending_game_draws = 0;
+    }
+    g.draw_queue_committed = true;
+}
+
+bool VulkanRenderer::HasPendingReset() const {
+    return g.samplers_dirty.load(std::memory_order_relaxed) || g.render_config_dirty.load(std::memory_order_relaxed) ||
+           g.static_reset.load(std::memory_order_acquire);
 }
 
 u64 VulkanRenderer::FramesSkipped() const {

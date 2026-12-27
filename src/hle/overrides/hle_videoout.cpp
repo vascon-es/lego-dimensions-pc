@@ -14,6 +14,7 @@
 #include "hle/overrides/hle_videoout.h"
 #include "runtime/multiplayer.h"
 #include "runtime/mp_net.h"
+#include "runtime/perf_profiler.h"
 #include "render/vulkan_backend.h"
 #include "runtime/lang.h"
 #include "hle/trophy_manager.h"
@@ -123,6 +124,7 @@ std::atomic<bool> g_window_started{false}; // Fase 42: aberta antes do jogo pela
 int g_flip_rate = 0; // 0 = 60 Hz, 1 = 30 Hz, 2 = 20 Hz
 std::atomic<bool> g_force_60hz{true}; // padrao 60 FPS no PC
 std::atomic<bool> g_unlocked_fps{false}; // FPS desbloqueado
+std::atomic<u64> g_vsync_tick_ns{0};     // steady_clock ns of the last 60/30 Hz VSync tick
 std::atomic<int> g_blank_frequency{900}; // Padrao 900 Hz
 std::condition_variable g_flip_cv;
 u32 g_width = 1920, g_height = 1080;
@@ -151,6 +153,10 @@ std::atomic<bool> g_start_fullscreen{false};
 std::atomic<u32> g_window_width{1920}, g_window_height{1080};
 bool g_fullscreen = false;
 std::atomic<bool> g_stats_overlay{false};
+std::atomic<bool> g_perf_profiler_open{false};
+std::mutex g_perf_toast_mutex;
+std::string g_perf_toast_text;
+std::chrono::steady_clock::time_point g_perf_toast_until{};
 std::atomic<bool> g_video_menu_open{false};
 std::atomic<bool> g_graphics_from_options{false};
 std::atomic<u64> g_options_last_render{0};
@@ -383,9 +389,9 @@ static int FindOrAddRes(std::vector<MenuRes>& list, const wchar_t* text) {
 
 // F1 / L3+R3 menu
 static std::array<MenuItem, kMenuCount> g_menu_items{{
-    {"WINDOW RES (RESTART)", {}, kMenuResDefault}, // opcoes: g_res_list (InitMenuDefaults)
+    {"WINDOW RES", {}, kMenuResDefault},              // opcoes: g_res_list (InitMenuDefaults)
     {"TARGET UPSCALE RES", {}, 0},                    // opcoes: g_target_list
-    {"RENDER SCALE (RESTART)", {"50%", "67%", "75%", "85%", "100%", "125%", "150%", "200%"}, 4},
+    {"RENDER SCALE", {"50%", "67%", "75%", "85%", "100%", "125%", "150%", "200%"}, 4},
     {"UPSCALER", {"OFF", "FSR 1.0", "FSR 2", "FSR 3", "FSR 4", "INTEL XESS 3.0"}, 1},
     {"ANTI-ALIASING", {"OFF", "TAA X16", "FSR 3 AA", "FSR 4 AA", "XESS NATIVE AA", "SPATIAL AA"}, 0},
     {"DEPTH OF FIELD", {"GAME DEFAULT", "OFF"}, 0},
@@ -393,7 +399,7 @@ static std::array<MenuItem, kMenuCount> g_menu_items{{
     {"PROP DISTANCE", {"100%", "125%", "150%", "200%"}, 0},
     {"TEXTURE FILTERING", {"GAME DEFAULT", "2X ANISOTROPIC", "4X ANISOTROPIC", "8X ANISOTROPIC", "16X ANISOTROPIC"}, 4},
     {"DISPLAY MODE", {"FULLSCREEN", "WINDOWED"}, 0},
-    {"FRAME RATE (RESTART)", {"30 FPS", "60 FPS", "UNLOCKED", "UNLOCKED NO VSYNC"}, 1},
+    {"FRAME RATE", {"30 FPS", "60 FPS", "UNLOCKED", "UNLOCKED NO VSYNC"}, 1},
     {"FPS COUNTER (F10)", {"OFF", "ON"}, 0},
     {"GAMMA", {}, 100},
     {"SHARPNESS", {}, 0},
@@ -918,12 +924,14 @@ static void ApplyAndSaveVideoSettings() {
     }
     HWND hwnd = static_cast<HWND>(WindowHandle());
 
-    // Resolution: the window changes now; the game is drawn at the new resolution from the next start
+    // Resolution: both the window and internal render targets apply live!
+    auto& renderer = render::VulkanRenderer::Instance();
     const int r = g_menu_items[kMenuRes].selected;
     if (r >= 0 && r < static_cast<int>(g_res_list.size())) {
         const MenuRes res = g_res_list[r];
         WriteLauncherIni(L"resolucao", ResIniValue(res).c_str());
         if (res.w != g_window_width || res.h != g_window_height) SetWindowResolution(res.w, res.h);
+        renderer.SetRenderResolution(res.w, res.h);
     }
 
     // Target upscale resolution (applies live!)
@@ -931,20 +939,18 @@ static void ApplyAndSaveVideoSettings() {
     if (tr >= 0 && tr < static_cast<int>(g_target_list.size())) {
         const MenuRes target = g_target_list[tr];
         WriteLauncherIni(L"resolucao_alvo", ResIniValue(target).c_str());
-        render::VulkanRenderer::Instance().SetTargetUpscaleResolution(target.w, target.h);
+        renderer.SetTargetUpscaleResolution(target.w, target.h);
     }
 
-    // Upscaler + Anti-aliasing (both apply live!)
+    // Upscaler + Anti-aliasing + Render Scale (all apply live!)
     static const wchar_t* const kUpStr[] = {L"off", L"fsr1", L"fsr2", L"fsr3", L"fsr4", L"xess"};
     static const wchar_t* const kAaStr[] = {L"off", L"taa", L"fsraa", L"fsraa4", L"xessaa", L"spatial"};
     const int up = g_menu_items[kMenuUpscaler].selected;
     const int aa = g_menu_items[kMenuAA].selected;
 
-    // Os alvos internos sao alocados na inicializacao. Ao escolher um upscaler novo com
-    // escala nativa, sugere Qualidade (67%) quando a resolucao alvo nao for maior que a base.
+    // Ao escolher um upscaler novo com escala nativa, sugere Qualidade (67%) quando a resolucao alvo nao for maior que a base.
     static constexpr int kScales[] = {50, 67, 75, 85, 100, 125, 150, 200};
     int rs = g_menu_items[kMenuRenderScale].selected;
-    auto& renderer = render::VulkanRenderer::Instance();
     const bool fixed_target = tr > 0 && tr < static_cast<int>(g_target_list.size());
     const u32 target_w = fixed_target ? g_target_list[tr].w : g_window_width.load();
     const u32 target_h = fixed_target ? g_target_list[tr].h : g_window_height.load();
@@ -956,6 +962,7 @@ static void ApplyAndSaveVideoSettings() {
         g_menu_items[kMenuRenderScale].selected = rs;
     }
     WriteLauncherIni(L"escala", std::to_wstring(kScales[rs]).c_str());
+    renderer.SetRenderScale(static_cast<u32>(kScales[rs]));
     if (up >= 0 && up < 6) {
         WriteLauncherIni(L"upscaler", kUpStr[up]);
     }
@@ -1037,8 +1044,7 @@ static void ApplyAndSaveVideoSettings() {
     SetStatsOverlay(g_menu_items[kMenuFpsCounter].selected == 1);
 
     g_save_needs_xess_restart = (up == 5 || aa == 4) && !render::XessAvailable();
-    g_save_needs_resolution_restart = g_save_needs_resolution_restart || r != g_graphics_saved[kMenuRes] ||
-                                      rs != g_graphics_saved[kMenuRenderScale];
+    g_save_needs_resolution_restart = false;
     for (size_t i = 0; i < g_graphics_saved.size(); ++i) g_graphics_saved[i] = g_menu_items[i].selected.load();
     g_save_confirm_timer = 90;
     if (g_graphics_from_options) return;
@@ -1102,9 +1108,9 @@ static void InitMenuDefaults() {
     s_init = true;
 
     if (lang::Pt()) {
-        g_menu_items[kMenuRes].label = "RESOLUCAO JANELA (REINICIAR)";
+        g_menu_items[kMenuRes].label = "RESOLUCAO JANELA";
         g_menu_items[kMenuTargetRes].label = "RESOLUCAO ALVO (UPSCALE)";
-        g_menu_items[kMenuRenderScale].label = "ESCALA DE RENDER (REINICIAR)";
+        g_menu_items[kMenuRenderScale].label = "ESCALA DE RENDER";
         g_menu_items[kMenuUpscaler].label = "UPSCALER";
         g_menu_items[kMenuUpscaler].options = {"DESLIGADO", "FSR 1.0", "FSR 2", "FSR 3", "FSR 4", "INTEL XESS 3.0"};
         g_menu_items[kMenuAA].label = "ANTI-ALIASING";
@@ -2768,6 +2774,25 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             ToggleImageSettingsMenu();
             return 0;
         }
+        if (wparam == VK_F7 && !(lparam & (1 << 30))) {
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (ctrl) {
+                std::string saved_path;
+                const bool ok = runtime::perf_profiler::SaveReport(&saved_path);
+                std::lock_guard lock(g_perf_toast_mutex);
+                g_perf_toast_text = ok ? ("SAVED " + saved_path) : "SAVE FAILED";
+                g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            } else if (shift) {
+                runtime::perf_profiler::Reset();
+                std::lock_guard lock(g_perf_toast_mutex);
+                g_perf_toast_text = "STATS RESET";
+                g_perf_toast_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            } else {
+                g_perf_profiler_open.store(!g_perf_profiler_open.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            }
+            return 0;
+        }
         if (wparam == VK_F8 && !(lparam & (1 << 30))) {
             ToggleAchievementsMenu();
             return 0;
@@ -3119,20 +3144,32 @@ void VsyncThread() {
             continue;
         }
 
-        int rate;
+        int rate = 0;
         {
-            std::lock_guard lock(g_mutex);
+            std::unique_lock lock(g_mutex);
+            g_flip_cv.wait(lock, [] { return !g_pending.empty() || g_unlocked_fps.load(std::memory_order_relaxed); });
+            if (g_unlocked_fps.load(std::memory_order_relaxed) || g_pending.empty()) {
+                continue;
+            }
             rate = g_force_60hz.load(std::memory_order_relaxed) ? 0 : g_flip_rate;
         }
+        // True 60 Hz base clock (16.667 ms * (rate + 1): 60 FPS for rate=0, 30 FPS for rate=1).
+        // Hybrid sleep + short spin avoids Windows timer jitter without wasting CPU when idle.
+        const auto period = std::chrono::nanoseconds(16'666'667) * (rate + 1);
         const auto now = std::chrono::steady_clock::now();
-        if (next < now) {
+        if (next + period <= now) {
             next = now;
+        } else {
+            next += period;
+            constexpr auto kSpinMargin = std::chrono::microseconds(2000);
+            if (next > now + kSpinMargin) {
+                std::this_thread::sleep_until(next - kSpinMargin);
+            }
+            while (!g_unlocked_fps.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < next) {
+                YieldProcessor();
+            }
         }
-        const int hz = g_blank_frequency.load(std::memory_order_relaxed);
-        const int effective_hz = hz > 0 ? hz : 900;
-        const int period_us = std::max(500, 1000000 / effective_hz);
-        next += std::chrono::microseconds(period_us) * (rate + 1);
-        std::this_thread::sleep_until(next);
+        g_vsync_tick_ns.store(static_cast<u64>(next.time_since_epoch().count()), std::memory_order_release);
 
         std::vector<FlipListener> listeners;
         s64 event_data = 0;
@@ -3328,6 +3365,20 @@ void SetUnlockedFps(bool enabled) {
 
 bool IsUnlockedFps() {
     return g_unlocked_fps.load(std::memory_order_relaxed);
+}
+
+u32 TargetFpsCap() {
+    if (g_unlocked_fps.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    return g_force_60hz.load(std::memory_order_relaxed) ? 60u : 30u;
+}
+
+u64 LastVsyncTickNs() {
+    if (g_unlocked_fps.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    return g_vsync_tick_ns.load(std::memory_order_acquire);
 }
 
 void SetBlankFrequency(int hz) {
@@ -4487,7 +4538,7 @@ void QueueStatsOverlay() {
         s_welcome_since = now;
     }
     const bool show_welcome = s_welcome_done && now - s_welcome_since < std::chrono::seconds(12);
-    if (!g_stats_overlay.load() && !g_video_menu_open.load() && !g_image_menu_open.load() &&
+    if (!g_stats_overlay.load() && !g_perf_profiler_open.load() && !g_video_menu_open.load() && !g_image_menu_open.load() &&
         !g_achievements_overlay_open.load() && !g_logs_overlay_open.load() && !has_toast &&
         tags.empty() && !g_mp_panel_open.load() && !g_mp_chat_typing && !show_refused && !show_chat && !show_welcome) {
         return;
@@ -4586,6 +4637,323 @@ void QueueStatsOverlay() {
             const float py = gy1 - (gy1 - gy0) * t;
             c.Rect(px, py - p * 0.5f, px + (gx1 - gx0) / kFrames + 0.5f, py + p * 0.5f, kGray);
         }
+    }
+    if (g_perf_profiler_open.load(std::memory_order_relaxed)) {
+        // Cache the entire profiler overlay geometry and refresh at 10 Hz (VRAM query at 2 Hz),
+        // rendering flat glyphs on the opaque backdrop (no duplicate shadow pass) so F7 has near-zero overhead.
+        static std::vector<LoadingVertex> s_perf_verts;
+        static auto s_perf_time = std::chrono::steady_clock::time_point{};
+        static auto s_vram_time = std::chrono::steady_clock::time_point{};
+        static LONG s_perf_w = 0, s_perf_h = 0;
+        static std::string s_perf_prev_toast;
+        static u64 s_vram_used = 0, s_vram_budget = 0;
+        static bool s_has_vram = false;
+
+        std::string toast;
+        {
+            std::lock_guard lock(g_perf_toast_mutex);
+            if (now < g_perf_toast_until && !g_perf_toast_text.empty()) {
+                toast = g_perf_toast_text;
+            }
+        }
+        const auto snap_now = std::chrono::steady_clock::now();
+        const bool need_rebuild = s_perf_verts.empty() || s_perf_w != client.right || s_perf_h != client.bottom ||
+                                  toast != s_perf_prev_toast ||
+                                  std::chrono::duration<double, std::milli>(snap_now - s_perf_time).count() >= 100.0;
+        if (need_rebuild) {
+        s_perf_time = snap_now;
+        s_perf_w = client.right;
+        s_perf_h = client.bottom;
+        s_perf_prev_toast = toast;
+        s_perf_verts.clear();
+        OverlayCanvas c{s_perf_verts, static_cast<float>(client.right), static_cast<float>(client.bottom)};
+        auto text = [&](const std::string& t, float tx, float ty, float px, u32 col) {
+            c.Glyphs(t, tx, ty, px, col);
+            return tx + TextWidth(t, px);
+        };
+        const auto snap = runtime::perf_profiler::GetSnapshot();
+        const auto& avg = snap.avg;
+        const auto& worst = snap.worst;
+        const float s = std::clamp(static_cast<float>(client.bottom) / 1080.0f, 0.72f, 1.55f);
+        const float pw = std::min(590.0f * s, static_cast<float>(client.right) - 24.0f * s);
+        const float px1 = static_cast<float>(client.right) - 12.0f * s;
+        const float px0 = px1 - pw;
+        const float py0 = 12.0f * s;
+
+        const float f_hdr = 1.65f * s;
+        const float f_sec = 1.25f * s;
+        const float f_row = 1.25f * s;
+        const float f_sm = 1.10f * s;
+        const float row_h = 13.8f * s;
+
+        // Precompute dynamic panel height so the backdrop fits snugly.
+        const float panel_h = 562.0f * s;
+        const float py1 = std::min(py0 + panel_h, static_cast<float>(client.bottom) - 10.0f * s);
+
+        // Backdrop + border
+        c.Rect(px0 - 1.5f * s, py0 - 1.5f * s, px1 + 1.5f * s, py1 + 1.5f * s, Rgba(56, 78, 110, 235));
+        c.Rect(px0, py0, px1, py1, Rgba(11, 15, 23, 228));
+
+        const u32 col_white = Rgba(242, 246, 255);
+        const u32 col_dim = Rgba(150, 164, 188);
+        const u32 col_sec = Rgba(118, 198, 255);
+        const u32 col_game = Rgba(80, 165, 255);
+        const u32 col_submit = Rgba(255, 192, 56);
+        const u32 col_rec = Rgba(218, 118, 255);
+        const u32 col_wait = Rgba(255, 102, 102);
+        const u32 col_gpu = Rgba(48, 232, 214);
+        const u32 col_ok = Rgba(86, 224, 126);
+        const u32 col_warn = Rgba(255, 200, 64);
+        const u32 col_bad = Rgba(255, 86, 86);
+
+        const float lx = px0 + 12.0f * s;
+        const float rx = px1 - 12.0f * s;
+        float y = py0 + 9.0f * s;
+
+        // Header line + toast / key hints
+        text("PERF PROFILER", lx, y, f_hdr, col_white);
+        const std::string hint = toast.empty() ? "[F7] HIDE  [SHF+F7] RST  [CTL+F7] SAVE" : toast;
+        const u32 hint_col = toast.empty() ? col_dim : col_ok;
+        text(hint, rx - TextWidth(hint, f_sm), y + 2.0f * s, f_sm, hint_col);
+        y += 18.0f * s;
+
+        // Summary + Bottleneck pill
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "FPS %5.1f | AVG %5.1f | P99 %5.1f (1%% %4.0f) | MAX %5.1f",
+                      snap.fps, snap.avg_ms, snap.p99_ms, snap.low1_fps, snap.max_ms);
+        text(buf, lx, y + 2.0f * s, f_row, col_white);
+
+        u32 badge_bg = Rgba(34, 84, 52, 240);
+        u32 badge_fg = col_ok;
+        switch (snap.bottleneck) {
+        case runtime::perf_profiler::Bottleneck::kGpu:
+            badge_bg = Rgba(110, 48, 22, 240); badge_fg = Rgba(255, 168, 92); break;
+        case runtime::perf_profiler::Bottleneck::kVsyncPresent:
+        case runtime::perf_profiler::Bottleneck::kFpsCap:
+            badge_bg = Rgba(22, 74, 96, 240); badge_fg = col_gpu; break;
+        case runtime::perf_profiler::Bottleneck::kGnmSubmit:
+            badge_bg = Rgba(98, 72, 18, 240); badge_fg = col_submit; break;
+        case runtime::perf_profiler::Bottleneck::kVkRecord:
+            badge_bg = Rgba(84, 34, 108, 240); badge_fg = col_rec; break;
+        case runtime::perf_profiler::Bottleneck::kGameCpu:
+            badge_bg = Rgba(26, 58, 106, 240); badge_fg = col_game; break;
+        case runtime::perf_profiler::Bottleneck::kHitchStutter:
+            badge_bg = Rgba(120, 26, 26, 245); badge_fg = col_bad; break;
+        default: break;
+        }
+        const std::string badge = snap.bottleneck_label;
+        const float bw = TextWidth(badge, f_sm) + 12.0f * s;
+        c.Rect(rx - bw, y - 1.0f * s, rx, y + 13.0f * s, badge_bg);
+        text(badge, rx - bw + 6.0f * s, y + 2.0f * s, f_sm, badge_fg);
+        y += 18.0f * s;
+
+        // Stacked 180-frame frametime graph + hardware GPU overlay
+        const float gx0 = lx, gx1 = rx, gy0 = y, gy1 = y + 66.0f * s;
+        const float g_max_ms = snap.p99_ms > 30.0 ? 66.7f : 33.3f;
+        c.Rect(gx0, gy0, gx1, gy1, Rgba(18, 24, 36, 235));
+        // Reference lines: 8.3ms (120 FPS), 16.7ms (60 FPS), 33.3ms (30 FPS)
+        auto draw_ref = [&](float ms_val, const char* lbl, u32 col) {
+            if (ms_val > g_max_ms + 0.1f) return;
+            const float ry = gy1 - (gy1 - gy0) * (ms_val / g_max_ms);
+            c.Rect(gx0, ry, gx1, ry + std::max(1.0f, 0.75f * s), col);
+            text(lbl, gx1 - TextWidth(lbl, f_sm * 0.85f) - 3.0f * s, ry - 7.5f * s, f_sm * 0.85f, col);
+        };
+        draw_ref(8.33f, "8.3", Rgba(58, 92, 74, 170));
+        draw_ref(16.67f, "16.7", Rgba(128, 108, 48, 190));
+        if (g_max_ms > 40.0f) {
+            draw_ref(33.33f, "33.3", Rgba(140, 56, 56, 190));
+        }
+        const float gw = gx1 - gx0;
+        const float gh = gy1 - gy0;
+        const u32 gn = snap.graph_count;
+        const float bar_w = gw / static_cast<float>(runtime::perf_profiler::kGraphFrames);
+        for (u32 i = 0; i < gn; ++i) {
+            const auto& b = snap.graph[i];
+            const float bx0 = gx0 + (runtime::perf_profiler::kGraphFrames - gn + i) * bar_w;
+            const float bx1 = bx0 + std::max(1.0f, bar_w - 0.35f);
+            float cur = gy1;
+            auto stack = [&](float ms_seg, u32 col) {
+                if (ms_seg <= 0.01f || cur <= gy0) return;
+                const float h = (ms_seg / g_max_ms) * gh;
+                const float next = std::max(gy0, cur - h);
+                c.Rect(bx0, next, bx1, cur, col);
+                cur = next;
+            };
+            stack(b.game_ms, Rgba(58, 134, 224, 210));
+            stack(b.submit_ms, Rgba(235, 174, 44, 225));
+            stack(b.record_ms, Rgba(190, 92, 235, 225));
+            stack(b.wait_ms, Rgba(210, 74, 88, 200));
+            if (b.gpu_ms > 0.05f) {
+                const float gpy = std::max(gy0, gy1 - (std::min(b.gpu_ms, g_max_ms) / g_max_ms) * gh);
+                c.Rect(bx0, gpy - 0.8f * s, bx1 + 0.4f, gpy + 0.8f * s, col_gpu);
+            }
+        }
+        y = gy1 + 3.0f * s;
+        // Compact legend
+        float leg_x = lx;
+        auto legend_item = [&](const char* name, u32 col) {
+            c.Rect(leg_x, y + 1.5f * s, leg_x + 7.0f * s, y + 7.5f * s, col);
+            leg_x += 9.5f * s;
+            leg_x = text(name, leg_x, y, f_sm * 0.92f, col_dim) + 10.0f * s;
+        };
+        legend_item("GAME", col_game);
+        legend_item("SUBMIT", col_submit);
+        legend_item(avg.threaded ? "RT-WAIT" : "VK-REC/WAIT", avg.threaded ? col_wait : col_rec);
+        legend_item("GPU LINE", col_gpu);
+        y += 14.0f * s;
+
+        // Table column positions
+        const float col_bar_x0 = lx + 158.0f * s;
+        const float col_bar_w = 186.0f * s;
+        const float col_avg_r = rx - 118.0f * s;
+        const float col_max_r = rx - 50.0f * s;
+        const float col_pct_r = rx;
+        const double denom = std::max(1.0, avg.total_ms);
+
+        auto write_r = [&](const std::string& t, float right_x, float ry, float px, u32 col) {
+            text(t, right_x - TextWidth(t, px), ry, px, col);
+        };
+        auto draw_section = [&](const char* title) {
+            c.Rect(lx, y + 1.0f * s, rx, y + 2.0f * s, Rgba(44, 58, 84, 210));
+            y += 4.5f * s;
+            text(title, lx, y, f_sec, col_sec);
+            write_r("AVG MS", col_avg_r, y, f_sm, col_dim);
+            write_r("WORST", col_max_r, y, f_sm, col_dim);
+            write_r("SHARE", col_pct_r, y, f_sm, col_dim);
+            y += 13.0f * s;
+        };
+        auto draw_row = [&](const char* name, double avg_v, double worst_v, u32 bar_col, bool sub_row, double pct_base) {
+            if (y + row_h > py1 - 4.0f * s) return;
+            const u32 lbl_col = sub_row ? col_dim : col_white;
+            text(name, lx + (sub_row ? 8.0f * s : 0.0f), y, f_row, lbl_col);
+            // Bar background + fill
+            const float by0 = y + 1.5f * s, by1 = y + 8.5f * s;
+            c.Rect(col_bar_x0, by0, col_bar_x0 + col_bar_w, by1, Rgba(24, 31, 46, 220));
+            const float frac = static_cast<float>(std::clamp(avg_v / std::max(1.0, pct_base), 0.0, 1.0));
+            if (frac > 0.002f) {
+                c.Rect(col_bar_x0, by0, col_bar_x0 + col_bar_w * frac, by1, bar_col);
+            }
+            // Worst marker tick inside bar
+            const float wfrac = static_cast<float>(std::clamp(worst_v / std::max(1.0, pct_base), 0.0, 1.0));
+            if (wfrac > 0.01f) {
+                const float wx = col_bar_x0 + col_bar_w * wfrac;
+                c.Rect(wx - 1.0f, by0 - 1.0f, wx + 1.0f, by1 + 1.0f, Rgba(255, 255, 255, 190));
+            }
+            char t_avg[24], t_max[24], t_pct[24];
+            std::snprintf(t_avg, sizeof(t_avg), "%5.2f", avg_v);
+            std::snprintf(t_max, sizeof(t_max), "%5.1f", worst_v);
+            const double pct = 100.0 * avg_v / std::max(0.1, pct_base);
+            std::snprintf(t_pct, sizeof(t_pct), "%4.0f%%", std::min(pct, 999.0));
+            const u32 avg_col = (!sub_row && avg_v > 12.0) ? col_warn : col_white;
+            const u32 max_col = worst_v > 25.0 ? col_bad : (worst_v > 12.0 ? col_warn : col_dim);
+            write_r(t_avg, col_avg_r, y, f_row, avg_col);
+            write_r(t_max, col_max_r, y, f_row, max_col);
+            write_r(t_pct, col_pct_r, y, f_row, sub_row ? col_dim : bar_col);
+            y += row_h;
+        };
+
+        // Section 1: CPU / Frame Pipeline
+        draw_section(avg.threaded ? "FRAME PIPELINE (RENDER THREAD: ON)" : "FRAME PIPELINE (SINGLE THREAD)");
+        const double avg_sub_other = std::max(0.0, avg.submit_ms - (avg.submit_lap[0] + avg.submit_lap[1] + avg.submit_lap[2] + avg.submit_lap[3]));
+        const double wrs_sub_other = std::max(0.0, worst.submit_ms - (worst.submit_lap[0] + worst.submit_lap[1] + worst.submit_lap[2] + worst.submit_lap[3]));
+        const double avg_end_tot = avg.end_ms[0] + avg.end_ms[1] + avg.end_ms[2] + avg.end_ms[3] + avg.end_ms[4];
+        const double wrs_end_tot = worst.end_ms[0] + worst.end_ms[1] + worst.end_ms[2] + worst.end_ms[3] + worst.end_ms[4];
+
+        draw_row("TOTAL FRAME", avg.total_ms, worst.total_ms, col_white, false, denom);
+        draw_row("GAME CPU", avg.game_ms, worst.game_ms, col_game, false, denom);
+        draw_row("GNM SUBMIT", avg.submit_ms, worst.submit_ms, col_submit, false, denom);
+        draw_row("STATE + PAIR", avg.submit_lap[0] + avg.submit_lap[1], worst.submit_lap[0] + worst.submit_lap[1], Rgba(210, 154, 48), true, denom);
+        draw_row("GEOMETRY", avg.submit_sub[2], worst.submit_sub[2], Rgba(210, 154, 48), true, denom);
+        draw_row("CONST + PROJ", avg.submit_sub[3], worst.submit_sub[3], Rgba(210, 154, 48), true, denom);
+        draw_row("TEXTURES / T#", avg.submit_sub[4], worst.submit_sub[4], Rgba(210, 154, 48), true, denom);
+        draw_row("QUEUEDRAW", avg.submit_lap[3], worst.submit_lap[3], Rgba(210, 154, 48), true, denom);
+        draw_row("PM4 / DMA / OTH", avg_sub_other, wrs_sub_other, Rgba(180, 130, 44), true, denom);
+        draw_row("RENDER WAIT", avg.render_wait_ms, worst.render_wait_ms, col_wait, false, denom);
+        draw_row("FRAME END (RT)", avg_end_tot, wrs_end_tot, col_rec, false, denom);
+        draw_row("GPU FENCE/PREV", avg.end_ms[1] + avg.draw_frame[2], worst.end_ms[1] + worst.draw_frame[2], Rgba(235, 118, 96), true, denom);
+        draw_row("TEX WAIT+UPLD", avg.end_ms[2] + avg.end_ms[3], worst.end_ms[2] + worst.end_ms[3], Rgba(184, 128, 224), true, denom);
+        draw_row("VK RECORD", avg.draw_frame[4], worst.draw_frame[4], col_rec, true, denom);
+        draw_row("VK SUBMIT", avg.draw_frame[5], worst.draw_frame[5], Rgba(184, 128, 224), true, denom);
+        draw_row("ACQ + PRESENT", avg.draw_frame[3] + avg.draw_frame[6], worst.draw_frame[3] + worst.draw_frame[6], Rgba(92, 198, 232), true, denom);
+        draw_row("PIPE + LOCK", avg.draw_frame[0] + avg.draw_frame[1], worst.draw_frame[0] + worst.draw_frame[1], Rgba(235, 148, 86), true, denom);
+
+        // Section 2: GPU Hardware Timing
+        y += 3.0f * s;
+        draw_section("GPU HARDWARE TIMING (VK TIMESTAMPS)");
+        const double gpu_base = std::max(denom, avg.gpu_ms);
+        draw_row("GPU TOTAL", avg.gpu_ms, worst.gpu_ms, col_gpu, false, gpu_base);
+        draw_row("TEX UPLOADS", avg.gpu_sub[0], worst.gpu_sub[0], Rgba(42, 186, 178), true, gpu_base);
+        draw_row("GAME SCENE", avg.gpu_sub[1], worst.gpu_sub[1], Rgba(42, 186, 178), true, gpu_base);
+        draw_row("UPSCALE / AA", avg.gpu_sub[2], worst.gpu_sub[2], Rgba(42, 186, 178), true, gpu_base);
+        draw_row("PRESENT / UI", avg.gpu_sub[3], worst.gpu_sub[3], Rgba(42, 186, 178), true, gpu_base);
+
+        // Section 3: Stutter / Hitch Causes
+        y += 3.0f * s;
+        c.Rect(lx, y + 1.0f * s, rx, y + 2.0f * s, Rgba(44, 58, 84, 210));
+        y += 5.0f * s;
+        const char* t1_lbl = avg.fps_cap == 60 ? ">18.5MS" : (avg.fps_cap == 30 ? ">36MS" : ">16.7MS");
+        const char* t2_lbl = avg.fps_cap == 30 ? ">42MS" : ">25MS";
+        std::snprintf(buf, sizeof(buf), "HITCHES (N=%llu): %s:%llu  %s:%llu  >50MS:%llu",
+                      static_cast<unsigned long long>(snap.total_frames), t1_lbl, static_cast<unsigned long long>(snap.frames_over_16),
+                      t2_lbl, static_cast<unsigned long long>(snap.frames_over_25), static_cast<unsigned long long>(snap.frames_over_50));
+        text(buf, lx, y, f_sm, snap.frames_over_25 > 0 ? col_warn : col_sec);
+        y += 13.0f * s;
+
+        int order[runtime::perf_profiler::kHitchKinds];
+        for (int k = 0; k < runtime::perf_profiler::kHitchKinds; ++k) order[k] = k;
+        std::sort(order, order + runtime::perf_profiler::kHitchKinds,
+                  [&](int a_idx, int b_idx) { return snap.hitch_peak[a_idx] > snap.hitch_peak[b_idx]; });
+        std::string peaks_line = "PEAK CAUSES(MS): ";
+        int shown_causes = 0;
+        for (int i = 0; i < runtime::perf_profiler::kHitchKinds && shown_causes < 4; ++i) {
+            const int k = order[i];
+            if (snap.hitch_peak[k] < 0.2) break;
+            char item[48];
+            std::snprintf(item, sizeof(item), "%s:%.1f  ", runtime::perf_profiler::kHitchKindNames[k], snap.hitch_peak[k]);
+            peaks_line += item;
+            ++shown_causes;
+        }
+        if (shown_causes == 0) peaks_line += "NONE";
+        text(peaks_line, lx, y, f_sm, shown_causes > 0 ? col_white : col_dim);
+        y += 14.0f * s;
+
+        // Section 4: Workload & Memory Footer
+        c.Rect(lx, y + 1.0f * s, rx, y + 2.0f * s, Rgba(44, 58, 84, 210));
+        y += 5.0f * s;
+        std::snprintf(buf, sizeof(buf), "DRAWS:%u  PASSES:%u  PM4:%u  PEND-TEX:%u  RING:%.1fMB",
+                      avg.draws, avg.passes, avg.pm4_packets, avg.pending_tex_draws, avg.ring_bytes / (1024.0 * 1024.0));
+        text(buf, lx, y, f_sm, col_white);
+        y += 12.5f * s;
+
+        auto& renderer = render::VulkanRenderer::Instance();
+        if (std::chrono::duration<double, std::milli>(snap_now - s_vram_time).count() >= 500.0 || !s_has_vram) {
+            s_has_vram = renderer.VideoMemory(&s_vram_used, &s_vram_budget);
+            s_vram_time = snap_now;
+        }
+        if (s_has_vram) {
+            std::snprintf(buf, sizeof(buf), "VRAM:%llu/%lluMB  TEX:%u(%lluMB,EV:%llu)  PIPES:%u",
+                          static_cast<unsigned long long>(s_vram_used >> 20), static_cast<unsigned long long>(s_vram_budget >> 20),
+                          renderer.TexturesCreated(), static_cast<unsigned long long>(renderer.TextureBytes() >> 20),
+                          static_cast<unsigned long long>(renderer.TexturesEvicted()), renderer.GamePipelines());
+        } else {
+            std::snprintf(buf, sizeof(buf), "TEX:%u(%lluMB,EV:%llu)  PIPES:%u",
+                          renderer.TexturesCreated(), static_cast<unsigned long long>(renderer.TextureBytes() >> 20),
+                          static_cast<unsigned long long>(renderer.TexturesEvicted()), renderer.GamePipelines());
+        }
+        text(buf, lx, y, f_sm, col_dim);
+        y += 12.5f * s;
+
+        u32 rw = 0, rh = 0;
+        renderer.GetPresentedRenderResolution(&rw, &rh);
+        const char* const ups_names[] = {"NONE", "FSR1", "FSR2", "FSR3", "FSR4", "XESS"};
+        const char* const aa_names[] = {"OFF", "TAA", "FSR3AA", "FSR4AA", "XESSAA", "SPATIAL"};
+        std::snprintf(buf, sizeof(buf), "RES:%uX%u  UPS:%s  AA:%s  WRK(MS):DET %.1f TEX %.1f PIP %.1f",
+                      rw, rh, ups_names[std::clamp(renderer.ActiveUpscaler(), 0, 5)],
+                      aa_names[std::clamp(renderer.ActiveAntiAliasing(), 0, 5)],
+                      avg.worker_ms[0], avg.worker_ms[1], avg.worker_ms[2]);
+        text(buf, lx, y, f_sm, col_dim);
+        } // if (need_rebuild)
+        vertices.insert(vertices.end(), s_perf_verts.begin(), s_perf_verts.end());
     }
     auto draw_tabs = [&](float bx0, float by0, float bw, float s, bool image_active) {
         const float ty0 = by0 + 10.0f * s;

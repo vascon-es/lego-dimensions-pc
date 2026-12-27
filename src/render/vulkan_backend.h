@@ -62,9 +62,12 @@ public:
     TimedLock& operator=(const TimedLock&) = delete;
     void unlock() { lock_.unlock(); }
     void lock() {
-        const auto start = std::chrono::steady_clock::now();
-        lock_.lock();
-        HitchClock::Add(HitchClock::kLock, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+        if (!lock_.try_lock()) {
+            const auto start = std::chrono::steady_clock::now();
+            lock_.lock();
+            HitchClock::Add(HitchClock::kLock,
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+        }
     }
 
 private:
@@ -152,16 +155,18 @@ struct GameDraw {
         u32 binding; // indice em `bindings`
     };
     struct VertexBinding {
-        const void* data; // copiado para o anel do frame; nullptr = ja esta no buffer estatico
+        const void* data; // copiado para o anel do frame; nullptr = ja esta no buffer estatico ou ring_offset
         u32 stride;
         u64 bytes;
         u64 static_offset = ~0ull; // posicao devolvida por StaticUpload (cache de geometria)
         bool per_instance = false; // atributos lidos uma vez por instancia
+        u64 ring_offset = ~0ull;   // != ~0ull: ja copiado no g.vertices neste Submit (dedup por frame)
     };
     struct Buffer {
         u32 binding;
-        const void* data; // nullptr = buffer de zeros
+        const void* data; // nullptr = buffer de zeros (ou ja enviado em storage_offset)
         u32 bytes;
+        u64 storage_offset = ~0ull; // != ~0ull: ja copiado no g.storage neste offset (dedup por Submit)
     };
     struct Image {
         u32 binding;
@@ -190,13 +195,14 @@ struct GameDraw {
         TargetFormat format = kTargetRgba8;
     };
     u64 pair = 0;
-    VertexBinding bindings[8]{};
+    VertexBinding bindings[8];
     u32 binding_count = 0;
-    Attribute attributes[16]{};
+    Attribute attributes[16];
     u32 attribute_count = 0;
     u32 vertex_count = 0;             // sem indices: quantos vertices desenhar
-    const void* index_data = nullptr; // nullptr = sem indices (ou indices no buffer estatico)
+    const void* index_data = nullptr; // nullptr = sem indices (ou indices no buffer estatico / index_ring_offset)
     u64 index_static_offset = ~0ull;  // indices ja no buffer estatico (cache de geometria)
+    u64 index_ring_offset = ~0ull;    // != ~0ull: ja copiado no g.indices neste Submit (dedup por frame)
     u32 index_count = 0, index_size = 2;
     s32 base_vertex = 0;
     // Os buffers de vertices copiados para o anel (data != nullptr, por vertice) comecam neste
@@ -204,15 +210,15 @@ struct GameDraw {
     u32 first_vertex = 0;
     u32 instance_count = 1;
     DrawCall::Primitive primitive = DrawCall::kTriangleList;
-    Buffer buffers[24]{};
+    Buffer buffers[24];
     u32 buffer_count = 0;
-    Image images[16]{};
+    Image images[16];
     u32 image_count = 0;
-    Sampler samplers[16]{};
+    Sampler samplers[16];
     u32 sampler_count = 0;
     u8 push[120] = {};
     // ---- alvos e estado (Fase 20) ----
-    Target colors[8]{};
+    Target colors[8];
     u32 color_count = 0;
     bool has_depth = false;
     Target depth{};
@@ -255,7 +261,8 @@ public:
     bool VideoMemory(u64* used, u64* budget) const;
     // Fase 59: texturas esquecidas (sem uso ha ~30 s) descartadas para caber na memoria.
     u64 TexturesEvicted() const;
-    bool QueueGameDraw(const GameDraw& draw);
+    bool QueueGameDraw(const GameDraw& draw, u64* out_storage_offsets = nullptr, u64* out_vertex_offsets = nullptr,
+                       u64* out_index_offset = nullptr);
     using DepthSampleSink = void (*)(u64 address, u64 samples);
     bool QueueDepthSampleDump(u64 address, DepthSampleSink sink);
     bool SelftestDepthSamples();
@@ -307,7 +314,7 @@ public:
     // desatualizado fazem o frame ser pulado (e o swapchain recriado).
     // `display_address`: endereco do buffer de video que o jogo mandou exibir (0 = desconhecido).
     // O alvo de render com esse endereco e copiado para a janela; sem ele, o ultimo alvo grande.
-    bool DrawFrame(u64 display_address = 0);
+    bool DrawFrame(u64 display_address = 0, u64 pace_deadline_ns = 0);
 
     void Shutdown();
     void RequestSwapchainRebuild();
@@ -322,6 +329,8 @@ public:
     // Fase 35: espera o frame anterior terminar na GPU (ate 250 ms). Os envios de textura feitos logo
     // depois nao pagam mais essa espera um a um.
     void WaitPreviousFrame();
+    void CommitQueuedFrame();
+    bool HasPendingReset() const;
     // Fase 29: pipelines criados numa thread propria (o draw fica de fora ate o pipeline chegar).
     void SetAsyncPipelines(bool enabled);
     u64 AsyncPipelines() const;
@@ -385,6 +394,10 @@ public:
     void PredictedStats(u32* built, u32* failed) const; // Fase 77: receitas cujo par de shaders nao foi registrado (fora do pacote AOT)
     std::string DriverStamp() const; // Fase 77: "fabricante dispositivo versao-do-driver caminho-do-exe" (vazio sem Vulkan)
     double LastGpuFrameMs() const;                               // Fase 75: tempo de GPU do ultimo quadro terminado
+    void LastGpuSubTimes(double out[4]) const;                   // 0=uploads, 1=scene, 2=upscale/post, 3=present/UI
+    u64 LastFrameRingBytes() const;
+    double LastPresentIntervalMs() const;
+    double LastPaceWaitMs() const;
     void SavePipelineCache(const char* reason);                 // Fase 70: grava o cache de pipelines do Vulkan (arquivo temporario + troca)
     void SetCurrentLevel(const std::string& name);              // Fase 72: o jogo comecou a carregar esta area
     void PrewarmPriorityProgress(u32* done, u32* total) const; // Fase 72: so os pipelines da area prioritaria

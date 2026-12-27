@@ -1242,18 +1242,49 @@ int main(int argc, char** argv) {
         if (ini_full[0] == L'1') {
             hle::videoout::SetStartFullscreen(true);
         }
-        wchar_t ini_fps[16] = {};
-        GetPrivateProfileStringW(L"launcher", L"fps60", L"1", ini_fps, 16, (root / "launcher.ini").wstring().c_str());
-        if (ini_fps[0] == L'0') {
-            hle::videoout::SetForce60Hz(false);
-            hle::videoout::SetUnlockedFps(false);
-        } else if (ini_fps[0] == L'2') {
-            hle::videoout::SetForce60Hz(true);
-            hle::videoout::SetUnlockedFps(true);
-            render::VulkanRenderer::Instance().SetUnlockedPresent(true); // 1.9.1: sem o teto do VSync
+        wchar_t ini_fps_mode[32] = {};
+        GetPrivateProfileStringW(L"launcher", L"fps", L"", ini_fps_mode, 32, (root / "launcher.ini").wstring().c_str());
+        if (ini_fps_mode[0]) {
+            if (!std::wcscmp(ini_fps_mode, L"30")) {
+                hle::videoout::SetForce60Hz(false);
+                hle::videoout::SetUnlockedFps(false);
+                render::VulkanRenderer::Instance().SetUnlockedPresent(false);
+                render::VulkanRenderer::Instance().SetNoVsync(false);
+            } else if (!std::wcscmp(ini_fps_mode, L"livre")) {
+                hle::videoout::SetForce60Hz(true);
+                hle::videoout::SetUnlockedFps(true);
+                render::VulkanRenderer::Instance().SetUnlockedPresent(true);
+                render::VulkanRenderer::Instance().SetNoVsync(false);
+            } else if (!std::wcscmp(ini_fps_mode, L"livre_sem_vsync")) {
+                hle::videoout::SetForce60Hz(true);
+                hle::videoout::SetUnlockedFps(true);
+                render::VulkanRenderer::Instance().SetUnlockedPresent(true);
+                render::VulkanRenderer::Instance().SetNoVsync(true);
+            } else {
+                hle::videoout::SetForce60Hz(true);
+                hle::videoout::SetUnlockedFps(false);
+                render::VulkanRenderer::Instance().SetUnlockedPresent(false);
+                render::VulkanRenderer::Instance().SetNoVsync(false);
+            }
         } else {
-            hle::videoout::SetForce60Hz(true);
-            hle::videoout::SetUnlockedFps(false);
+            wchar_t ini_fps[16] = {};
+            GetPrivateProfileStringW(L"launcher", L"fps60", L"1", ini_fps, 16, (root / "launcher.ini").wstring().c_str());
+            if (ini_fps[0] == L'0') {
+                hle::videoout::SetForce60Hz(false);
+                hle::videoout::SetUnlockedFps(false);
+                render::VulkanRenderer::Instance().SetUnlockedPresent(false);
+                render::VulkanRenderer::Instance().SetNoVsync(false);
+            } else if (ini_fps[0] == L'2') {
+                hle::videoout::SetForce60Hz(true);
+                hle::videoout::SetUnlockedFps(true);
+                render::VulkanRenderer::Instance().SetUnlockedPresent(true); // 1.9.1: sem o teto do VSync
+                render::VulkanRenderer::Instance().SetNoVsync(false);
+            } else {
+                hle::videoout::SetForce60Hz(true);
+                hle::videoout::SetUnlockedFps(false);
+                render::VulkanRenderer::Instance().SetUnlockedPresent(false);
+                render::VulkanRenderer::Instance().SetNoVsync(false);
+            }
         }
         wchar_t ini_popup[64] = {};
         GetPrivateProfileStringW(L"launcher", L"popup_style", L"ps5", ini_popup, 64, (root / "launcher.ini").wstring().c_str());
@@ -1471,9 +1502,13 @@ int main(int argc, char** argv) {
         } else if (!std::strcmp(argv[i], "--fps60")) {
             hle::videoout::SetForce60Hz(true);
             hle::videoout::SetUnlockedFps(false);
+            render::VulkanRenderer::Instance().SetUnlockedPresent(false);
+            render::VulkanRenderer::Instance().SetNoVsync(false);
         } else if (!std::strcmp(argv[i], "--fps30")) {
             hle::videoout::SetForce60Hz(false);
             hle::videoout::SetUnlockedFps(false);
+            render::VulkanRenderer::Instance().SetUnlockedPresent(false);
+            render::VulkanRenderer::Instance().SetNoVsync(false);
         } else if (!std::strcmp(argv[i], "--fps-unlocked") || !std::strcmp(argv[i], "--fps-unlimited")) {
             hle::videoout::SetForce60Hz(true);
             hle::videoout::SetUnlockedFps(true);
