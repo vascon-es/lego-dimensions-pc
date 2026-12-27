@@ -4295,11 +4295,14 @@ struct CachedGeometry {
     u32 max_index = ~0u, max_count = 0, min_index = 0;
     u32 changes = 0;
     bool dynamic = false;
-    u64 sampled_frame = ~0ull, sampled = 0; // Fase 59: amostra ja tirada neste frame (varios draws, mesmo buffer)
+    u64 sampled_gen = 0, sampled = 0; // Fase 59: amostra ja tirada neste frame (varios draws, mesmo buffer)
 };
 std::unordered_map<u64, CachedGeometry> g_geometry_cache; // por endereco do jogo (Fase 59: hash, era arvore)
 u32 g_geometry_generation = 0;
 u64 g_cache_frame = 0; // avanca a cada flip
+u64 g_geom_sample_gen = 1;
+u64 g_geom_sampled_min_addr = ~0ull;
+u64 g_geom_sampled_max_addr = 0;
 
 __declspec(noinline) u64 RawSample(const u8* p, u64 bytes) {
     u64 hash = 0x9E3779B97F4A7C15ull ^ bytes;
@@ -4413,6 +4416,27 @@ inline void InvalidateCbCache() {
     g_cb_max_addr = 0;
 }
 
+inline void InvalidateGeomSampleCache() {
+    ++g_geom_sample_gen;
+    g_geom_sampled_min_addr = ~0ull;
+    g_geom_sampled_max_addr = 0;
+}
+
+// Range-gated O(1) invalidation for CB/vertex/index ring caches and per-frame geometry samples on GPU memory writes.
+inline void InvalidateCachesOnMemoryWrite(u64 dst, u64 bytes) {
+    if (!bytes) {
+        return;
+    }
+    const u64 end = dst + bytes;
+    if (g_cb_max_addr > g_cb_min_addr && dst < g_cb_max_addr && end > g_cb_min_addr) {
+        InvalidateCbCache();
+    }
+    if (g_geom_sampled_max_addr > g_geom_sampled_min_addr && dst < g_geom_sampled_max_addr &&
+        end > g_geom_sampled_min_addr) {
+        InvalidateGeomSampleCache();
+    }
+}
+
 // Per-frame T# descriptor resolution cache (eliminates ~20,000 HasRenderTarget/HasTexture mutex locks per frame).
 struct TsharpCacheSlot {
     u64 gen = 0;
@@ -4426,6 +4450,7 @@ u64 g_tsharp_cache_gen = 1;
 u64 g_tsharp_cache_frame = ~0ull;
 u64 g_tsharp_cache_tex_sync = 0;
 u64 g_tsharp_cache_tex_async = 0;
+u64 g_tsharp_cache_tex_evicted = 0;
 
 // Resolve um buffer do jogo. `needed` e o trecho que este draw usa a partir de `address`; `whole`
 // e o maximo que o descritor declara (os V# do jogo costumam declarar muito mais que a malha).
@@ -4510,13 +4535,15 @@ bool ResolveGeometry(u64 address, u64 whole, u64 needed, u64 skip, u8* scratch, 
     const bool cached = entry.offset != ~0ull;
     if (cached && needed <= entry.bytes) {
         u64 sample = 0;
-        if (entry.sampled_frame == g_cache_frame) {
+        if (entry.sampled_gen == g_geom_sample_gen) {
             sample = entry.sampled; // Fase 59: o mesmo buffer em varios draws do frame: uma amostra so
         } else if (!SafeSampleFast(address, entry.bytes, &sample)) {
             return copy_to_ring();
         } else {
-            entry.sampled_frame = g_cache_frame;
+            entry.sampled_gen = g_geom_sample_gen;
             entry.sampled = sample;
+            g_geom_sampled_min_addr = std::min(g_geom_sampled_min_addr, address);
+            g_geom_sampled_max_addr = std::max(g_geom_sampled_max_addr, address + entry.bytes);
         }
         // Fase 61: a conferencia completa vem a cada 240 a 479 frames (espalhada pelo endereco: os buffers de uma
         // area, promovidos no mesmo frame, nao conferem mais todos juntos) e, sem orcamento no frame, fica para depois
@@ -4780,11 +4807,13 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
     }
     const runtime::GuardedReadScope draw_guard;
     const u64 cur_async_tex = g_tex_async_uploaded.load(std::memory_order_relaxed);
+    const u64 cur_evicted_tex = renderer.TexturesEvicted();
     if (g_tsharp_cache_frame != g_texture_frame || g_tsharp_cache_tex_sync != g_tex_sync_count ||
-        g_tsharp_cache_tex_async != cur_async_tex) {
+        g_tsharp_cache_tex_async != cur_async_tex || g_tsharp_cache_tex_evicted != cur_evicted_tex) {
         g_tsharp_cache_frame = g_texture_frame;
         g_tsharp_cache_tex_sync = g_tex_sync_count;
         g_tsharp_cache_tex_async = cur_async_tex;
+        g_tsharp_cache_tex_evicted = cur_evicted_tex;
         ++g_tsharp_cache_gen;
     }
     VulkanDrawStats& stats = g_vk_stats;
@@ -6032,6 +6061,7 @@ void FlushDma() {
         return;
     }
     InvalidateCbCache();
+    InvalidateGeomSampleCache();
     const render::HitchClock hitch(render::HitchClock::kDma);
     u64 bytes = 0;
     for (const DmaJob& job : g_dma_pending) {
@@ -6201,9 +6231,7 @@ void ProcessCommandBuffer(const u32* cmd, u64 size_bytes, u64 release_event) {
                 if (dst_sel == 1 || dst_sel == 5) { // memoria (sincrono / assincrono)
                     const u64 write_bytes = (body_dwords - 3) * 4ULL;
                     WriteLabel("WRITE_DATA", address, &body[3], write_bytes);
-                    if (g_cb_max_addr > g_cb_min_addr && address < g_cb_max_addr && address + write_bytes > g_cb_min_addr) {
-                        InvalidateCbCache();
-                    }
+                    InvalidateCachesOnMemoryWrite(address, write_bytes);
                 }
             }
             break;
@@ -6226,6 +6254,7 @@ void ProcessCommandBuffer(const u32* cmd, u64 size_bytes, u64 release_event) {
                 if (src_sel == 2 && !g_dma_parallel.load(std::memory_order_relaxed)) { // dado imediato repetido
                     const render::HitchClock hitch(render::HitchClock::kDma);
                     if (DmaFillGuarded(reinterpret_cast<u8*>(dst), bytes, body[1])) {
+                        InvalidateCachesOnMemoryWrite(dst, bytes);
                         g_dma_fill_bytes += bytes;
                         ++g_label_writes;
                     } else {
@@ -6235,6 +6264,7 @@ void ProcessCommandBuffer(const u32* cmd, u64 size_bytes, u64 release_event) {
                     const u64 src = body[1] | (static_cast<u64>(body[2]) << 32);
                     const render::HitchClock hitch(render::HitchClock::kDma);
                     if (DmaMoveGuarded(reinterpret_cast<u8*>(dst), reinterpret_cast<const u8*>(src), bytes)) {
+                        InvalidateCachesOnMemoryWrite(dst, bytes);
                         g_dma_copy_bytes += bytes;
                         ++g_label_writes;
                     } else {
@@ -6254,6 +6284,7 @@ void ProcessCommandBuffer(const u32* cmd, u64 size_bytes, u64 release_event) {
                             FlushDma();
                             const render::HitchClock hitch(render::HitchClock::kDma);
                             DmaFill(to, bytes, body[1]);
+                            InvalidateCachesOnMemoryWrite(dst, bytes);
                         } else {
                             g_dma_pending.push_back({to, nullptr, bytes, body[1]});
                         }
@@ -6279,6 +6310,7 @@ void ProcessCommandBuffer(const u32* cmd, u64 size_bytes, u64 release_event) {
                             FlushDma();
                             const render::HitchClock hitch(render::HitchClock::kDma);
                             std::memmove(to, from, bytes);
+                            InvalidateCachesOnMemoryWrite(dst, bytes);
                         } else {
                             g_dma_pending.push_back({to, from, bytes});
                         }
@@ -7544,6 +7576,7 @@ void CollectGameReadbacks() {
 void AdvanceFrameCounters() {
     auto& renderer = render::VulkanRenderer::Instance();
     ++g_cache_frame;
+    InvalidateGeomSampleCache();
     ++g_texture_frame;
     g_tex_frame_ms = 0; // Fase 39: orcamento de texturas na hora, por frame
     g_tex_frame_new = 0;
@@ -7743,6 +7776,10 @@ std::mutex g_submit_thr_mutex;
 std::condition_variable g_submit_thr_cv;
 std::optional<AsyncSubmitJob> g_submit_thr_job;
 bool g_submit_thr_busy = false;
+// Reusable command-buffer snapshot storage (capacity retained across frames; exclusively owned by SubmitThread
+// while g_submit_thr_busy is true, and written on the game thread only after WaitSubmitThreadIdle()).
+std::vector<u32> g_async_dcb_copy;
+std::vector<u32> g_async_ccb_copy;
 
 void RunEndFrameWindowLog() {
     const render::TimedLock lock(g_mutex); // Fase 69
@@ -7883,15 +7920,55 @@ HLE_IMPL(int, sceGnmSubmitAndFlipCommandBuffers, u32 count, const u32* const* dc
     };
     const u64 pace_deadline_ns = compute_pace_deadline();
     if (parallel && AsyncSubmitEnabled() && !dbg_cb && count <= 8) {
+        // Snapshot DCB/CCB into reusable host buffers before returning EarlyFlip to the game, preventing any
+        // 2-buffer race while retaining vector capacity across frames (zero per-frame VirtualAlloc).
+        size_t total_dcb_dw = 0, total_ccb_dw = 0;
+        const bool has_ccb = ccb_addrs != nullptr && ccb_sizes != nullptr;
+        for (u32 i = 0; i < count; ++i) {
+            if (dcb_addrs && dcb_sizes && dcb_addrs[i] && dcb_sizes[i] && dcb_sizes[i] <= (64u << 20)) {
+                total_dcb_dw += (static_cast<size_t>(dcb_sizes[i]) + 3u) / 4u;
+            }
+            if (has_ccb && ccb_addrs[i] && ccb_sizes[i] && ccb_sizes[i] <= (64u << 20)) {
+                total_ccb_dw += (static_cast<size_t>(ccb_sizes[i]) + 3u) / 4u;
+            }
+        }
+        if (g_async_dcb_copy.size() < total_dcb_dw) {
+            g_async_dcb_copy.resize(total_dcb_dw);
+        }
+        if (g_async_ccb_copy.size() < total_ccb_dw) {
+            g_async_ccb_copy.resize(total_ccb_dw);
+        }
+
         AsyncSubmitJob job{};
         job.count = count;
-        job.has_ccb = ccb_addrs != nullptr && ccb_sizes != nullptr;
+        job.has_ccb = has_ccb;
+        size_t dcb_off = 0, ccb_off = 0;
         for (u32 i = 0; i < count; ++i) {
-            job.dcb_addrs[i] = dcb_addrs ? dcb_addrs[i] : nullptr;
-            job.dcb_sizes[i] = dcb_sizes ? dcb_sizes[i] : 0;
-            if (job.has_ccb) {
-                job.ccb_addrs[i] = ccb_addrs[i];
-                job.ccb_sizes[i] = ccb_sizes[i];
+            if (dcb_addrs && dcb_sizes && dcb_addrs[i] && dcb_sizes[i] && dcb_sizes[i] <= (64u << 20)) {
+                const u32 bytes = dcb_sizes[i];
+                const size_t dw = (static_cast<size_t>(bytes) + 3u) / 4u;
+                u32* dst = g_async_dcb_copy.data() + dcb_off;
+                if (bytes & 3u) {
+                    dst[dw - 1] = 0;
+                }
+                if (SafeCopy(dst, reinterpret_cast<u64>(dcb_addrs[i]), bytes)) {
+                    job.dcb_addrs[i] = dst;
+                    job.dcb_sizes[i] = bytes;
+                }
+                dcb_off += dw;
+            }
+            if (has_ccb && ccb_addrs[i] && ccb_sizes[i] && ccb_sizes[i] <= (64u << 20)) {
+                const u32 bytes = ccb_sizes[i];
+                const size_t dw = (static_cast<size_t>(bytes) + 3u) / 4u;
+                u32* dst = g_async_ccb_copy.data() + ccb_off;
+                if (bytes & 3u) {
+                    dst[dw - 1] = 0;
+                }
+                if (SafeCopy(dst, reinterpret_cast<u64>(ccb_addrs[i]), bytes)) {
+                    job.ccb_addrs[i] = dst;
+                    job.ccb_sizes[i] = bytes;
+                }
+                ccb_off += dw;
             }
         }
         job.video_out_handle = video_out_handle;
@@ -8118,6 +8195,7 @@ HLE_OVERRIDE(sceGnmUnmapComputeQueue);
 // novo na hora e avanca o ponteiro de leitura que o jogo consulta.
 HLE_IMPL(void, sceGnmDingDong, u32 vqid, u32 next_offset) {
     HLE_QUIET("vqid %u through %u", vqid, next_offset);
+    WaitSubmitThreadIdle();
     WaitRenderThreadIdle(); // Fase 76: a fila de compute tambem le / escreve o estado do quadro
     const render::TimedLock lock(g_mutex); // Fase 69
     const auto it = g_queues.find(vqid);

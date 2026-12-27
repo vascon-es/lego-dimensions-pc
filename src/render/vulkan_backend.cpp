@@ -4891,7 +4891,7 @@ void NoteGpuTimeout() {
 // e, no teto, texturas novas saiam brancas. Agora, passou de 3000 texturas, de 2,5 GB ou de 85% do
 // orcamento de video do processo, as que nenhum frame usou nos ultimos ~30 s sao destruidas (64 por frame,
 // as mais antigas primeiro). Se o jogo voltar a usar uma, ela e lida de novo da memoria dele.
-u64 g_textures_evicted = 0;
+std::atomic<u64> g_textures_evicted{0};
 void EvictForgottenTextures() {
     static u32 last_check = 0;
     static bool over_video = false;
@@ -4944,7 +4944,7 @@ void EvictForgottenTextures() {
         DestroyTextureObjects(texture);
         g.textures.erase(it);
         ++g.tex_cache_gen;
-        ++g_textures_evicted;
+        g_textures_evicted.fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -9864,7 +9864,7 @@ bool VulkanRenderer::VideoMemory(u64* used, u64* budget) const {
 }
 
 u64 VulkanRenderer::TexturesEvicted() const {
-    return g_textures_evicted;
+    return g_textures_evicted.load(std::memory_order_acquire);
 }
 
 u64 VulkanRenderer::TextureBytes() const {
