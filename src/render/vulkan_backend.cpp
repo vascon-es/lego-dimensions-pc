@@ -43,6 +43,7 @@
 #include "vk/ffx_api_vk.h"
 #include <xess/xess.h>
 #include <xess/xess_vk.h>
+#include "render/ngx_vk_abi.h"
 
 namespace render {
 
@@ -93,7 +94,7 @@ PFN_vkSetHdrMetadataEXT g_set_hdr_metadata = nullptr; // VK_EXT_hdr_metadata (op
     X(vkDestroySampler) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout)             \
     X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) \
     X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) X(vkCmdPipelineBarrier)                   \
-    X(vkCmdCopyBufferToImage) X(vkQueueWaitIdle) X(vkResetDescriptorPool) X(vkCmdCopyImageToBuffer) X(vkCmdClearAttachments) X(vkCmdCopyImage) \
+    X(vkCmdCopyBufferToImage) X(vkQueueWaitIdle) X(vkResetDescriptorPool) X(vkCmdCopyImageToBuffer) X(vkCmdClearAttachments) X(vkCmdCopyImage) X(vkCmdBlitImage) \
     X(vkCmdSetCullMode) X(vkCmdSetFrontFace) X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp)    \
     X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) \
     X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) \
@@ -189,6 +190,7 @@ struct State {
     std::atomic<u64> skipped{0};
     u32 swapchain_rebuilds = 0;
     std::atomic<bool> swapchain_dirty{false};
+    std::atomic<bool> samplers_dirty{false};
 
     // ---- geometria do jogo (Fase 17) ----
     struct HostBuffer {
@@ -397,6 +399,7 @@ struct State {
         u32 color_count;
         RenderTarget* depth;
         bool clear_depth;
+        bool world_camera;
         bool depth_write; // o pipeline grava profundidade (z_enable e z_write do jogo)
         bool stencil_write;       // o teste de estencil esta ligado e alguma operacao altera o valor
         bool clear_stencil;
@@ -604,6 +607,189 @@ bool LoadXessApi() {
     return true;
 }
 
+// ---- NVIDIA DLSS 4 (Vulkan, dynamic _nvngx.dll + optional nvngx_dlss.dll beside exe) ----
+constexpr const char* kDlssProjectId = "f4a7c820-6e31-4c9a-9b12-8a7e5c3d1f01";
+
+struct DlssApi {
+    bool tried = false, ok = false, ngx_inited = false;
+    HMODULE module = nullptr;
+    std::wstring dll_dir;
+    std::wstring data_dir;
+    const wchar_t* search_paths[1]{};
+    ngx::PfnRequiredExtensions RequiredExtensions = nullptr;
+    ngx::PfnGetFeatureInstanceExtensions GetInstExts = nullptr;
+    ngx::PfnGetFeatureDeviceExtensions GetDevExts = nullptr;
+    ngx::PfnGetFeatureRequirements GetFeatureReqs = nullptr;
+    ngx::PfnInitProjectIdExt InitProjectIdExt = nullptr;
+    ngx::PfnInitProjectId InitProjectId = nullptr;
+    ngx::PfnInitExt2 InitExt2 = nullptr;
+    ngx::PfnShutdown1 Shutdown1 = nullptr;
+    ngx::PfnShutdown Shutdown = nullptr;
+    ngx::PfnGetCapabilityParameters GetCapParams = nullptr;
+    ngx::PfnAllocateParameters AllocParams = nullptr;
+    ngx::PfnDestroyParameters DestroyParams = nullptr;
+    ngx::PfnCreateFeature1 CreateFeature1 = nullptr;
+    ngx::PfnCreateFeature CreateFeature = nullptr;
+    ngx::PfnReleaseFeature ReleaseFeature = nullptr;
+    ngx::PfnEvaluateFeature EvaluateFeature = nullptr;
+} g_dlss_api;
+bool g_dlss_device_ready = false;
+std::atomic<bool> g_dlss_wanted{false};
+std::atomic<bool> g_dlss_native{false};
+
+void __cdecl DlssLogCallback(const char* message, ngx::LoggingLevel level, ngx::Feature) {
+    static u32 count = 0;
+    if (!message || !message[0]) return;
+    if (level == ngx::kLogVerbose) return;
+    if (++count <= 40) {
+        std::printf("[DLSS] %s\n", message);
+    }
+}
+
+void FillDlssCommonInfo(ngx::FeatureCommonInfo* out) {
+    *out = ngx::FeatureCommonInfo{};
+    g_dlss_api.search_paths[0] = g_dlss_api.dll_dir.c_str();
+    out->path_list_info.path = g_dlss_api.search_paths;
+    out->path_list_info.length = 1;
+    out->logging_info.logging_callback = DlssLogCallback;
+    out->logging_info.minimum_logging_level = ngx::kLogOn;
+    out->logging_info.disable_other_logging_sinks = true;
+}
+
+void FillDlssDiscoveryInfo(ngx::FeatureDiscoveryInfo* out, const ngx::FeatureCommonInfo* common) {
+    *out = ngx::FeatureDiscoveryInfo{};
+    out->sdk_version = ngx::kVersionApi;
+    out->feature_id = ngx::kFeatureSuperSampling;
+    out->identifier.identifier_type = ngx::kAppIdTypeProjectId;
+    out->identifier.v.project_desc = {kDlssProjectId, ngx::kEngineCustom, "1.0"};
+    out->application_data_path = g_dlss_api.data_dir.c_str();
+    out->feature_info = common;
+}
+
+bool LoadDlssApi() {
+    if (g_dlss_api.tried) {
+        return g_dlss_api.ok;
+    }
+    g_dlss_api.tried = true;
+    wchar_t path[MAX_PATH * 2] = {};
+    GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+    const std::filesystem::path exe_dir = std::filesystem::path(path).parent_path();
+    const std::filesystem::path dlss_dll = exe_dir / L"nvngx_dlss.dll";
+    if (!std::filesystem::exists(dlss_dll)) {
+        return false;
+    }
+    g_dlss_api.dll_dir = exe_dir.wstring();
+    std::error_code ec;
+    const std::filesystem::path logs_dir = exe_dir / L"logs";
+    std::filesystem::create_directories(logs_dir, ec);
+    g_dlss_api.data_dir = std::filesystem::exists(logs_dir) ? logs_dir.wstring() : g_dlss_api.dll_dir;
+
+    HMODULE mod = nullptr;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\nvlddmkm\\NGXCore", 0, KEY_READ, &key) ==
+        ERROR_SUCCESS) {
+        wchar_t ngx_dir[MAX_PATH * 2] = {};
+        DWORD bytes = sizeof(ngx_dir);
+        DWORD type = 0;
+        if (RegQueryValueExW(key, L"NGXPath", nullptr, &type, reinterpret_cast<LPBYTE>(ngx_dir), &bytes) == ERROR_SUCCESS &&
+            (type == REG_SZ || type == REG_EXPAND_SZ) && ngx_dir[0]) {
+            const std::filesystem::path p = std::filesystem::path(ngx_dir) / L"_nvngx.dll";
+            mod = LoadLibraryW(p.c_str());
+        }
+        RegCloseKey(key);
+    }
+    if (!mod) {
+        mod = LoadLibraryW(L"_nvngx.dll");
+    }
+    if (!mod) {
+        return false;
+    }
+    g_dlss_api.module = mod;
+    auto load = [&](auto& fn, const char* name) -> bool {
+        fn = reinterpret_cast<std::decay_t<decltype(fn)>>(GetProcAddress(g_dlss_api.module, name));
+        return fn != nullptr;
+    };
+    load(g_dlss_api.RequiredExtensions, "NVSDK_NGX_VULKAN_RequiredExtensions");
+    load(g_dlss_api.GetInstExts, "NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements");
+    load(g_dlss_api.GetDevExts, "NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements");
+    load(g_dlss_api.GetFeatureReqs, "NVSDK_NGX_VULKAN_GetFeatureRequirements");
+    load(g_dlss_api.InitProjectIdExt, "NVSDK_NGX_VULKAN_Init_ProjectID_Ext");
+    load(g_dlss_api.InitProjectId, "NVSDK_NGX_VULKAN_Init_ProjectID");
+    load(g_dlss_api.InitExt2, "NVSDK_NGX_VULKAN_Init_Ext2");
+    load(g_dlss_api.Shutdown1, "NVSDK_NGX_VULKAN_Shutdown1");
+    load(g_dlss_api.Shutdown, "NVSDK_NGX_VULKAN_Shutdown");
+    load(g_dlss_api.GetCapParams, "NVSDK_NGX_VULKAN_GetCapabilityParameters");
+    load(g_dlss_api.AllocParams, "NVSDK_NGX_VULKAN_AllocateParameters");
+    load(g_dlss_api.DestroyParams, "NVSDK_NGX_VULKAN_DestroyParameters");
+    load(g_dlss_api.CreateFeature1, "NVSDK_NGX_VULKAN_CreateFeature1");
+    load(g_dlss_api.CreateFeature, "NVSDK_NGX_VULKAN_CreateFeature");
+    load(g_dlss_api.ReleaseFeature, "NVSDK_NGX_VULKAN_ReleaseFeature");
+    load(g_dlss_api.EvaluateFeature, "NVSDK_NGX_VULKAN_EvaluateFeature");
+    const bool has_init = g_dlss_api.InitProjectIdExt || g_dlss_api.InitProjectId || g_dlss_api.InitExt2;
+    const bool has_create = g_dlss_api.CreateFeature1 || g_dlss_api.CreateFeature;
+    const bool has_core = has_init && has_create && g_dlss_api.GetCapParams && g_dlss_api.AllocParams &&
+                          g_dlss_api.DestroyParams && g_dlss_api.ReleaseFeature && g_dlss_api.EvaluateFeature;
+    if (!has_core) {
+        std::printf("[DLSS] _nvngx.dll missing required Vulkan exports\n");
+        FreeLibrary(g_dlss_api.module);
+        g_dlss_api.module = nullptr;
+        return false;
+    }
+    std::printf("[DLSS] NVIDIA NGX Core (_nvngx.dll) + nvngx_dlss.dll loaded\n");
+    g_dlss_api.ok = true;
+    return true;
+}
+
+bool InitDlssDevice() {
+    if (!g_dlss_device_ready || !g_dlss_api.ok || g_dlss_api.ngx_inited) {
+        return g_dlss_device_ready && g_dlss_api.ngx_inited;
+    }
+    ngx::FeatureCommonInfo common{};
+    FillDlssCommonInfo(&common);
+    ngx::Result res = 0xBAD00000u;
+    if (g_dlss_api.InitProjectIdExt) {
+        res = g_dlss_api.InitProjectIdExt(kDlssProjectId, ngx::kEngineCustom, "1.0", g_dlss_api.data_dir.c_str(), g.instance,
+                                          g.physical, g.device, vk.vkGetInstanceProcAddr, vk.vkGetDeviceProcAddr, ngx::kVersionApi,
+                                          &common);
+    } else if (g_dlss_api.InitProjectId) {
+        res = g_dlss_api.InitProjectId(kDlssProjectId, ngx::kEngineCustom, "1.0", g_dlss_api.data_dir.c_str(), g.instance,
+                                       g.physical, g.device, ngx::kVersionApi, &common);
+    } else if (g_dlss_api.InitExt2) {
+        res = g_dlss_api.InitExt2(0x10DE0001ull, g_dlss_api.data_dir.c_str(), g.instance, g.physical, g.device,
+                                  vk.vkGetInstanceProcAddr, vk.vkGetDeviceProcAddr, ngx::kVersionApi, &common);
+    }
+    if (!ngx::Succeeded(res)) {
+        std::printf("[DLSS] NGX Vulkan init failed (0x%08X)\n", res);
+        g_dlss_device_ready = false;
+        return false;
+    }
+    g_dlss_api.ngx_inited = true;
+    ngx::Parameter* cap = nullptr;
+    int available = 0;
+    if (ngx::Succeeded(g_dlss_api.GetCapParams(&cap)) && cap) {
+        cap->Get(ngx::kParamSuperSamplingAvailable, &available);
+        g_dlss_api.DestroyParams(cap);
+    }
+    if (!available) {
+        std::printf("[DLSS] NGX initialized but DLSS SuperSampling is unavailable on this GPU/driver\n");
+        g_dlss_device_ready = false;
+        return false;
+    }
+    std::printf("[DLSS] NVIDIA DLSS Super Resolution ready\n");
+    return true;
+}
+
+void ShutdownDlssDevice() {
+    if (g_dlss_api.ngx_inited && g.device) {
+        if (g_dlss_api.Shutdown1) {
+            g_dlss_api.Shutdown1(g.device);
+        } else if (g_dlss_api.Shutdown) {
+            g_dlss_api.Shutdown();
+        }
+        g_dlss_api.ngx_inited = false;
+    }
+}
+
 bool CreateInstance() {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "LEGO Dimensions PC";
@@ -617,6 +803,43 @@ bool CreateInstance() {
         }
         extensions.push_back(name);
     };
+    if (LoadDlssApi()) {
+        std::vector<VkExtensionProperties> avail;
+        if (vk.vkEnumerateInstanceExtensionProperties) {
+            u32 ac = 0;
+            vk.vkEnumerateInstanceExtensionProperties(nullptr, &ac, nullptr);
+            avail.resize(ac);
+            vk.vkEnumerateInstanceExtensionProperties(nullptr, &ac, avail.data());
+        }
+        auto add_dlss_inst_ext = [&](const char* name) {
+            if (!name || !name[0]) return;
+            const bool present = avail.empty() || std::any_of(avail.begin(), avail.end(), [&](const VkExtensionProperties& p) {
+                return !std::strcmp(p.extensionName, name);
+            });
+            if (present) add_ext(name);
+        };
+        bool got_exts = false;
+        if (g_dlss_api.GetInstExts) {
+            ngx::FeatureCommonInfo common{};
+            ngx::FeatureDiscoveryInfo disc{};
+            FillDlssCommonInfo(&common);
+            FillDlssDiscoveryInfo(&disc, &common);
+            uint32_t cnt = 0;
+            VkExtensionProperties* props = nullptr;
+            if (ngx::Succeeded(g_dlss_api.GetInstExts(&disc, &cnt, &props))) {
+                for (uint32_t i = 0; i < cnt; ++i) add_dlss_inst_ext(props[i].extensionName);
+                got_exts = true;
+            }
+        }
+        if (!got_exts && g_dlss_api.RequiredExtensions) {
+            unsigned int ic = 0, dc = 0;
+            const char** ie = nullptr;
+            const char** de = nullptr;
+            if (ngx::Succeeded(g_dlss_api.RequiredExtensions(&ic, &ie, &dc, &de))) {
+                for (unsigned int i = 0; i < ic; ++i) add_dlss_inst_ext(ie[i]);
+            }
+        }
+    }
     if (LoadXessApi() && g_xess_api.VKGetRequiredInstanceExtensions) {
         u32 x_cnt = 0;
         const char* const* x_exts = nullptr;
@@ -991,12 +1214,61 @@ bool CreateDevice() {
             extensions.resize(base_ext_count);
         }
     }
+    g_dlss_device_ready = false;
+    if (vendor == 0x10DE && g_dlss_api.ok) {
+        const size_t pre_dlss_ext_count = extensions.size();
+        bool all_ok = true;
+        bool got_exts = false;
+        auto add_dlss_dev_ext = [&](const char* name) {
+            if (!name || !name[0]) return;
+            const bool found = std::any_of(available.begin(), available.end(), [&](const VkExtensionProperties& p) {
+                return !std::strcmp(p.extensionName, name);
+            });
+            if (!found) {
+                std::printf("[DLSS] GPU missing required device extension %s\n", name);
+                all_ok = false;
+            } else {
+                const bool dup = std::any_of(extensions.begin(), extensions.end(), [&](const char* e) { return !std::strcmp(e, name); });
+                if (!dup) extensions.push_back(name);
+            }
+        };
+        if (g_dlss_api.GetDevExts) {
+            ngx::FeatureCommonInfo common{};
+            ngx::FeatureDiscoveryInfo disc{};
+            FillDlssCommonInfo(&common);
+            FillDlssDiscoveryInfo(&disc, &common);
+            uint32_t cnt = 0;
+            VkExtensionProperties* props = nullptr;
+            if (ngx::Succeeded(g_dlss_api.GetDevExts(g.instance, g.physical, &disc, &cnt, &props))) {
+                for (uint32_t i = 0; all_ok && i < cnt; ++i) add_dlss_dev_ext(props[i].extensionName);
+                got_exts = true;
+            }
+        }
+        if (!got_exts && g_dlss_api.RequiredExtensions) {
+            unsigned int ic = 0, dc = 0;
+            const char** ie = nullptr;
+            const char** de = nullptr;
+            if (ngx::Succeeded(g_dlss_api.RequiredExtensions(&ic, &ie, &dc, &de))) {
+                for (unsigned int i = 0; all_ok && i < dc; ++i) add_dlss_dev_ext(de[i]);
+                got_exts = true;
+            }
+        }
+        if (got_exts && all_ok) {
+            if (have12.bufferDeviceAddress) {
+                want12.bufferDeviceAddress = VK_TRUE;
+            }
+            g_dlss_device_ready = true;
+        } else {
+            extensions.resize(pre_dlss_ext_count);
+        }
+    }
     info.enabledExtensionCount = static_cast<u32>(extensions.size());
     info.ppEnabledExtensionNames = extensions.data();
     VkResult result = vk.vkCreateDevice(g.physical, &info, nullptr, &g.device);
-    if (g_xess_device_ready && result != VK_SUCCESS) {
-        std::printf("[XESS] vkCreateDevice failed with XeSS features (%s), retrying without XeSS\n", ResultName(result));
+    if ((g_xess_device_ready || g_dlss_device_ready) && result != VK_SUCCESS) {
+        std::printf("[VULKAN] vkCreateDevice failed with upscaler features (%s), retrying without XeSS/DLSS\n", ResultName(result));
         g_xess_device_ready = false;
+        g_dlss_device_ready = false;
         want = want_clean;
         want11 = want11_clean;
         want12 = want12_clean;
@@ -1037,6 +1309,9 @@ bool CreateDevice() {
     if (g.gpl) {
         g.set_depth_clamp = reinterpret_cast<PFN_vkCmdSetDepthClampEnableEXT>(vk.vkGetDeviceProcAddr(g.device, "vkCmdSetDepthClampEnableEXT"));
         g.gpl = g.set_depth_clamp != nullptr;
+    }
+    if (g_dlss_device_ready) {
+        InitDlssDevice();
     }
     return true;
 }
@@ -4172,6 +4447,8 @@ bool ResolveTextureView(u64 key, u32 view_type, VkImageView* view) {
     return true;
 }
 
+std::atomic<float> g_upscale_mip_bias{0.0f};
+
 // Nivel anisotropico de um S# (1 = sem). So texturas filtradas com mipmaps e sem comparacao (os alvos da tela e as
 // sombras ficam como estao). Forcado pelo ajuste; no "padrao do jogo", a razao do dword 0 quando o filtro de reducao e
 // anisotropico (bits 22..23 do dword 2).
@@ -4182,7 +4459,11 @@ u32 SamplerAnisotropy(bool point, u32 compare, u32 filter, u32 word0) {
     }
     const int forced = g_anisotropy.load(std::memory_order_relaxed);
     const u32 game = ((filter >> 22) & 3) >= 2 ? 1u << std::min<u32>((word0 >> 9) & 7, 4) : 1u;
-    const u32 level = forced > 0 ? static_cast<u32>(forced) : game;
+    u32 level = forced > 0 ? static_cast<u32>(forced) : game;
+    // Negative mipLodBias during upscaling requires anisotropic filtering to keep oblique surfaces shimmer-free.
+    if (g_upscale_mip_bias.load(std::memory_order_relaxed) < -0.01f && level < 8u) {
+        level = 8u;
+    }
     return std::clamp<u32>(level, 1, static_cast<u32>(g_max_anisotropy));
 }
 
@@ -4212,6 +4493,13 @@ VkSampler GetGameSampler(u32 wrap_u, u32 wrap_v, bool point, u32 compare, u32 bo
         info.maxLod = std::min(info.maxLod, info.minLod + 0.25f);
     }
     info.mipLodBias = static_cast<float>(static_cast<s32>((filter & 0x3FFF) << 18) >> 18) / 256.0f; // 14 bits com sinal, 6.8
+    if (!point && mip_filter != 0 && !(compare & 7)) {
+        const float bias = g_upscale_mip_bias.load(std::memory_order_relaxed);
+        if (bias < 0.0f) {
+            const float max_bias = std::max(0.0f, g.properties.limits.maxSamplerLodBias);
+            info.mipLodBias = std::clamp(info.mipLodBias + bias, -max_bias, max_bias);
+        }
+    }
     if (anisotropy > 1) {
         info.anisotropyEnable = VK_TRUE;
         info.maxAnisotropy = static_cast<float>(anisotropy);
@@ -5698,16 +5986,32 @@ bool EnsureFfxContext(u32 render_w, u32 render_h, u32 out_w, u32 out_h) {
         g_ffx.needs_reactive = (req.required_resources & FFX_API_QUERY_RESOURCE_INPUT_REACTIVEMASK) != 0 ||
                                (chosen_major <= 3 && (req.optional_resources & FFX_API_QUERY_RESOURCE_INPUT_REACTIVEMASK) != 0);
     }
-    if (chosen_major <= 3) {
-        // 2.0: estabilidade em vez de reacao rapida para FSR 2 / 3 (FSR 4 ML gerencia estabilidade sem essas chaves).
-        static float velocity = 0.0f, shading = 0.35f;
+    if (chosen_major == 3) {
+        // FSR 3.1+ keys (ignored by FSR 2.x): keep full velocity factor & boost shading/reactive sensitivity
+        // because this port supplies camera-only motion vectors without per-object velocities.
+        auto env_float = [](const char* name, float fallback) -> float {
+            if (const char* v = std::getenv(name); v && v[0]) {
+                return static_cast<float>(std::atof(v));
+            }
+            return fallback;
+        };
+        float velocity = std::clamp(env_float("LD_FSR3_VELOCITY", 1.0f), 0.0f, 1.0f);
+        float reactiveness = std::max(0.0f, env_float("LD_FSR3_REACTIVE", 1.35f));
+        float shading = std::max(0.0f, env_float("LD_FSR3_SHADING", 1.35f));
+        float accum = std::clamp(env_float("LD_FSR3_ACCUM", 0.25f), 0.0f, 1.0f);
         ffxConfigureDescUpscaleKeyValue key{};
         key.header.type = FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE;
         key.key = FFX_API_CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR;
         key.ptr = &velocity;
         g_ffx.fn.Configure(&g_ffx.context, &key.header);
+        key.key = FFX_API_CONFIGURE_UPSCALE_KEY_FREACTIVENESSSCALE;
+        key.ptr = &reactiveness;
+        g_ffx.fn.Configure(&g_ffx.context, &key.header);
         key.key = FFX_API_CONFIGURE_UPSCALE_KEY_FSHADINGCHANGESCALE;
         key.ptr = &shading;
+        g_ffx.fn.Configure(&g_ffx.context, &key.header);
+        key.key = FFX_API_CONFIGURE_UPSCALE_KEY_FACCUMULATIONADDEDPERFRAME;
+        key.ptr = &accum;
         g_ffx.fn.Configure(&g_ffx.context, &key.header);
     }
     std::printf("[FSR] AMD %s ready: %ux%u -> %ux%u (reactive %s)\n", pick->second.c_str(), render_w, render_h, out_w, out_h,
@@ -6157,10 +6461,476 @@ bool XessPass(State::RenderTarget* shown, u32 out_w, u32 out_h, VkImageView* out
     return true;
 }
 
+struct DlssRuntime {
+    ngx::Handle* handle = nullptr;
+    ngx::Parameter* params = nullptr;
+    OwnImage output;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet present_set = VK_NULL_HANDLE;
+    u32 render_w = 0, render_h = 0, out_w = 0, out_h = 0;
+    bool failed = false, reset = true;
+    u32 last_level = 0;
+    ngx::PerfQuality quality = ngx::kPerfQualityMaxQuality;
+} g_dlss;
+
+const char* DlssQualityName(ngx::PerfQuality q) {
+    switch (q) {
+    case ngx::kPerfQualityUltraPerformance: return "Ultra Performance";
+    case ngx::kPerfQualityMaxPerf: return "Performance";
+    case ngx::kPerfQualityBalanced: return "Balanced";
+    case ngx::kPerfQualityMaxQuality: return "Quality";
+    case ngx::kPerfQualityUltraQuality: return "Ultra Quality";
+    case ngx::kPerfQualityDLAA: return "DLAA";
+    default: return "Custom";
+    }
+}
+
+void DestroyDlssContext() {
+    if (g_dlss.handle || g_dlss.params) {
+        if (g.device) {
+            vk.vkDeviceWaitIdle(g.device);
+        }
+        if (g_dlss.handle && g_dlss_api.ReleaseFeature) {
+            g_dlss_api.ReleaseFeature(g_dlss.handle);
+        }
+        if (g_dlss.params && g_dlss_api.DestroyParams) {
+            g_dlss_api.DestroyParams(g_dlss.params);
+        }
+        g_dlss.handle = nullptr;
+        g_dlss.params = nullptr;
+    }
+}
+
+bool EnsureDlssContext(u32 render_w, u32 render_h, u32 out_w, u32 out_h, bool* created_now) {
+    *created_now = false;
+    if (!g_dlss_device_ready || !g_dlss_api.ok || !g_dlss_api.ngx_inited || !EnsureFfxPipelines()) {
+        return false;
+    }
+    if (g_dlss.handle && g_dlss.params && g_dlss.render_w == render_w && g_dlss.render_h == render_h && g_dlss.out_w == out_w &&
+        g_dlss.out_h == out_h) {
+        return true;
+    }
+    if (g_dlss.failed && g_dlss.render_w == render_w && g_dlss.render_h == render_h && g_dlss.out_w == out_w && g_dlss.out_h == out_h) {
+        return false;
+    }
+    DestroyDlssContext();
+    g_dlss.render_w = render_w;
+    g_dlss.render_h = render_h;
+    g_dlss.out_w = out_w;
+    g_dlss.out_h = out_h;
+    g_dlss.failed = false;
+    if (!g_dlss.present_set) {
+        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+        VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pool.maxSets = 1;
+        pool.poolSizeCount = 1;
+        pool.pPoolSizes = &size;
+        VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        alloc.descriptorSetCount = 1;
+        alloc.pSetLayouts = &g.set_layout;
+        if (vk.vkCreateDescriptorPool(g.device, &pool, nullptr, &g_dlss.pool) != VK_SUCCESS) {
+            g_dlss.failed = true;
+            return false;
+        }
+        alloc.descriptorPool = g_dlss.pool;
+        if (vk.vkAllocateDescriptorSets(g.device, &alloc, &g_dlss.present_set) != VK_SUCCESS) {
+            g_dlss.failed = true;
+            return false;
+        }
+    }
+    if (!ngx::Succeeded(g_dlss_api.AllocParams(&g_dlss.params)) || !g_dlss.params) {
+        std::printf("[DLSS] AllocateParameters failed\n");
+        g_dlss.failed = true;
+        return false;
+    }
+    ngx::PerfQuality pick = ngx::kPerfQualityDLAA;
+    if (render_w < out_w || render_h < out_h) {
+        const float ratio = std::max(static_cast<float>(out_w) / render_w, static_cast<float>(out_h) / render_h);
+        pick = ratio <= 1.60f ? ngx::kPerfQualityMaxQuality
+             : ratio <= 1.85f ? ngx::kPerfQualityBalanced
+             : ratio <= 2.25f ? ngx::kPerfQualityMaxPerf
+                              : ngx::kPerfQualityUltraPerformance;
+    }
+    g_dlss.quality = pick;
+    const int flags = ngx::kDlssFlagMVLowRes; // post-tonemap LDR sRGB color, non-inverted depth (0=near, 1=far)
+    g_dlss.params->Set(ngx::kParamCreationNodeMask, 1u);
+    g_dlss.params->Set(ngx::kParamVisibilityNodeMask, 1u);
+    g_dlss.params->Set(ngx::kParamWidth, render_w);
+    g_dlss.params->Set(ngx::kParamHeight, render_h);
+    g_dlss.params->Set(ngx::kParamOutWidth, out_w);
+    g_dlss.params->Set(ngx::kParamOutHeight, out_h);
+    g_dlss.params->Set(ngx::kParamPerfQualityValue, static_cast<int>(pick));
+    g_dlss.params->Set(ngx::kParamDlssFeatureCreateFlags, flags);
+    g_dlss.params->Set(ngx::kParamDlssEnableOutputSubrects, 0);
+
+    const auto select_preset = [&]() -> std::pair<uint32_t, const char*> {
+        if (const char* env = std::getenv("LD_DLSS_PRESET"); env && env[0]) {
+            switch (std::toupper(static_cast<unsigned char>(env[0]))) {
+            case 'E': return {ngx::kPresetE, "E/CNN (env)"};
+            case 'J': return {ngx::kPresetJ, "J/Transformer (env)"};
+            case 'K': return {ngx::kPresetK, "K/Transformer (env)"};
+            case 'L': return {ngx::kPresetL, "L/Transformer (env)"};
+            case 'M': return {ngx::kPresetM, "M/Transformer (env)"};
+            default: return {ngx::kPresetDefault, "Default/Transformer (env)"};
+            }
+        }
+        // Auto-select by RTX generation: Turing (RTX 20xx) & Ampere (RTX 30xx) lack FP8 Tensor Cores, so DLSS 4
+        // Transformer (Preset K/M) is 4-5x slower than CNN (Preset E). Ada (RTX 40xx, PCI ID >= 0x2600) & Blackwell
+        // (RTX 50xx) run Transformer natively at full speed.
+        const std::string dev_name(g.properties.deviceName);
+        const bool is_ada_or_newer = g.properties.deviceID >= 0x2600u ||
+                                     dev_name.find("RTX 40") != std::string::npos ||
+                                     dev_name.find("RTX 50") != std::string::npos;
+        if (!is_ada_or_newer) {
+            return {ngx::kPresetE, "E/CNN (auto RTX 20/30)"};
+        }
+        return {ngx::kPresetDefault, "Default/Transformer (auto RTX 40/50)"};
+    };
+    const auto [preset, preset_name] = select_preset();
+    if (preset != ngx::kPresetDefault) {
+        g_dlss.params->Set(ngx::kParamPresetDLAA, preset);
+        g_dlss.params->Set(ngx::kParamPresetUltraQuality, preset);
+        g_dlss.params->Set(ngx::kParamPresetQuality, preset);
+        g_dlss.params->Set(ngx::kParamPresetBalanced, preset);
+        g_dlss.params->Set(ngx::kParamPresetPerformance, preset);
+        g_dlss.params->Set(ngx::kParamPresetUltraPerformance, preset);
+    }
+
+    ngx::Result res = g_dlss_api.CreateFeature1
+                          ? g_dlss_api.CreateFeature1(g.device, g.command, ngx::kFeatureSuperSampling, g_dlss.params, &g_dlss.handle)
+                          : g_dlss_api.CreateFeature(g.command, ngx::kFeatureSuperSampling, g_dlss.params, &g_dlss.handle);
+    if (!ngx::Succeeded(res) || !g_dlss.handle) {
+        std::printf("[DLSS] CreateFeature failed (0x%08X) for %ux%u -> %ux%u (%s)\n", res, render_w, render_h, out_w, out_h,
+                    DlssQualityName(pick));
+        DestroyDlssContext();
+        g_dlss.failed = true;
+        return false;
+    }
+    g_dlss.reset = true;
+    *created_now = true;
+    std::printf("[DLSS] NVIDIA DLSS ready (%s, preset %s): %ux%u -> %ux%u\n", DlssQualityName(pick), preset_name, render_w, render_h,
+                out_w, out_h);
+    return true;
+}
+
+bool DlssPass(State::RenderTarget* shown, u32 out_w, u32 out_h, VkImageView* out_view, VkDescriptorSet* out_set) {
+    if (!g_dlss_wanted.load(std::memory_order_relaxed) || !shown || !out_w || !out_h || GameMenuPaused() ||
+        !g_frame_temporal.depth ||
+        (!g_dlss_native.load(std::memory_order_relaxed) && out_w <= shown->width && out_h <= shown->height)) {
+        g_dlss.reset = true;
+        return false;
+    }
+    if (g_dlss_native.load(std::memory_order_relaxed)) {
+        out_w = shown->width;
+        out_h = shown->height;
+    } else if (out_w < shown->width || out_h < shown->height) {
+        g_dlss.reset = true;
+        return false;
+    }
+    bool created_now = false;
+    if (!EnsureDlssContext(shown->width, shown->height, out_w, out_h, &created_now) ||
+        !EnsureOwnImage(g_dlss.output, out_w, out_h, VK_FORMAT_R16G16B16A16_SFLOAT,
+                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+        return false;
+    }
+    if (created_now) {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vk.vkCmdPipelineBarrier(g.command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0,
+                                nullptr, 0, nullptr);
+    }
+    u32 now_depth = 0;
+    const u32 level = g_current_level.load(std::memory_order_relaxed);
+    g_dlss.reset |= level != g_dlss.last_level;
+    if (!PrepareTemporalInputs(shown, g_dlss.reset, &now_depth)) {
+        g_dlss.reset = true;
+        return false;
+    }
+    g_dlss.last_level = level;
+    const FrameTemporal& frame = g_frame_temporal;
+    g_dlss.output.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    MoveOwnImage(g_dlss.output, VK_IMAGE_LAYOUT_GENERAL);
+
+    auto make_res = [](VkImageView view, VkImage img, VkImageAspectFlags aspect, VkFormat fmt, u32 w, u32 h, bool rw) {
+        ngx::ResourceVk r{};
+        r.resource.image_view_info = {view, img, {aspect, 0, 1, 0, 1}, fmt, w, h};
+        r.type = ngx::kResourceVkImageView;
+        r.read_write = rw;
+        return r;
+    };
+    ngx::ResourceVk color_res =
+        make_res(g_ffx.color.view, g_ffx.color.image, VK_IMAGE_ASPECT_COLOR_BIT, g_ffx.color.format, shown->width, shown->height, false);
+    ngx::ResourceVk mv_res =
+        make_res(g_ffx.motion.view, g_ffx.motion.image, VK_IMAGE_ASPECT_COLOR_BIT, g_ffx.motion.format, shown->width, shown->height, false);
+    ngx::ResourceVk depth_res =
+        (frame.depth_image != VK_NULL_HANDLE && frame.depth_view != VK_NULL_HANDLE && frame.depth_w == shown->width &&
+         frame.depth_h == shown->height)
+            ? make_res(frame.depth_view, frame.depth_image, VK_IMAGE_ASPECT_DEPTH_BIT, frame.depth_format, shown->width, shown->height,
+                       false)
+            : make_res(g_ffx.depth[now_depth].view, g_ffx.depth[now_depth].image, VK_IMAGE_ASPECT_COLOR_BIT,
+                       g_ffx.depth[now_depth].format, shown->width, shown->height, false);
+    ngx::ResourceVk bias_res = make_res(g_ffx.reactive.view, g_ffx.reactive.image, VK_IMAGE_ASPECT_COLOR_BIT, g_ffx.reactive.format,
+                                        shown->width, shown->height, false);
+    ngx::ResourceVk out_res =
+        make_res(g_dlss.output.view, g_dlss.output.image, VK_IMAGE_ASPECT_COLOR_BIT, g_dlss.output.format, out_w, out_h, true);
+
+    static const bool use_bias_mask = [] {
+        const char* env = std::getenv("LD_DLSS_BIAS");
+        return !env || env[0] != '0';
+    }();
+    g_dlss.params->Set(ngx::kParamColor, static_cast<void*>(&color_res));
+    g_dlss.params->Set(ngx::kParamOutput, static_cast<void*>(&out_res));
+    g_dlss.params->Set(ngx::kParamDepth, static_cast<void*>(&depth_res));
+    g_dlss.params->Set(ngx::kParamMotionVectors, static_cast<void*>(&mv_res));
+    g_dlss.params->Set(ngx::kParamDlssBiasMask, use_bias_mask ? static_cast<void*>(&bias_res) : nullptr);
+    g_dlss.params->Set(ngx::kParamJitterOffsetX, g_jitter_px_x);
+    g_dlss.params->Set(ngx::kParamJitterOffsetY, g_jitter_px_y);
+    g_dlss.params->Set(ngx::kParamMVScaleX, static_cast<float>(shown->width));
+    g_dlss.params->Set(ngx::kParamMVScaleY, static_cast<float>(shown->height));
+    g_dlss.params->Set(ngx::kParamDlssRenderSubrectWidth, shown->width);
+    g_dlss.params->Set(ngx::kParamDlssRenderSubrectHeight, shown->height);
+    g_dlss.params->Set(ngx::kParamDlssPreExposure, 1.0f);
+    g_dlss.params->Set(ngx::kParamDlssExposureScale, 1.0f);
+    g_dlss.params->Set(ngx::kParamReset, (g_dlss.reset || !frame.reprojected) ? 1 : 0);
+
+    const ngx::Result res = g_dlss_api.EvaluateFeature(g.command, g_dlss.handle, g_dlss.params, nullptr);
+    g_dlss.reset = false;
+    MoveOwnImage(g_dlss.output, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (!ngx::Succeeded(res)) {
+        static u32 logged = 0;
+        if (logged++ < 5) {
+            std::printf("[DLSS] EvaluateFeature failed (0x%08X)\n", res);
+        }
+        return false;
+    }
+    VkDescriptorImageInfo info{g.sampler, g_dlss.output.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = g_dlss.present_set;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    write.pImageInfo = &info;
+    vk.vkUpdateDescriptorSets(g.device, 1, &write, 0, nullptr);
+    const float area_scale = static_cast<float>(out_w * out_h) / static_cast<float>(std::max(1u, shown->width * shown->height));
+    const u32 phases = std::clamp<u32>(static_cast<u32>(std::ceil(8.0f * area_scale)), 8u, 32u);
+    SetNextJitter(phases, shown->width, shown->height);
+    *out_view = g_dlss.output.view;
+    *out_set = g_dlss.present_set;
+    return true;
+}
+
+// ---- Native-resolution 2D/3D UI separation ----
+// Runs the active upscaler / temporal AA on the clean 3D scene right before the first UI draw, blits the
+// upscaled 3D scene into a native-resolution RGBA8_UNORM canvas, and redirects all subsequent screen-space
+// UI draws (plus 3D HUD portraits and the final screen-warp pass) onto that native canvas.
+struct UiSepState {
+    State::RenderTarget canvas[2]{};
+    State::RenderTarget depth{};
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet present_set = VK_NULL_HANDLE;
+    u32 last_src_w = 0, last_src_h = 0, last_out_w = 0, last_out_h = 0;
+} g_ui_sep;
+
+void DestroyUiSepTarget(State::RenderTarget& rt) {
+    if (!g.device) return;
+    if (rt.copy_view) vk.vkDestroyImageView(g.device, rt.copy_view, nullptr);
+    if (rt.copy_image) vk.vkDestroyImage(g.device, rt.copy_image, nullptr);
+    if (rt.copy_memory) vk.vkFreeMemory(g.device, rt.copy_memory, nullptr);
+    if (rt.sample_view && rt.sample_view != rt.view) vk.vkDestroyImageView(g.device, rt.sample_view, nullptr);
+    if (rt.raw_view && rt.raw_view != rt.view) vk.vkDestroyImageView(g.device, rt.raw_view, nullptr);
+    if (rt.view) vk.vkDestroyImageView(g.device, rt.view, nullptr);
+    if (rt.image) vk.vkDestroyImage(g.device, rt.image, nullptr);
+    if (rt.memory) vk.vkFreeMemory(g.device, rt.memory, nullptr);
+    rt = State::RenderTarget{};
+}
+
+void DestroyUiSepResources() {
+    DestroyUiSepTarget(g_ui_sep.canvas[0]);
+    DestroyUiSepTarget(g_ui_sep.canvas[1]);
+    DestroyUiSepTarget(g_ui_sep.depth);
+    if (g_ui_sep.pool && g.device) {
+        vk.vkDestroyDescriptorPool(g.device, g_ui_sep.pool, nullptr);
+        g_ui_sep.pool = VK_NULL_HANDLE;
+        g_ui_sep.present_set = VK_NULL_HANDLE;
+    }
+    g_ui_sep.last_src_w = g_ui_sep.last_src_h = g_ui_sep.last_out_w = g_ui_sep.last_out_h = 0;
+}
+
+bool EnsureUiSepCanvas(u32 w, u32 h, u32 game_w, u32 game_h) {
+    if (!w || !h) return false;
+    if (g_ui_sep.canvas[0].image && g_ui_sep.canvas[0].width == w && g_ui_sep.canvas[0].height == h) {
+        g_ui_sep.canvas[0].game_width = g_ui_sep.canvas[1].game_width = game_w;
+        g_ui_sep.canvas[0].game_height = g_ui_sep.canvas[1].game_height = game_h;
+        return true;
+    }
+    DestroyUiSepTarget(g_ui_sep.canvas[0]);
+    DestroyUiSepTarget(g_ui_sep.canvas[1]);
+    if (!g_ui_sep.present_set) {
+        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+        VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pool.maxSets = 1;
+        pool.poolSizeCount = 1;
+        pool.pPoolSizes = &size;
+        VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        alloc.descriptorSetCount = 1;
+        alloc.pSetLayouts = &g.set_layout;
+        if (vk.vkCreateDescriptorPool(g.device, &pool, nullptr, &g_ui_sep.pool) != VK_SUCCESS) return false;
+        alloc.descriptorPool = g_ui_sep.pool;
+        if (vk.vkAllocateDescriptorSets(g.device, &alloc, &g_ui_sep.present_set) != VK_SUCCESS) return false;
+    }
+    for (u32 i = 0; i < 2; ++i) {
+        State::RenderTarget& rt = g_ui_sep.canvas[i];
+        VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        info.imageType = VK_IMAGE_TYPE_2D;
+        info.format = VK_FORMAT_R8G8B8A8_UNORM;
+        info.extent = {w, h, 1};
+        info.mipLevels = 1;
+        info.arrayLayers = 1;
+        info.samples = VK_SAMPLE_COUNT_1_BIT;
+        info.tiling = VK_IMAGE_TILING_OPTIMAL;
+        info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (vk.vkCreateImage(g.device, &info, nullptr, &rt.image) != VK_SUCCESS) {
+            DestroyUiSepTarget(g_ui_sep.canvas[0]);
+            DestroyUiSepTarget(g_ui_sep.canvas[1]);
+            return false;
+        }
+        VkMemoryRequirements needs{};
+        vk.vkGetImageMemoryRequirements(g.device, rt.image, &needs);
+        VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        allocate.allocationSize = needs.size;
+        allocate.memoryTypeIndex = FindMemoryType(needs);
+        if (allocate.memoryTypeIndex == UINT32_MAX || vk.vkAllocateMemory(g.device, &allocate, nullptr, &rt.memory) != VK_SUCCESS ||
+            vk.vkBindImageMemory(g.device, rt.image, rt.memory, 0) != VK_SUCCESS) {
+            DestroyUiSepTarget(g_ui_sep.canvas[0]);
+            DestroyUiSepTarget(g_ui_sep.canvas[1]);
+            return false;
+        }
+        VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        view.image = rt.image;
+        view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view.format = VK_FORMAT_R8G8B8A8_UNORM;
+        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vk.vkCreateImageView(g.device, &view, nullptr, &rt.view) != VK_SUCCESS) {
+            DestroyUiSepTarget(g_ui_sep.canvas[0]);
+            DestroyUiSepTarget(g_ui_sep.canvas[1]);
+            return false;
+        }
+        rt.format = VK_FORMAT_R8G8B8A8_UNORM;
+        rt.width = w;
+        rt.height = h;
+        rt.game_width = game_w;
+        rt.game_height = game_h;
+        rt.depth = false;
+        rt.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+    return true;
+}
+
+bool EnsureUiSepDepth(u32 w, u32 h, VkFormat fmt, u32 game_w, u32 game_h) {
+    if (!w || !h || fmt == VK_FORMAT_UNDEFINED) return false;
+    if (g_ui_sep.depth.image && g_ui_sep.depth.width == w && g_ui_sep.depth.height == h && g_ui_sep.depth.format == fmt) {
+        g_ui_sep.depth.game_width = game_w;
+        g_ui_sep.depth.game_height = game_h;
+        return true;
+    }
+    DestroyUiSepTarget(g_ui_sep.depth);
+    State::RenderTarget& rt = g_ui_sep.depth;
+    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    info.imageType = VK_IMAGE_TYPE_2D;
+    info.format = fmt;
+    info.extent = {w, h, 1};
+    info.mipLevels = 1;
+    info.arrayLayers = 1;
+    info.samples = VK_SAMPLE_COUNT_1_BIT;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (vk.vkCreateImage(g.device, &info, nullptr, &rt.image) != VK_SUCCESS) {
+        rt = State::RenderTarget{};
+        return false;
+    }
+    VkMemoryRequirements needs{};
+    vk.vkGetImageMemoryRequirements(g.device, rt.image, &needs);
+    VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocate.allocationSize = needs.size;
+    allocate.memoryTypeIndex = FindMemoryType(needs);
+    if (allocate.memoryTypeIndex == UINT32_MAX || vk.vkAllocateMemory(g.device, &allocate, nullptr, &rt.memory) != VK_SUCCESS ||
+        vk.vkBindImageMemory(g.device, rt.image, rt.memory, 0) != VK_SUCCESS) {
+        DestroyUiSepTarget(rt);
+        return false;
+    }
+    const bool has_stencil = fmt == VK_FORMAT_D32_SFLOAT_S8_UINT || fmt == VK_FORMAT_D24_UNORM_S8_UINT || fmt == VK_FORMAT_D16_UNORM_S8_UINT;
+    VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view.image = rt.image;
+    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view.format = fmt;
+    view.subresourceRange = {static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT | (has_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)),
+                             0, 1, 0, 1};
+    if (vk.vkCreateImageView(g.device, &view, nullptr, &rt.view) != VK_SUCCESS) {
+        DestroyUiSepTarget(rt);
+        return false;
+    }
+    view.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    if (vk.vkCreateImageView(g.device, &view, nullptr, &rt.sample_view) != VK_SUCCESS) {
+        DestroyUiSepTarget(rt);
+        return false;
+    }
+    rt.format = fmt;
+    rt.width = w;
+    rt.height = h;
+    rt.game_width = game_w;
+    rt.game_height = game_h;
+    rt.depth = true;
+    rt.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return true;
+}
+
+void ComputeUpscaleExtent(u32 src_w, u32 src_h, u32* out_w, u32* out_h) {
+    float ow = static_cast<float>(g.extent.width), oh = static_cast<float>(g.extent.height);
+    if (src_w && src_h) {
+        const float img_aspect = static_cast<float>(src_w) / src_h;
+        const float win_aspect = ow / oh;
+        if (win_aspect > img_aspect * 1.01f) {
+            ow = std::floor(oh * img_aspect);
+        } else if (win_aspect < img_aspect * 0.99f) {
+            oh = std::floor(ow / img_aspect);
+        }
+    }
+    u32 uw = static_cast<u32>(ow), uh = static_cast<u32>(oh);
+    const u64 target = g_upscale_target.load(std::memory_order_relaxed);
+    const u32 target_w = static_cast<u32>(target >> 32), target_h = static_cast<u32>(target);
+    if (target_w && target_h && src_w && src_h) {
+        const float img_aspect = static_cast<float>(src_w) / src_h;
+        const float tgt_aspect = static_cast<float>(target_w) / target_h;
+        if (tgt_aspect > img_aspect * 1.01f) {
+            uh = target_h;
+            uw = static_cast<u32>(std::floor(target_h * img_aspect));
+        } else if (tgt_aspect < img_aspect * 0.99f) {
+            uw = target_w;
+            uh = static_cast<u32>(std::floor(target_w / img_aspect));
+        } else {
+            uw = target_w;
+            uh = target_h;
+        }
+    }
+    *out_w = std::max(1u, uw);
+    *out_h = std::max(1u, uh);
+}
+
 void DestroyPostPipelines();
 
 void DestroyUpscalerContexts() {
     DestroyPostPipelines();
+    DestroyUiSepResources();
+    DestroyDlssContext();
+    DestroyOwnImage(g_dlss.output);
+    if (g_dlss.pool && g.device) {
+        vk.vkDestroyDescriptorPool(g.device, g_dlss.pool, nullptr);
+        g_dlss.pool = VK_NULL_HANDLE;
+        g_dlss.present_set = VK_NULL_HANDLE;
+    }
+    ShutdownDlssDevice();
     DestroyXessContext();
     DestroyOwnImage(g_xess.output);
     if (g_xess.pool && g.device) {
@@ -6374,7 +7144,7 @@ bool FsrOutput(VkImageView* view, VkDescriptorSet* set) {
     const auto width = g_fsr.width, height = g_fsr.height;
     const bool update_set = !g_spatial_present_set || width != g_spatial_output.width || height != g_spatial_output.height;
     if (!g_fsr.rcas_rt || !EnsureOwnImage(g_spatial_output, width, height, VK_FORMAT_R8G8B8A8_UNORM,
-                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) return false;
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) return false;
     if (!g_spatial_present_set) {
         VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         alloc.descriptorPool = g.descriptor_pool;
@@ -7124,18 +7894,97 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         u32 stencil_values[6]{};
         FixedState fixed{};
     } dynamic;
-    // 2.0: profundidade da cena guardada antes da limpeza do HUD (TAA / FSR). So com um deles ligado.
+    // 2.0: profundidade da cena guardada antes da limpeza do HUD (TAA / FSR / XeSS / DLSS). So com um deles ligado.
     const u64 scene_depth =
         (!GameMenuPaused() && (g_aa_mode.load(std::memory_order_relaxed) == 1 || g_ffx_wanted.load(std::memory_order_relaxed) ||
-         g_xess_wanted.load(std::memory_order_relaxed)))
+         g_xess_wanted.load(std::memory_order_relaxed) || g_dlss_wanted.load(std::memory_order_relaxed)))
             ? PeekSceneDepth()
             : 0;
     u32 scene_depth_draws = 0;
     bool scene_depth_saved = false;
+    g_depth_snap.valid = false; // Never carry a previous frame's HUD-clear depth snapshot into this frame's UI-SEP!
     // HDR nativo: acha o tonemap e o inicio da interface (ver HdrFrame)
     g_hdr_frame = HdrFrame{};
     const bool hdr_track = HdrOutputActive() && EnsureHdrPasses();
     bool hdr_ui_started = false;
+    // Native-res UI separation (runs upscaler/temporal AA on 3D scene before UI, renders UI at native output res).
+    static const bool ui_sep_env = [] {
+        const char* env = std::getenv("LD_UI_SEP");
+        return !env || env[0] != '0';
+    }();
+    const bool any_upscaler_or_taa = g_dlss_wanted.load(std::memory_order_relaxed) ||
+                                     g_ffx_wanted.load(std::memory_order_relaxed) != 0 ||
+                                     g_xess_wanted.load(std::memory_order_relaxed) ||
+                                     g_upscaler.load(std::memory_order_relaxed) != 0 ||
+                                     g_aa_mode.load(std::memory_order_relaxed) == 1;
+    const bool want_ui_sep = ui_sep_env && !GameMenuPaused() && !hdr_track && any_upscaler_or_taa;
+    // Lookahead pre-scan over g.queue_game to find the exact 3D-scene -> UI boundary:
+    // finds tonemap, scans past ALL post-tonemap 3D geometry (e.g. vortex car, starry vortex dome that write
+    // or sample the 3D scene depth buffer before the HUD depth-only clear), and picks the first real screen-LDR
+    // UI draw strictly after the last 3D draw.
+    u32 ui_sep_trigger_idx = 0;
+    if (want_ui_sep) {
+        u32 tm_idx = 0, tm_w = 0, tm_h = 0;
+        for (u32 idx = 0; idx < g.queue_game.size(); ++idx) {
+            const State::QueuedGame& d = g.queue_game[idx];
+            if (!d.pipeline || d.pending_images || !d.color_count) continue;
+            const State::RenderTarget* out = d.colors[0];
+            if (out->format != VK_FORMAT_R8G8B8A8_UNORM || out->width < 640 || out->height < 360) continue;
+            for (u32 i = 0; i < d.image_count; ++i) {
+                const State::RenderTarget* s = d.images[i].target;
+                if (s && !s->depth && s->width == out->width && s->height == out->height &&
+                    (s->format == VK_FORMAT_R16G16B16A16_SFLOAT || s->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32)) {
+                    tm_idx = idx + 1;
+                    tm_w = out->width;
+                    tm_h = out->height;
+                    break;
+                }
+            }
+            if (tm_idx) break;
+        }
+        if (tm_idx) {
+            u32 last_3d = tm_idx;
+            for (u32 idx = tm_idx; idx < g.queue_game.size(); ++idx) {
+                const State::QueuedGame& d = g.queue_game[idx];
+                if (!d.pipeline || d.pending_images) continue;
+                // Depth-only HUD clear: everything strictly after this is HUD.
+                if (d.color_count == 0 && d.clear_depth && d.depth && d.depth->width >= 640 && d.depth->height >= 360) {
+                    break;
+                }
+                bool is_3d = (d.depth && d.fixed.depth_write && !d.clear_depth) || (d.world_camera && !d.clear_depth);
+                for (u32 i = 0; !is_3d && i < d.image_count; ++i) {
+                    if (d.images[i].target && d.images[i].target->depth) is_3d = true;
+                }
+                if (is_3d) {
+                    last_3d = idx + 1;
+                }
+            }
+            for (u32 idx = last_3d; idx < g.queue_game.size(); ++idx) {
+                const State::QueuedGame& d = g.queue_game[idx];
+                if (!d.pipeline || d.pending_images || d.color_count != 1) continue;
+                const State::RenderTarget* out = d.colors[0];
+                if (out->format != VK_FORMAT_R8G8B8A8_UNORM || out->width != tm_w || out->height != tm_h) continue;
+                bool post = d.count <= 6 && d.image_count > 0;
+                for (u32 i = 0; post && i < d.image_count; ++i) {
+                    post = d.images[i].target != nullptr;
+                }
+                if (d.pair_key == kHdrScreenWarpPair) post = true;
+                if (!post) {
+                    ui_sep_trigger_idx = idx + 1;
+                    break;
+                }
+            }
+        }
+    }
+    struct UiSepFrame {
+        State::RenderTarget* mapped_rt = nullptr;
+        u32 cur = 0;
+        u32 src_w = 0, src_h = 0, out_w = 0, out_h = 0;
+        u32 game_w = 1920, game_h = 1080;
+        bool active = false;
+        bool dlss = false, ffx = false, xess = false, taa = false, fsr1 = false;
+    } ui_sep{};
+    bool temporal_updated = false;
     // DIAGNOSTICO (LD_HDR_LOG=<n>): a cada n quadros, os draws depois do tonemap
     static const u32 hdr_log_every = std::getenv("LD_HDR_LOG") ? std::atoi(std::getenv("LD_HDR_LOG")) : 0;
     const bool hdr_log = hdr_track && hdr_log_every && g.frame_serial % hdr_log_every == 0;
@@ -7144,7 +7993,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         const bool count_samples = next_dump < g.queued_depth_dumps.size() && draw.count_depth_samples;
         if (!count_samples) end_depth_query();
         ++queue_index;
-        if (scene_depth && !scene_depth_saved && draw.pipeline && !draw.pending_images && draw.depth &&
+        if (scene_depth && !scene_depth_saved && !ui_sep.active && draw.pipeline && !draw.pending_images && draw.depth &&
             draw.depth->address == scene_depth) {
             if (draw.clear_depth) {
                 if (scene_depth_draws >= 20) { // a cena ja foi desenhada: esta limpeza e a do HUD
@@ -7161,18 +8010,167 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
             unmeasured += count_samples;
             continue; // Fase 45: pipeline ainda compilando ou textura ainda sendo lida
         }
+        // At the exact pre-scanned 3D-scene -> UI boundary, upscale the clean 3D scene into a native-res UI canvas.
+        if (want_ui_sep && !ui_sep.active && queue_index == ui_sep_trigger_idx && draw.color_count) {
+            State::RenderTarget* out = draw.colors[0];
+            if (out->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+                end_pass();
+                if (!temporal_updated) {
+                    UpdateFrameTemporal();
+                    temporal_updated = true;
+                }
+                TransitionTarget(out, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                u32 up_w = 0, up_h = 0;
+                ComputeUpscaleExtent(out->width, out->height, &up_w, &up_h);
+                VkImage src_img = VK_NULL_HANDLE;
+                VkImageLayout src_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                u32 src_out_w = up_w, src_out_h = up_h;
+                VkImageView tmp_view = VK_NULL_HANDLE;
+                VkDescriptorSet tmp_set = VK_NULL_HANDLE;
+                if (DlssPass(out, up_w, up_h, &tmp_view, &tmp_set)) {
+                    src_img = g_dlss.output.image;
+                    src_layout = g_dlss.output.layout;
+                    src_out_w = g_dlss.output.width;
+                    src_out_h = g_dlss.output.height;
+                    ui_sep.dlss = true;
+                } else if (FfxPass(out, up_w, up_h, &tmp_view, &tmp_set)) {
+                    src_img = g_ffx.output.image;
+                    src_layout = g_ffx.output.layout;
+                    src_out_w = g_ffx.output.width;
+                    src_out_h = g_ffx.output.height;
+                    ui_sep.ffx = true;
+                } else if (XessPass(out, up_w, up_h, &tmp_view, &tmp_set)) {
+                    src_img = g_xess.output.image;
+                    src_layout = g_xess.output.layout;
+                    src_out_w = g_xess.output.width;
+                    src_out_h = g_xess.output.height;
+                    ui_sep.xess = true;
+                } else if (TaaPass(out, &tmp_view, &tmp_set)) {
+                    src_img = g_taa.images[g_taa.current];
+                    src_layout = g_taa.layouts[g_taa.current];
+                    src_out_w = out->width;
+                    src_out_h = out->height;
+                    ui_sep.taa = true;
+                } else if (g_upscaler.load(std::memory_order_relaxed) && (up_w > out->width || up_h > out->height) &&
+                           FsrEasuPass(out->raw_view ? out->raw_view : out->view, out->width, out->height, up_w, up_h)) {
+                    ui_sep.fsr1 = true;
+                    if (FsrOutput(&tmp_view, &tmp_set)) {
+                        src_img = g_spatial_output.image;
+                        src_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                        src_out_w = g_spatial_output.width;
+                        src_out_h = g_spatial_output.height;
+                    }
+                }
+                const u32 gw = out->game_width ? out->game_width : 1920u;
+                const u32 gh = out->game_height ? out->game_height : 1080u;
+                if (src_img != VK_NULL_HANDLE && EnsureUiSepCanvas(src_out_w, src_out_h, gw, gh)) {
+                    Transition(g.command, src_img, VK_IMAGE_ASPECT_COLOR_BIT, src_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                    Transition(g.command, g_ui_sep.canvas[0].image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    VkImageBlit blit{};
+                    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    blit.srcOffsets[1] = {static_cast<s32>(src_out_w), static_cast<s32>(src_out_h), 1};
+                    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    blit.dstOffsets[1] = {static_cast<s32>(src_out_w), static_cast<s32>(src_out_h), 1};
+                    vk.vkCmdBlitImage(g.command, src_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_ui_sep.canvas[0].image,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+                    Transition(g.command, src_img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src_layout);
+                    g_ui_sep.canvas[0].layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    g_ui_sep.canvas[0].copy_fresh = false;
+                    g_ui_sep.canvas[1].layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    g_ui_sep.canvas[1].copy_fresh = false;
+                    g_ui_sep.depth.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                    g_ui_sep.depth.copy_fresh = false;
+                    ui_sep.active = true;
+                    ui_sep.cur = 0;
+                    ui_sep.mapped_rt = out;
+                    ui_sep.src_w = out->width;
+                    ui_sep.src_h = out->height;
+                    ui_sep.out_w = src_out_w;
+                    ui_sep.out_h = src_out_h;
+                    ui_sep.game_w = gw;
+                    ui_sep.game_h = gh;
+                    if (g_ui_sep.last_src_w != out->width || g_ui_sep.last_src_h != out->height ||
+                        g_ui_sep.last_out_w != src_out_w || g_ui_sep.last_out_h != src_out_h) {
+                        g_ui_sep.last_src_w = out->width;
+                        g_ui_sep.last_src_h = out->height;
+                        g_ui_sep.last_out_w = src_out_w;
+                        g_ui_sep.last_out_h = src_out_h;
+                        std::printf("[UI-SEP] native UI active: 3D scene %ux%u -> UI canvas %ux%u (first UI draw #%u pair=%016llx vc=%u)\n",
+                                    out->width, out->height, src_out_w, src_out_h, queue_index,
+                                    static_cast<unsigned long long>(draw.pair_key), draw.count);
+                    }
+                }
+                bound = VK_NULL_HANDLE;
+            }
+        }
+        // Resolve effective targets/views for this draw (substituting native UI canvas/depth once UI starts).
+        State::RenderTarget* eff_colors[8]{};
+        for (u32 k = 0; k < draw.color_count; ++k) eff_colors[k] = draw.colors[k];
+        State::RenderTarget* eff_depth = draw.depth;
+        State::RenderTarget* eff_img_targets[16]{};
+        VkImageView eff_img_views[16]{};
+        for (u32 i = 0; i < draw.image_count; ++i) {
+            eff_img_targets[i] = draw.images[i].target;
+            eff_img_views[i] = draw.images[i].view;
+        }
+        if (ui_sep.active) {
+            bool samples_mapped = false;
+            for (u32 i = 0; i < draw.image_count; ++i) {
+                if (draw.images[i].target == ui_sep.mapped_rt) samples_mapped = true;
+            }
+            if (draw.color_count == 1 && draw.colors[0] == ui_sep.mapped_rt) {
+                eff_colors[0] = &g_ui_sep.canvas[ui_sep.cur];
+                for (u32 i = 0; i < draw.image_count; ++i) {
+                    if (draw.images[i].target == ui_sep.mapped_rt) {
+                        eff_img_targets[i] = &g_ui_sep.canvas[ui_sep.cur];
+                        eff_img_views[i] = g_ui_sep.canvas[ui_sep.cur].view;
+                    }
+                }
+            } else if (draw.color_count == 1 && samples_mapped && draw.colors[0]->format == VK_FORMAT_R8G8B8A8_UNORM &&
+                       draw.colors[0]->width == ui_sep.src_w && draw.colors[0]->height == ui_sep.src_h) {
+                const u32 prev_idx = ui_sep.cur;
+                const u32 next_idx = prev_idx ^ 1;
+                for (u32 i = 0; i < draw.image_count; ++i) {
+                    if (draw.images[i].target == ui_sep.mapped_rt) {
+                        eff_img_targets[i] = &g_ui_sep.canvas[prev_idx];
+                        eff_img_views[i] = g_ui_sep.canvas[prev_idx].view;
+                    }
+                }
+                g_ui_sep.canvas[next_idx].layout = VK_IMAGE_LAYOUT_UNDEFINED;
+                g_ui_sep.canvas[next_idx].copy_fresh = false;
+                eff_colors[0] = &g_ui_sep.canvas[next_idx];
+                ui_sep.cur = next_idx;
+                ui_sep.mapped_rt = draw.colors[0];
+            } else if (samples_mapped) {
+                for (u32 i = 0; i < draw.image_count; ++i) {
+                    if (draw.images[i].target == ui_sep.mapped_rt) {
+                        eff_img_targets[i] = &g_ui_sep.canvas[ui_sep.cur];
+                        eff_img_views[i] = g_ui_sep.canvas[ui_sep.cur].view;
+                    }
+                }
+            }
+            if (draw.depth &&
+                ((draw.color_count == 1 && eff_colors[0] == &g_ui_sep.canvas[ui_sep.cur]) ||
+                 (draw.color_count == 0 && (draw.clear_depth || draw.clear_stencil) &&
+                  draw.depth->width >= ui_sep.src_w && draw.depth->height >= ui_sep.src_h))) {
+                if (EnsureUiSepDepth(ui_sep.out_w, ui_sep.out_h, draw.depth->format, ui_sep.game_w, ui_sep.game_h)) {
+                    eff_depth = &g_ui_sep.depth;
+                }
+            }
+        }
         // Fase 26: os passes diferidos de luz (sol, nevoa) AMOSTRAM o buffer de profundidade com ele
         // ligado para o teste de profundidade, sem gravar. Isso e valido com o layout somente-leitura;
         // antes o draw era tratado como realimentacao e descartado, e a cena ficava sem a luz do sol.
         bool feedback = false, barrier = false, depth_read = false;
         u32 copy_mask = 0; // imagens deste draw que sao um alvo em que ele mesmo grava: amostram a copia
         for (u32 i = 0; i < draw.image_count; ++i) {
-            State::RenderTarget* sampled = draw.images[i].target;
+            State::RenderTarget* sampled = eff_img_targets[i];
             if (!sampled) {
                 continue;
             }
             feedback |= sampled->layout == VK_IMAGE_LAYOUT_UNDEFINED; // nada foi desenhado nele ainda
-            if (sampled == draw.depth) {
+            if (sampled == eff_depth) {
                 if (draw.depth_write || draw.clear_depth) {
                     copy_mask |= 1u << i;
                 } else {
@@ -7182,7 +8180,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
             }
             bool own = false;
             for (u32 k = 0; k < draw.color_count; ++k) {
-                own |= sampled == draw.colors[k];
+                own |= sampled == eff_colors[k];
             }
             if (own) {
                 copy_mask |= 1u << i;
@@ -7193,7 +8191,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         }
         for (u32 i = 0; i < draw.image_count && !feedback; ++i) {
             if ((copy_mask >> i) & 1) {
-                feedback |= !EnsureTargetCopy(draw.images[i].target);
+                feedback |= !EnsureTargetCopy(eff_img_targets[i]);
             }
         }
         if (feedback) { // amostra um alvo em que nada foi desenhado ainda (ou a copia nao pode ser criada)
@@ -7265,7 +8263,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         }
         // Fase 32: tira a copia do alvo antes do draw que o amostra e grava nele ao mesmo tempo.
         for (u32 i = 0; i < draw.image_count; ++i) {
-            State::RenderTarget* sampled = draw.images[i].target;
+            State::RenderTarget* sampled = eff_img_targets[i];
             if (!((copy_mask >> i) & 1) || sampled->copy_fresh) {
                 continue;
             }
@@ -7290,44 +8288,44 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         for (u32 k = 0; k < draw.color_count; ++k) {
             bool uses_copy = false;
             for (u32 i = 0; i < draw.image_count; ++i) {
-                uses_copy |= ((copy_mask >> i) & 1) && draw.images[i].target == draw.colors[k];
+                uses_copy |= ((copy_mask >> i) & 1) && eff_img_targets[i] == eff_colors[k];
             }
             if (!uses_copy) {
-                draw.colors[k]->copy_fresh = false;
+                eff_colors[k]->copy_fresh = false;
             }
         }
-        if (draw.depth && (draw.depth_write || draw.clear_depth)) {
+        if (eff_depth && (draw.depth_write || draw.clear_depth)) {
             bool uses_copy = false;
             for (u32 i = 0; i < draw.image_count; ++i) {
-                uses_copy |= ((copy_mask >> i) & 1) && draw.images[i].target == draw.depth;
+                uses_copy |= ((copy_mask >> i) & 1) && eff_img_targets[i] == eff_depth;
             }
             if (!uses_copy) {
-                draw.depth->copy_fresh = false;
+                eff_depth->copy_fresh = false;
             }
         }
         // Fase 34: profundidade amostrada (so leitura) com estencil gravado -> layout misto.
         const VkImageLayout wanted_depth_layout = !depth_read            ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                                                   : draw.stencil_write || draw.clear_stencil ? VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL
                                                                          : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-        if (depth_read && draw.depth && draw.depth->layout != wanted_depth_layout) {
+        if (depth_read && eff_depth && eff_depth->layout != wanted_depth_layout) {
             barrier = true;
         }
-        bool same = open && !barrier && draw.color_count == current_count && draw.depth == current_depth &&
-                    (!draw.depth || wanted_depth_layout == current_depth_layout);
+        bool same = open && !barrier && draw.color_count == current_count && eff_depth == current_depth &&
+                    (!eff_depth || wanted_depth_layout == current_depth_layout);
         for (u32 k = 0; same && k < draw.color_count; ++k) {
-            same = draw.colors[k] == current_colors[k];
+            same = eff_colors[k] == current_colors[k];
         }
         if (!same) {
             end_pass();
             for (u32 i = 0; i < draw.image_count; ++i) {
-                if (draw.images[i].target && draw.images[i].target != draw.depth && !((copy_mask >> i) & 1)) {
-                    TransitionTarget(draw.images[i].target, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                if (eff_img_targets[i] && eff_img_targets[i] != eff_depth && !((copy_mask >> i) & 1)) {
+                    TransitionTarget(eff_img_targets[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 }
             }
             VkRenderingAttachmentInfo colors[8]{};
             area = {16384, 16384};
             for (u32 k = 0; k < draw.color_count; ++k) {
-                State::RenderTarget* target = draw.colors[k];
+                State::RenderTarget* target = eff_colors[k];
                 colors[k].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
                 colors[k].imageView = target->view;
                 colors[k].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -7339,28 +8337,28 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
                 current_colors[k] = target;
             }
             VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-            if (draw.depth) {
-                depth.imageView = draw.depth->view;
+            if (eff_depth) {
+                depth.imageView = eff_depth->view;
                 const VkImageLayout depth_layout = wanted_depth_layout;
                 depth.imageLayout = depth_layout;
-                depth.loadOp = draw.depth->layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+                depth.loadOp = eff_depth->layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
                 depth.storeOp = depth_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ? VK_ATTACHMENT_STORE_OP_NONE
                                                                                                 : VK_ATTACHMENT_STORE_OP_STORE;
                 depth.clearValue.depthStencil = {1.0f, 0};
-                TransitionTarget(draw.depth, depth_layout);
-                area.width = std::min(area.width, draw.depth->width);
-                area.height = std::min(area.height, draw.depth->height);
+                TransitionTarget(eff_depth, depth_layout);
+                area.width = std::min(area.width, eff_depth->width);
+                area.height = std::min(area.height, eff_depth->height);
             }
             current_count = draw.color_count;
-            current_depth = draw.depth;
+            current_depth = eff_depth;
             current_depth_layout = wanted_depth_layout;
             VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
             rendering.renderArea = {{0, 0}, area};
             rendering.layerCount = 1;
             rendering.colorAttachmentCount = draw.color_count;
             rendering.pColorAttachments = colors;
-            rendering.pDepthAttachment = draw.depth ? &depth : nullptr;
-            rendering.pStencilAttachment = draw.depth ? &depth : nullptr;
+            rendering.pDepthAttachment = eff_depth ? &depth : nullptr;
+            rendering.pStencilAttachment = eff_depth ? &depth : nullptr;
             vk.vkCmdBeginRendering(g.command, &rendering);
             open = true;
             ++passes;
@@ -7374,7 +8372,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         // 1.9.1: alvo criado em outra resolucao (g_target_scale_*): viewport e scissor do jogo (em pixels de 1080p) escalados
         VkViewport viewport = draw.viewport;
         VkRect2D scissor = draw.scissor;
-        if (const State::RenderTarget* sized = draw.color_count ? draw.colors[0] : draw.depth;
+        if (const State::RenderTarget* sized = draw.color_count ? eff_colors[0] : eff_depth;
             sized && sized->game_width && (sized->width != sized->game_width || sized->height != sized->game_height)) {
             const float sx = static_cast<float>(sized->width) / sized->game_width, sy = static_cast<float>(sized->height) / sized->game_height;
             viewport.x *= sx;
@@ -7493,8 +8491,8 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         }
         for (u32 i = 0; i < draw.image_count; ++i) {
             const bool from_copy = (copy_mask >> i) & 1;
-            image_infos[image_count] = {VK_NULL_HANDLE, from_copy ? draw.images[i].target->copy_view : draw.images[i].view,
-                                        !from_copy && draw.images[i].target && draw.images[i].target == draw.depth
+            image_infos[image_count] = {VK_NULL_HANDLE, from_copy ? eff_img_targets[i]->copy_view : eff_img_views[i],
+                                        !from_copy && eff_img_targets[i] && eff_img_targets[i] == eff_depth
                                             ? current_depth_layout
                                             : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             VkWriteDescriptorSet& write = writes[write_count++];
@@ -7657,9 +8655,12 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     // recem-recriado), repete o alvo do frame anterior. Antes caia no "ultimo alvo grande
     // desenhado", que podia ser um buffer intermediario (normais, velocidade): um quadro de
     // cores piscando na tela.
-    if (!shown || shown->depth || shown->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+    // When UI-SEP redirected the final pass onto g_ui_sep.canvas, the guest display target
+    // itself stays UNDEFINED (its content lives in g_ui_sep.canvas[ui_sep.cur]), so accept it directly.
+    const bool ui_sep_owns_shown = ui_sep.active && shown && shown == ui_sep.mapped_rt;
+    if (!ui_sep_owns_shown && (!shown || shown->depth || shown->layout == VK_IMAGE_LAYOUT_UNDEFINED)) {
         shown = g.last_screen;
-    } else {
+    } else if (shown && !shown->depth && shown->layout != VK_IMAGE_LAYOUT_UNDEFINED) {
         g.last_screen = shown;
     }
     {   // DIAGNOSTICO (LD_SHOW_RT=<endereco em hexa>): mostra na janela um alvo intermediario do jogo
@@ -7668,7 +8669,8 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
             shown = found->second;
         }
     }
-    if (shown && (shown->depth || shown->layout == VK_IMAGE_LAYOUT_UNDEFINED || !shown->present_set)) {
+    const bool ui_sep_matches_shown = ui_sep.active && shown && shown == ui_sep.mapped_rt;
+    if (shown && (shown->depth || (!ui_sep_matches_shown && shown->layout == VK_IMAGE_LAYOUT_UNDEFINED) || !shown->present_set)) {
         shown = nullptr;
     }
     VkPipeline present_pipeline = VK_NULL_HANDLE;
@@ -7689,7 +8691,9 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         quad.uv_offset = 12;
         quad.blend = false;
         present_pipeline = GetPipeline(quad);
-        TransitionTarget(shown, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (!ui_sep_matches_shown) {
+            TransitionTarget(shown, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        }
     }
     // 1.9.1: area da imagem do jogo na janela, na proporcao dela (16:9) - faixas pretas fora
     float out_x = 0.0f, out_y = 0.0f, out_w = static_cast<float>(g.extent.width), out_h = static_cast<float>(g.extent.height);
@@ -7712,7 +8716,9 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         g_view_rect[0] = out_x, g_view_rect[1] = out_y, g_view_rect[2] = out_w, g_view_rect[3] = out_h;
         g_view_extent[0] = static_cast<float>(g.extent.width), g_view_extent[1] = static_cast<float>(g.extent.height);
     }
-    UpdateFrameTemporal();
+    if (!temporal_updated) {
+        UpdateFrameTemporal();
+    }
     u32 upscale_w = static_cast<u32>(out_w), upscale_h = static_cast<u32>(out_h);
     const u64 target = g_upscale_target.load(std::memory_order_relaxed);
     const u32 target_w = static_cast<u32>(target >> 32), target_h = static_cast<u32>(target);
@@ -7730,21 +8736,47 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
             upscale_h = target_h;
         }
     }
-    // 1.9.1 / 2.0: AMD FSR 2 / 3 / 4 ou Intel XeSS 3.0.2 (ampliacao temporal ou Native AA)
-    bool ffx = false, xess = false;
-    if (VkImageView ffx_view = VK_NULL_HANDLE;
-        present_pipeline && FfxPass(shown, upscale_w, upscale_h, &ffx_view, &present_set)) {
-        present_view = ffx_view;
-        ffx = true;
-    } else if (VkImageView xess_view = VK_NULL_HANDLE;
-               present_pipeline && XessPass(shown, upscale_w, upscale_h, &xess_view, &present_set)) {
-        present_view = xess_view;
-        xess = true;
-    } else if (VkImageView taa_view = VK_NULL_HANDLE; TaaPass(present_pipeline ? shown : nullptr, &taa_view, &present_set)) {
-        present_view = taa_view;
-        taa = true;
+    // 1.9.1 / 2.0: NVIDIA DLSS 4, AMD FSR 2 / 3 / 4 ou Intel XeSS 3.0.2 (ampliacao temporal ou Native AA)
+    // Never invoke a second upscaler pass in the same command buffer if UI-SEP already ran one mid-frame.
+    const bool ui_sep_ran_upscaler = ui_sep.active || ui_sep.dlss || ui_sep.ffx || ui_sep.xess || ui_sep.taa || ui_sep.fsr1;
+    bool ffx = false, xess = false, dlss = false;
+    bool ui_sep_present = false;
+    if (ui_sep.active && shown && shown == ui_sep.mapped_rt && present_pipeline) {
+        State::RenderTarget& fin = g_ui_sep.canvas[ui_sep.cur];
+        TransitionTarget(&fin, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        VkDescriptorImageInfo pinfo{g.sampler, fin.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet pwrite{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        pwrite.dstSet = g_ui_sep.present_set;
+        pwrite.descriptorCount = 1;
+        pwrite.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        pwrite.pImageInfo = &pinfo;
+        vk.vkUpdateDescriptorSets(g.device, 1, &pwrite, 0, nullptr);
+        present_view = fin.view;
+        present_set = g_ui_sep.present_set;
+        dlss = ui_sep.dlss;
+        ffx = ui_sep.ffx;
+        xess = ui_sep.xess;
+        taa = ui_sep.taa;
+        ui_sep_present = true;
+    } else if (!ui_sep_ran_upscaler) {
+        if (VkImageView dlss_view = VK_NULL_HANDLE;
+            present_pipeline && DlssPass(shown, upscale_w, upscale_h, &dlss_view, &present_set)) {
+            present_view = dlss_view;
+            dlss = true;
+        } else if (VkImageView ffx_view = VK_NULL_HANDLE;
+                   present_pipeline && FfxPass(shown, upscale_w, upscale_h, &ffx_view, &present_set)) {
+            present_view = ffx_view;
+            ffx = true;
+        } else if (VkImageView xess_view = VK_NULL_HANDLE;
+                   present_pipeline && XessPass(shown, upscale_w, upscale_h, &xess_view, &present_set)) {
+            present_view = xess_view;
+            xess = true;
+        } else if (VkImageView taa_view = VK_NULL_HANDLE; TaaPass(present_pipeline ? shown : nullptr, &taa_view, &present_set)) {
+            present_view = taa_view;
+            taa = true;
+        }
     }
-    if (!ffx && !xess && !taa) {
+    if (!dlss && !ffx && !xess && !taa && !ui_sep_ran_upscaler) {
         ClearJitter();
     }
     bool grab_window = false;
@@ -7755,18 +8787,20 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     }
     const bool native_ffx = g_ffx_wanted && g_ffx_native;
     const bool native_xess = g_xess_wanted && g_xess_native;
+    const bool native_dlss = g_dlss_wanted && g_dlss_native;
     const bool allow_spatial_upscale = g_upscaler || (!GameMenuPaused() &&
-                                       ((g_ffx_wanted && !native_ffx) || (g_xess_wanted && !native_xess)));
-    bool fsr = shown && present_pipeline && allow_spatial_upscale && !ffx && !xess &&
+                                       ((g_ffx_wanted && !native_ffx) || (g_xess_wanted && !native_xess) ||
+                                        (g_dlss_wanted && !native_dlss)));
+    bool fsr = shown && present_pipeline && allow_spatial_upscale && !ui_sep_ran_upscaler && !dlss && !ffx && !xess &&
                FsrEasuPass(present_view, shown->width, shown->height, upscale_w, upscale_h);
-    bool spatial_output = false;
+    bool spatial_output = ui_sep_present && ui_sep.fsr1;
     if (fsr && (upscale_w != static_cast<u32>(out_w) || upscale_h != static_cast<u32>(out_h))) {
         spatial_output = FsrOutput(&present_view, &present_set);
         fsr = false; // Com um alvo separado, a janela recebe a imagem pronta.
     }
     // imagem maior que a area na janela (resolucao acima do monitor): reducao com filtro de area em vez do bilinear
-    const u32 present_w = ffx ? g_ffx.output.width : xess ? g_xess.output.width : spatial_output ? upscale_w : shown ? shown->width : 0;
-    const u32 present_h = ffx ? g_ffx.output.height : xess ? g_xess.output.height : spatial_output ? upscale_h : shown ? shown->height : 0;
+    const u32 present_w = ui_sep_present ? ui_sep.out_w : dlss ? g_dlss.output.width : ffx ? g_ffx.output.width : xess ? g_xess.output.width : spatial_output ? upscale_w : shown ? shown->width : 0;
+    const u32 present_h = ui_sep_present ? ui_sep.out_h : dlss ? g_dlss.output.height : ffx ? g_ffx.output.height : xess ? g_xess.output.height : spatial_output ? upscale_h : shown ? shown->height : 0;
     // Com escala exata de 2:1, uma amostra bilinear central calcula a media dos quatro texels.
     // O filtro de area mais largo so e necessario para outras proporcoes.
     const bool exact_box = (present_w == out_w || present_w == 2 * out_w) &&
@@ -7780,7 +8814,7 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
     u32 grade_src_h = present_h ? present_h : (shown ? shown->height : 1);
     const int requested_aa = g_aa_mode.load(std::memory_order_relaxed);
     const bool spatial_aa = !GameMenuPaused() && (requested_aa == 2 ||
-                            (!ffx && !xess && !taa && (requested_aa == 1 || native_ffx || native_xess)));
+                            (!dlss && !ffx && !xess && !taa && (requested_aa == 1 || native_ffx || native_xess || native_dlss)));
     bool grade = shown && present_pipeline && (spatial_aa || IsColorGradeActive(grade_cfg)) && EnsureColorGrade();
     if (grade && ((fsr && !g_fsr.rcas_rt) || (down && !g_down.pipeline_rt))) {
         grade = false;
@@ -7820,9 +8854,9 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         }
     }
     if (shown && present_pipeline && !GameMenuPaused()) {
-        g_active_upscaler.store(ffx && !native_ffx ? g_ffx.actual_major : xess && !native_xess ? 5 : fsr || spatial_output ? 1 : 0,
+        g_active_upscaler.store(dlss && !native_dlss ? 6 : ffx && !native_ffx ? g_ffx.actual_major : xess && !native_xess ? 5 : fsr || spatial_output ? 1 : 0,
                                 std::memory_order_relaxed);
-        g_active_aa.store(ffx && native_ffx ? (g_ffx.actual_major == 4 ? 3 : 2) : xess && native_xess ? 4 :
+        g_active_aa.store(dlss && native_dlss ? 6 : ffx && native_ffx ? (g_ffx.actual_major == 4 ? 3 : 2) : xess && native_xess ? 4 :
                           taa ? 1 : spatial_aa && grade ? 5 : 0, std::memory_order_relaxed);
     }
     // HDR nativo: a imagem do jogo vai para uma imagem SDR intermediaria do tamanho da janela, as sobreposicoes do port
@@ -7996,6 +9030,15 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         g.statics.head = 0;
         g.static_reset = false;
         ++g.static_generation;
+    }
+    if (g.samplers_dirty.exchange(false, std::memory_order_acq_rel)) {
+        QueueWaitIdle();
+        for (auto& [key, sampler] : g.game_samplers) {
+            if (sampler) vk.vkDestroySampler(g.device, sampler, nullptr);
+        }
+        g.game_samplers.clear();
+        std::printf("[RENDER] rebuilt game samplers (AF %dx, mipLodBias %.2f)\n",
+                    g_anisotropy.load(std::memory_order_relaxed), g_upscale_mip_bias.load(std::memory_order_relaxed));
     }
 
     VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -8495,6 +9538,7 @@ bool VulkanRenderer::QueueGameDraw(const GameDraw& draw) {
         }
     }
     queued.clear_depth = draw.clear_depth && queued.depth;
+    queued.world_camera = draw.world_camera;
     queued.depth_write = queued.depth && ((draw.depth_control >> 1) & 1) && ((draw.depth_control >> 2) & 1);
     queued.clear_depth_value = draw.clear_depth_value;
     {
@@ -9622,9 +10666,31 @@ int VulkanRenderer::ActiveAntiAliasing() const {
     return g_active_aa.load(std::memory_order_relaxed);
 }
 
+static void UpdateUpscaleMipBias() {
+    const u32 pct = g_render_scale_pct;
+    float bias = 0.0f;
+    if (pct < 100) {
+        const float ratio = 100.0f / static_cast<float>(std::max(pct, 25u));
+        const bool temporal = g_ffx_wanted.load(std::memory_order_relaxed) != 0 ||
+                              g_xess_wanted.load(std::memory_order_relaxed) != 0 ||
+                              g_dlss_wanted.load(std::memory_order_relaxed) != 0;
+        // Negative mipLodBias per AMD FidelityFX / Intel XeSS / NVIDIA DLSS SDK guidance to prevent blurry mipmaps at <100% scale.
+        bias = temporal ? std::clamp(-std::log2(ratio) - 0.5f, -2.5f, 0.0f)
+                        : std::clamp(-std::log2(ratio), -2.0f, 0.0f);
+    }
+    const float prev = g_upscale_mip_bias.exchange(bias, std::memory_order_relaxed);
+    if (std::fabs(prev - bias) > 0.02f) {
+        std::printf("[RENDER] texture mipLodBias: %.2f (scale %u%%)\n", bias, pct);
+        if (g.active) {
+            g.samplers_dirty.store(true, std::memory_order_release);
+        }
+    }
+}
+
 void VulkanRenderer::SetUpscaler(int mode, float sharpness) {
     g_upscaler = mode;
     g_fsr_sharpness = sharpness;
+    UpdateUpscaleMipBias();
     std::printf("[RENDER] upscaler: %s (sharpness %.2f)\n", mode == 1 ? "AMD FidelityFX FSR 1" : "bilinear", sharpness);
 }
 
@@ -9679,6 +10745,7 @@ void VulkanRenderer::SetRenderResolution(u32 width, u32 height) {
     const u32 render_w = static_cast<u32>(std::lround(1920.0f * g_target_scale_x));
     const u32 render_h = static_cast<u32>(std::lround(1080.0f * g_target_scale_y));
     g_configured_render_size.store((static_cast<u64>(render_w) << 32) | render_h, std::memory_order_relaxed);
+    UpdateUpscaleMipBias();
     std::printf("[RENDER] configured %ux%u (scale %.3f x %.3f of 1920x1080, camera x %.3f y %.3f)\n", render_w,
                 render_h, g_target_scale_x, g_target_scale_y, g_camera_scale_x, g_camera_scale_y);
 }
@@ -9686,8 +10753,9 @@ void VulkanRenderer::SetRenderResolution(u32 width, u32 height) {
 bool NeedsSceneCamera() {
     return (g.native_boot_raster.load(std::memory_order_relaxed) &&
             (g_target_scale_x != 1.0f || g_target_scale_y != 1.0f)) ||
-           g_aa_mode.load(std::memory_order_relaxed) == 1 || g_ffx_wanted.load(std::memory_order_relaxed) ||
-           g_xess_wanted.load(std::memory_order_relaxed);
+           g_aa_mode.load(std::memory_order_relaxed) == 1 || g_upscaler.load(std::memory_order_relaxed) != 0 ||
+           g_ffx_wanted.load(std::memory_order_relaxed) ||
+           g_xess_wanted.load(std::memory_order_relaxed) || g_dlss_wanted.load(std::memory_order_relaxed);
 }
 
 void NoteSceneCamera(const float matrix[16], u64 depth_address) {
@@ -9728,11 +10796,14 @@ void SetTemporalUpscaler(int major, bool native) {
     if (major) {
         g_xess_wanted = false;
         g_xess_native = false;
+        g_dlss_wanted = false;
+        g_dlss_native = false;
     }
     g_ffx_wanted = major;
     g_ffx_native = native;
     g_ffx.failed_context = false;
     g_ffx.reset = true;
+    UpdateUpscaleMipBias();
     if (major) {
         std::printf("[RENDER] temporal upscaler: AMD FSR %s%s\n", major == 9 ? "(newest)" : std::to_string(major).c_str(),
                     native ? " (native AA)" : "");
@@ -9745,11 +10816,14 @@ void SetXessUpscaler(bool enabled, bool native) {
     if (enabled) {
         g_ffx_wanted = 0;
         g_ffx_native = false;
+        g_dlss_wanted = false;
+        g_dlss_native = false;
     }
     g_xess_wanted = enabled;
     g_xess_native = native;
     g_xess.failed = false;
     g_xess.reset = true;
+    UpdateUpscaleMipBias();
     if (enabled) {
         std::printf("[RENDER] temporal upscaler: Intel XeSS%s\n", native ? " (native AA)" : "");
     }
@@ -9762,6 +10836,50 @@ void GetXessUpscaler(bool* enabled, bool* native) {
 
 bool XessAvailable() {
     return g_xess_device_ready && g_xess_api.ok;
+}
+
+void SetDlssUpscaler(bool enabled, bool native) {
+    const TimedLock lock(g.mutex);
+    if (g_dlss_wanted == enabled && g_dlss_native == native) return;
+    if (enabled) {
+        g_ffx_wanted = 0;
+        g_ffx_native = false;
+        g_xess_wanted = false;
+        g_xess_native = false;
+    }
+    g_dlss_wanted = enabled;
+    g_dlss_native = native;
+    g_dlss.failed = false;
+    g_dlss.reset = true;
+    UpdateUpscaleMipBias();
+    if (enabled) {
+        std::printf("[RENDER] temporal upscaler: NVIDIA %s\n", native ? "DLAA" : "DLSS 4");
+    }
+}
+
+void GetDlssUpscaler(bool* enabled, bool* native) {
+    if (enabled) *enabled = g_dlss_wanted.load(std::memory_order_relaxed);
+    if (native) *native = g_dlss_native.load(std::memory_order_relaxed);
+}
+
+bool DlssAvailable() {
+    return g_dlss_device_ready && g_dlss_api.ok && g_dlss_api.ngx_inited;
+}
+
+bool Fsr4Available() {
+    const TimedLock lock(g.mutex);
+    if (!g.device || !g.physical) {
+        return false;
+    }
+    if (!LoadFfx()) {
+        return false;
+    }
+    for (const auto& v : g_ffx.versions) {
+        if (FfxMajor(v.second) >= 4) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void SetImageColorSettings(const ImageColorSettings& settings) {

@@ -230,6 +230,7 @@ struct GameDraw {
     u32 clear_stencil_value = 0;
     u32 cull = 0;           // bit 0 = descarta frente, bit 1 = descarta verso, bit 2 = frente em sentido horario
     bool depth_clamp = true;
+    bool world_camera = false; // 3D scene perspective camera (excludes 2D UI & HUD overlay cameras)
     float blend_constants[4] = {};
     float viewport[6] = {0, 0, 1920, 1080, 0, 1}; // x, y, largura, altura (com sinal), minZ, maxZ - em pixels do alvo
     s32 scissor[4] = {0, 0, 16384, 16384};       // x0, y0, x1, y1
@@ -458,6 +459,11 @@ void SetTemporalUpscaler(int major, bool native);
 void SetXessUpscaler(bool enabled, bool native);
 void GetXessUpscaler(bool* enabled, bool* native);
 bool XessAvailable();
+// NVIDIA DLSS 4 (Vulkan, dynamic _nvngx.dll + nvngx_dlss.dll): native = DLAA.
+void SetDlssUpscaler(bool enabled, bool native);
+void GetDlssUpscaler(bool* enabled, bool* native);
+bool DlssAvailable();
+bool Fsr4Available();
 
 // Ajustes de imagem em tempo real (painel F3): brilho, contraste, saturacao, vibracao, gama, temperatura, matiz, RGB e nitidez.
 struct ImageColorSettings {

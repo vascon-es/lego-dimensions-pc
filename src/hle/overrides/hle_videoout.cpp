@@ -386,8 +386,8 @@ static std::array<MenuItem, kMenuCount> g_menu_items{{
     {"WINDOW RES (RESTART)", {}, kMenuResDefault}, // opcoes: g_res_list (InitMenuDefaults)
     {"TARGET UPSCALE RES", {}, 0},                    // opcoes: g_target_list
     {"RENDER SCALE (RESTART)", {"50%", "67%", "75%", "85%", "100%", "125%", "150%", "200%"}, 4},
-    {"UPSCALER", {"OFF", "FSR 1.0", "FSR 2", "FSR 3", "FSR 4", "INTEL XESS 3.0"}, 1},
-    {"ANTI-ALIASING", {"OFF", "TAA X16", "FSR 3 AA", "FSR 4 AA", "XESS NATIVE AA", "SPATIAL AA"}, 0},
+    {"UPSCALER", {"OFF", "FSR 1.0", "FSR 3", "NVIDIA DLSS 4", "INTEL XESS 3.0"}, 1},
+    {"ANTI-ALIASING", {"OFF", "TAA X16", "FSR 3 AA", "NVIDIA DLAA", "XESS NATIVE AA", "SPATIAL AA"}, 0},
     {"DEPTH OF FIELD", {"GAME DEFAULT", "OFF"}, 0},
     {"VEGETATION DISTANCE", {"100%", "85%", "70%", "125%", "150%", "200%"}, 0},
     {"PROP DISTANCE", {"100%", "125%", "150%", "200%"}, 0},
@@ -410,6 +410,96 @@ static std::array<MenuItem, kMenuCount> g_menu_items{{
 }};
 constexpr int kMenuGraphicsLast = kMenuHdrPaperWhite; // ultima linha da pagina Graficos (Opcoes do jogo)
 std::array<std::atomic<int>, kMenuGraphicsLast + 1> g_graphics_saved{};
+
+// Upscaler IDs: 0=off, 1=fsr1, 3=fsr3, 4=fsr4 (RDNA4 only), 5=xess, 6=dlss
+// AA IDs:       0=off, 1=taa, 2=fsr3aa, 3=fsr4aa (RDNA4 only), 4=xessaa, 5=spatial, 6=dlaa
+std::vector<int> g_up_ids = {0, 1, 3};
+std::vector<int> g_aa_ids = {0, 1, 2, 5};
+int g_up_avail_mask = -1;
+
+static int MenuUpId(int sel) {
+    if (sel >= 0 && sel < static_cast<int>(g_up_ids.size())) return g_up_ids[sel];
+    return 0;
+}
+static int MenuAaId(int sel) {
+    if (sel >= 0 && sel < static_cast<int>(g_aa_ids.size())) return g_aa_ids[sel];
+    return 0;
+}
+static int FindUpIdx(int id) {
+    for (int i = 0; i < static_cast<int>(g_up_ids.size()); ++i) {
+        if (g_up_ids[i] == id) return i;
+    }
+    return 0;
+}
+static int FindAaIdx(int id) {
+    for (int i = 0; i < static_cast<int>(g_aa_ids.size()); ++i) {
+        if (g_aa_ids[i] == id) return i;
+    }
+    return 0;
+}
+
+static void RefreshUpscalerMenuOptions() {
+    const bool has_fsr4 = render::Fsr4Available();
+    const bool has_dlss = render::DlssAvailable();
+    const bool has_xess = render::XessAvailable();
+    const int mask = (has_fsr4 ? 1 : 0) | (has_dlss ? 2 : 0) | (has_xess ? 4 : 0) | (lang::Pt() ? 8 : 0);
+    if (mask == g_up_avail_mask) return;
+    const bool had_prev = g_up_avail_mask >= 0;
+    const int prev_up_id = had_prev ? MenuUpId(g_menu_items[kMenuUpscaler].selected.load()) : -1;
+    const int prev_aa_id = had_prev ? MenuAaId(g_menu_items[kMenuAA].selected.load()) : -1;
+    const int saved_up_id = had_prev ? MenuUpId(g_graphics_saved[kMenuUpscaler].load()) : -1;
+    const int saved_aa_id = had_prev ? MenuAaId(g_graphics_saved[kMenuAA].load()) : -1;
+    g_up_avail_mask = mask;
+
+    const bool pt = lang::Pt();
+    g_up_ids.clear();
+    g_menu_items[kMenuUpscaler].options.clear();
+    auto add_up = [&](int id, const char* label) {
+        g_up_ids.push_back(id);
+        g_menu_items[kMenuUpscaler].options.emplace_back(label);
+    };
+    add_up(0, pt ? "DESLIGADO" : "OFF");
+    add_up(1, "FSR 1.0");
+    add_up(3, "FSR 3");
+    if (has_fsr4) add_up(4, "FSR 4");
+    if (has_dlss) add_up(6, "NVIDIA DLSS 4");
+    if (has_xess) add_up(5, "INTEL XESS 3.0");
+
+    g_aa_ids.clear();
+    g_menu_items[kMenuAA].options.clear();
+    auto add_aa = [&](int id, const char* label) {
+        g_aa_ids.push_back(id);
+        g_menu_items[kMenuAA].options.emplace_back(label);
+    };
+    add_aa(0, pt ? "DESLIGADO" : "OFF");
+    add_aa(1, "TAA X16");
+    add_aa(2, "FSR 3 AA");
+    if (has_fsr4) add_aa(3, "FSR 4 AA");
+    if (has_dlss) add_aa(6, "NVIDIA DLAA");
+    if (has_xess) add_aa(4, "XESS NATIVE AA");
+    add_aa(5, pt ? "AA ESPACIAL" : "SPATIAL AA");
+
+    if (had_prev) {
+        int major = 0;
+        bool native = false;
+        render::GetTemporalUpscaler(&major, &native);
+        bool xess_on = false, xess_native = false;
+        render::GetXessUpscaler(&xess_on, &xess_native);
+        bool dlss_on = false, dlss_native = false;
+        render::GetDlssUpscaler(&dlss_on, &dlss_native);
+        const int live_up_id = dlss_on && !dlss_native ? 6
+            : xess_on && !xess_native ? 5
+            : major == 4 && !native && has_fsr4 ? 4
+            : major >= 2 && major <= 4 && !native ? 3
+            : render::VulkanRenderer::Instance().SpatialUpscaler();
+        const int aa = render::GetAntiAliasing();
+        const int live_aa_id = dlss_native ? 6 : xess_native ? 4 : native ? (major == 4 && has_fsr4 ? 3 : 2) : aa == 1 ? 1 : aa == 2 ? 5 : 0;
+        g_menu_items[kMenuUpscaler].selected = FindUpIdx(live_up_id ? live_up_id : prev_up_id);
+        g_menu_items[kMenuAA].selected = FindAaIdx(live_aa_id ? live_aa_id : prev_aa_id);
+        g_graphics_saved[kMenuUpscaler] = FindUpIdx(live_up_id ? live_up_id : saved_up_id);
+        g_graphics_saved[kMenuAA] = FindAaIdx(live_aa_id ? live_aa_id : saved_aa_id);
+    }
+}
 
 // HDR nativo: limites dos niveis (nits), iguais aos do renderer
 constexpr int kHdrPeakMin = 400, kHdrPeakMax = 10000, kHdrWhiteMin = 80, kHdrWhiteMax = 500;
@@ -935,10 +1025,10 @@ static void ApplyAndSaveVideoSettings() {
     }
 
     // Upscaler + Anti-aliasing (both apply live!)
-    static const wchar_t* const kUpStr[] = {L"off", L"fsr1", L"fsr2", L"fsr3", L"fsr4", L"xess"};
-    static const wchar_t* const kAaStr[] = {L"off", L"taa", L"fsraa", L"fsraa4", L"xessaa", L"spatial"};
-    const int up = g_menu_items[kMenuUpscaler].selected;
-    const int aa = g_menu_items[kMenuAA].selected;
+    const int up_sel = g_menu_items[kMenuUpscaler].selected;
+    const int aa_sel = g_menu_items[kMenuAA].selected;
+    const int up_id = MenuUpId(up_sel);
+    const int aa_id = MenuAaId(aa_sel);
 
     // Os alvos internos sao alocados na inicializacao. Ao escolher um upscaler novo com
     // escala nativa, sugere Qualidade (67%) quando a resolucao alvo nao for maior que a base.
@@ -950,27 +1040,52 @@ static void ApplyAndSaveVideoSettings() {
     const u32 target_h = fixed_target ? g_target_list[tr].h : g_window_height.load();
     u32 render_w = 0, render_h = 0;
     renderer.GetConfiguredRenderResolution(&render_w, &render_h);
-    if (up && up != g_graphics_saved[kMenuUpscaler] && rs == 4 && rs == g_graphics_saved[kMenuRenderScale] &&
+    if (up_id && up_sel != g_graphics_saved[kMenuUpscaler] && rs == 4 && rs == g_graphics_saved[kMenuRenderScale] &&
         target_w <= render_w && target_h <= render_h) {
         rs = 1;
         g_menu_items[kMenuRenderScale].selected = rs;
     }
     WriteLauncherIni(L"escala", std::to_wstring(kScales[rs]).c_str());
-    if (up >= 0 && up < 6) {
-        WriteLauncherIni(L"upscaler", kUpStr[up]);
-    }
-    if (aa >= 0 && aa < static_cast<int>(std::size(kAaStr))) {
-        WriteLauncherIni(L"antialiasing", kAaStr[aa]);
-    }
-    const bool use_xess = up == 5 || aa == 4;
-    const int temporal = aa == 2 ? 3 : aa == 3 ? 4 : up >= 2 && up <= 4 ? up : 0;
-    renderer.SetUpscaler(up == 1 ? 1 : 0, 0.25f);
-    render::SetAntiAliasing(aa == 1 ? 1 : aa == 5 ? 2 : 0);
-    if (use_xess) {
-        render::SetXessUpscaler(true, aa == 4);
-    } else {
+    auto up_ini = [](int id) -> const wchar_t* {
+        switch (id) {
+        case 1: return L"fsr1";
+        case 3: return L"fsr3";
+        case 4: return L"fsr4";
+        case 5: return L"xess";
+        case 6: return L"dlss";
+        default: return L"off";
+        }
+    };
+    auto aa_ini = [](int id) -> const wchar_t* {
+        switch (id) {
+        case 1: return L"taa";
+        case 2: return L"fsraa";
+        case 3: return L"fsraa4";
+        case 4: return L"xessaa";
+        case 5: return L"spatial";
+        case 6: return L"dlaa";
+        default: return L"off";
+        }
+    };
+    WriteLauncherIni(L"upscaler", up_ini(up_id));
+    WriteLauncherIni(L"antialiasing", aa_ini(aa_id));
+    const bool use_dlss = up_id == 6 || aa_id == 6;
+    const bool use_xess = !use_dlss && (up_id == 5 || aa_id == 4);
+    const int temporal = aa_id == 2 ? 3 : aa_id == 3 ? 4 : up_id >= 2 && up_id <= 4 ? up_id : 0;
+    renderer.SetUpscaler(up_id == 1 ? 1 : 0, 0.25f);
+    render::SetAntiAliasing(aa_id == 1 ? 1 : aa_id == 5 ? 2 : 0);
+    if (use_dlss) {
         render::SetXessUpscaler(false, false);
-        render::SetTemporalUpscaler(temporal, aa == 2 || aa == 3);
+        render::SetTemporalUpscaler(0, false);
+        render::SetDlssUpscaler(true, aa_id == 6);
+    } else if (use_xess) {
+        render::SetDlssUpscaler(false, false);
+        render::SetTemporalUpscaler(0, false);
+        render::SetXessUpscaler(true, aa_id == 4);
+    } else {
+        render::SetDlssUpscaler(false, false);
+        render::SetXessUpscaler(false, false);
+        render::SetTemporalUpscaler(temporal, aa_id == 2 || aa_id == 3);
     }
 
     if (g_dof_supported) {
@@ -1036,7 +1151,7 @@ static void ApplyAndSaveVideoSettings() {
     // FPS counter
     SetStatsOverlay(g_menu_items[kMenuFpsCounter].selected == 1);
 
-    g_save_needs_xess_restart = (up == 5 || aa == 4) && !render::XessAvailable();
+    g_save_needs_xess_restart = (up_id == 5 || aa_id == 4) && !render::XessAvailable();
     g_save_needs_resolution_restart = g_save_needs_resolution_restart || r != g_graphics_saved[kMenuRes] ||
                                       rs != g_graphics_saved[kMenuRenderScale];
     for (size_t i = 0; i < g_graphics_saved.size(); ++i) g_graphics_saved[i] = g_menu_items[i].selected.load();
@@ -1101,14 +1216,13 @@ static void InitMenuDefaults() {
     if (s_init) return;
     s_init = true;
 
+    RefreshUpscalerMenuOptions();
     if (lang::Pt()) {
         g_menu_items[kMenuRes].label = "RESOLUCAO JANELA (REINICIAR)";
         g_menu_items[kMenuTargetRes].label = "RESOLUCAO ALVO (UPSCALE)";
         g_menu_items[kMenuRenderScale].label = "ESCALA DE RENDER (REINICIAR)";
         g_menu_items[kMenuUpscaler].label = "UPSCALER";
-        g_menu_items[kMenuUpscaler].options = {"DESLIGADO", "FSR 1.0", "FSR 2", "FSR 3", "FSR 4", "INTEL XESS 3.0"};
         g_menu_items[kMenuAA].label = "ANTI-ALIASING";
-        g_menu_items[kMenuAA].options = {"DESLIGADO", "TAA X16", "FSR 3 AA", "FSR 4 AA", "XESS NATIVE AA", "AA ESPACIAL"};
         g_menu_items[kMenuDepthOfField].label = "PROFUNDIDADE DE CAMPO";
         g_menu_items[kMenuDepthOfField].options = {"PADRAO DO JOGO", "DESLIGADA"};
         g_menu_items[kMenuSceneDistance].label = "DISTANCIA DA VEGETACAO";
@@ -1167,14 +1281,18 @@ static void InitMenuDefaults() {
             }
         }
 
-        static const wchar_t* const kUp[] = {L"off", L"fsr1", L"fsr2", L"fsr3", L"fsr4", L"xess"};
+        const bool has_fsr4 = render::Fsr4Available();
+        const bool has_dlss = render::DlssAvailable();
+        const bool has_xess = render::XessAvailable();
         GetPrivateProfileStringW(L"launcher", L"upscaler", L"fsr1", buf, 64, ini.wstring().c_str());
-        g_menu_items[kMenuUpscaler].selected = 1;
-        for (int i = 0; i < 6; ++i) {
-            if (!_wcsicmp(buf, kUp[i])) {
-                g_menu_items[kMenuUpscaler].selected = i;
-            }
-        }
+        int ini_up_id = 1;
+        if (!_wcsicmp(buf, L"off")) ini_up_id = 0;
+        else if (!_wcsicmp(buf, L"fsr1")) ini_up_id = 1;
+        else if (!_wcsicmp(buf, L"fsr2") || !_wcsicmp(buf, L"fsr3")) ini_up_id = 3;
+        else if (!_wcsicmp(buf, L"fsr4")) ini_up_id = has_fsr4 ? 4 : 3;
+        else if (!_wcsicmp(buf, L"dlss")) ini_up_id = has_dlss ? 6 : 3;
+        else if (!_wcsicmp(buf, L"xess")) ini_up_id = has_xess ? 5 : 3;
+        g_menu_items[kMenuUpscaler].selected = FindUpIdx(ini_up_id);
 
         GetPrivateProfileStringW(L"launcher", L"icones", L"auto", buf, 64, ini.wstring().c_str());
         if (wcsstr(buf, L"ps4") || wcsstr(buf, L"ps3")) g_menu_items[kMenuIcons].selected = 1;
@@ -1216,10 +1334,18 @@ static void InitMenuDefaults() {
     render::GetTemporalUpscaler(&major, &native);
     bool xess_on = false, xess_native = false;
     render::GetXessUpscaler(&xess_on, &xess_native);
-    g_menu_items[kMenuUpscaler].selected = xess_on && !xess_native ? 5
-        : major >= 2 && major <= 4 && !native ? major : render::VulkanRenderer::Instance().SpatialUpscaler();
+    bool dlss_on = false, dlss_native = false;
+    render::GetDlssUpscaler(&dlss_on, &dlss_native);
+    const bool has_fsr4 = render::Fsr4Available();
+    const int cur_up_id = dlss_on && !dlss_native ? 6
+        : xess_on && !xess_native ? 5
+        : major == 4 && !native && has_fsr4 ? 4
+        : major >= 2 && major <= 4 && !native ? 3
+        : render::VulkanRenderer::Instance().SpatialUpscaler();
+    g_menu_items[kMenuUpscaler].selected = FindUpIdx(cur_up_id);
     const int aa = render::GetAntiAliasing();
-    g_menu_items[kMenuAA].selected = xess_native ? 4 : native ? (major == 4 ? 3 : 2) : aa == 1 ? 1 : aa == 2 ? 5 : 0;
+    const int cur_aa_id = dlss_native ? 6 : xess_native ? 4 : native ? (major == 4 && has_fsr4 ? 3 : 2) : aa == 1 ? 1 : aa == 2 ? 5 : 0;
+    g_menu_items[kMenuAA].selected = FindAaIdx(cur_aa_id);
     g_menu_items[kMenuFps].selected = !g_unlocked_fps.load() ? (g_force_60hz.load() ? 1 : 0)
                                                                : (render::VulkanRenderer::Instance().NoVsync() ? 3 : 2);
     g_menu_items[kMenuFpsCounter].selected = g_stats_overlay.load() ? 1 : 0;
@@ -1277,6 +1403,7 @@ static void CloseImageMenuInternal() {
 
 static void SwitchVideoImageTab(bool to_image) {
     InitMenuDefaults();
+    RefreshUpscalerMenuOptions();
     if (to_image) {
         g_video_menu_open = false;
         g_achievements_overlay_open = false;
@@ -1351,13 +1478,22 @@ static void StepVideoMenuOption(int delta) {
     if (count <= 0) return;
     item.selected = ((item.selected + delta) % count + count) % count;
     // O mesmo quadro so pode passar por um AA temporal.
-    if (g_menu_selected == kMenuUpscaler && ((item.selected >= 2 && g_menu_items[kMenuAA].selected == 1) ||
-        (item.selected > 0 && g_menu_items[kMenuAA].selected >= 2 && g_menu_items[kMenuAA].selected <= 4))) {
-        g_menu_items[kMenuAA].selected = 0;
+    if (g_menu_selected == kMenuUpscaler) {
+        const int uid = MenuUpId(item.selected.load());
+        const int aid = MenuAaId(g_menu_items[kMenuAA].selected.load());
+        const bool up_temporal = uid >= 2;
+        const bool aa_native = aid == 2 || aid == 3 || aid == 4 || aid == 6;
+        if ((up_temporal && aid == 1) || (uid > 0 && aa_native)) {
+            g_menu_items[kMenuAA].selected = FindAaIdx(0);
+        }
     }
-    if (g_menu_selected == kMenuAA && ((item.selected >= 2 && item.selected <= 4) ||
-        (item.selected == 1 && g_menu_items[kMenuUpscaler].selected >= 2))) {
-        g_menu_items[kMenuUpscaler].selected = 0;
+    if (g_menu_selected == kMenuAA) {
+        const int aid = MenuAaId(item.selected.load());
+        const int uid = MenuUpId(g_menu_items[kMenuUpscaler].selected.load());
+        const bool aa_native = aid == 2 || aid == 3 || aid == 4 || aid == 6;
+        if (aa_native || (aid == 1 && uid >= 2)) {
+            g_menu_items[kMenuUpscaler].selected = FindUpIdx(0);
+        }
     }
     if (g_menu_selected == kMenuPopupStyle) {
         if (item.selected >= 0 && item.selected < hle::trophy_popup::kStyleCount) {
@@ -2139,6 +2275,7 @@ bool OpenGraphicsFromOptions() {
     if (!NativeOptionsVisible() || g_video_menu_open.load() || g_image_menu_open.load() ||
         g_logs_overlay_open.load() || g_achievements_overlay_open.load() || g_mp_panel_open.load()) return false;
     InitMenuDefaults();
+    RefreshUpscalerMenuOptions();
     for (size_t i = 0; i < g_graphics_saved.size(); ++i) g_menu_items[i].selected = g_graphics_saved[i].load();
     g_menu_selected = kMenuRes;
     g_save_confirm_timer = 0;
@@ -2244,6 +2381,7 @@ void UpdateWideCamera() {
 
 void ToggleVideoSettingsMenu() {
     InitMenuDefaults();
+    RefreshUpscalerMenuOptions();
     g_graphics_from_options = false;
     const bool next = !g_video_menu_open.load();
     if (next) {
@@ -4355,14 +4493,14 @@ bool DrawNativeGraphicsPage(OverlayCanvas& canvas) {
         }
     };
     text(pt ? "Gráficos" : "Graphics", cx, cy - 353 * scale, 58 * scale, yellow, 1);
-    const char* const upscalers[]{pt ? "Sem ampliação" : "No upscaling", "FSR 1", "FSR 2", "FSR 3", "FSR 4", "XeSS"};
+    const char* const upscalers[]{pt ? "Sem ampliação" : "No upscaling", "FSR 1", "FSR 2", "FSR 3", "FSR 4", "XeSS", "DLSS 4"};
     u32 render_w = 0, render_h = 0;
     renderer.GetPresentedRenderResolution(&render_w, &render_h);
     const char* const aa[]{pt ? "AA desligado" : "AA off", "TAA", "FSR 3 AA", "FSR 4 AA", "XeSS AA",
-                          pt ? "AA espacial" : "Spatial AA"};
+                          pt ? "AA espacial" : "Spatial AA", "DLAA"};
     const auto status = std::string(pt ? "Em jogo  " : "In game  ") + std::to_string(render_w) + " x " + std::to_string(render_h) + "  |  " +
-                        upscalers[std::clamp(renderer.ActiveUpscaler(), 0, 5)] + "  |  " +
-                        aa[std::clamp(renderer.ActiveAntiAliasing(), 0, 5)];
+                        upscalers[std::clamp(renderer.ActiveUpscaler(), 0, 6)] + "  |  " +
+                        aa[std::clamp(renderer.ActiveAntiAliasing(), 0, 6)];
     text(status, cx, cy - 287 * scale, 29 * scale, selected, 1);
     const char* const labels_pt[] = {"Resolução base", "Resolução alvo", "Escala interna", "Upscaler", "Antisserrilhado",
         "Profundidade de campo", "Distância da vegetação", "Distância dos objetos", "Filtro de texturas", "Modo de tela", "Taxa de quadros",
@@ -4650,8 +4788,8 @@ void QueueStatsOverlay() {
         render::VulkanRenderer::Instance().GetTargetUpscaleResolution(&tw, &th);
         const std::string tgt_txt = (tw && th) ? (std::to_string(tw) + "X" + std::to_string(th))
                                                : (std::to_string(client.right) + "X" + std::to_string(client.bottom));
-        const char* const upscalers[]{lang::Pt() ? "SEM UPSCALE" : "NO UPSCALING", "FSR 1", "FSR 2", "FSR 3", "FSR 4", "XESS"};
-        const int active = std::clamp(render::VulkanRenderer::Instance().ActiveUpscaler(), 0, 5);
+        const char* const upscalers[]{lang::Pt() ? "SEM UPSCALE" : "NO UPSCALING", "FSR 1", "FSR 2", "FSR 3", "FSR 4", "XESS", "DLSS 4"};
+        const int active = std::clamp(render::VulkanRenderer::Instance().ActiveUpscaler(), 0, 6);
         const std::string res_info = std::to_string(rw) + "X" + std::to_string(rh) +
                                      (lang::Pt() ? "  ->  ALVO " : "  ->  TARGET ") + tgt_txt + "  |  " + upscalers[active];
         float font_info = 1.55f * scale_ui;

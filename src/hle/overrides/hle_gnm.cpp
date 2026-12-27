@@ -3049,7 +3049,53 @@ void RememberProjection(float p00, float p11, bool native) {
 // TAA (1.9.1): depois da proporcao, o deslocamento do quadro (jx, jy em NDC) entra na projecao: x / y do recorte += j * w.
 // `camera`: e o buffer de camera do VS de um desenho com profundidade - a matriz (sem o deslocamento) vai para o TAA.
 // 4.0: so acha a matriz da camera (mesmo teste do PatchProjection) e anota, sem mudar nada (multiplayer: nomes).
-void NoteCameraOnly(const u8* data, u32 bytes, u64 depth) {
+// Dominant 3D world perspective projection for the current frame (tracks near/far p22/p32 and HUD depth clear
+// so post-tonemap SDR HUD overlay draws — e.g. 3D hearts & portraits — skip temporal jitter and do not block
+// native-resolution UI separation).
+float g_frame_scene_p22 = 0.0f;
+float g_frame_scene_p32 = 0.0f;
+u32 g_frame_scene_proj_draws = 0;
+bool g_frame_scene_proj_valid = false;
+u64 g_frame_hud_depth_addr = 0;
+u32 g_frame_hud_depth_draws = 0;
+bool g_frame_hud_cleared = false;
+
+bool ClassifyHudCamera(const float* m, bool is_sdr_target, bool is_hdr_target) {
+    if (g_frame_hud_cleared && is_sdr_target) {
+        return true;
+    }
+    const bool diagonal_ui =
+        std::fabs(m[1]) + std::fabs(m[2]) + std::fabs(m[4]) + std::fabs(m[6]) + std::fabs(m[8]) + std::fabs(m[9]) <= 1e-4f &&
+        std::fabs(m[12]) + std::fabs(m[13]) <= 1e-4f;
+    if (diagonal_ui) {
+        return true;
+    }
+    const float ww = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
+    if (ww > 1e-4f) {
+        const float p22 = (m[2] * m[3] + m[6] * m[7] + m[10] * m[11]) / ww;
+        const float p32 = m[14] - m[15] * p22;
+        if (is_hdr_target || !is_sdr_target) {
+            if (g_frame_scene_proj_draws == 0 ||
+                (std::fabs(p32 - g_frame_scene_p32) < 0.01f && std::fabs(p22 - g_frame_scene_p22) < 0.0005f)) {
+                g_frame_scene_p22 = p22;
+                g_frame_scene_p32 = p32;
+                if (++g_frame_scene_proj_draws >= (is_hdr_target ? 4u : 16u)) {
+                    g_frame_scene_proj_valid = true;
+                }
+            } else if (!g_frame_scene_proj_valid) {
+                g_frame_scene_p22 = p22;
+                g_frame_scene_p32 = p32;
+                g_frame_scene_proj_draws = 1;
+            }
+        } else if (g_frame_scene_proj_valid &&
+                   (std::fabs(p32 - g_frame_scene_p32) > 0.02f || std::fabs(p22 - g_frame_scene_p22) > 0.001f)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool NoteCameraOnly(const u8* data, u32 bytes, u64 depth, bool is_sdr_target, bool is_hdr_target) {
     const float* f = reinterpret_cast<const float*>(data);
     for (u32 i = 0; i + 16 <= bytes / 4; i += 4) {
         const float* m = f + i;
@@ -3058,9 +3104,13 @@ void NoteCameraOnly(const u8* data, u32 bytes, u64 depth) {
         const float l0 = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
         const float l1 = std::sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
         if (!(l1 > 0.2f && l1 < 50.0f) || std::fabs(l0 / l1 - 0.5625f) > 0.004f) continue;
-        render::NoteSceneCamera(m, depth);
-        return;
+        const bool is_ui = ClassifyHudCamera(m, is_sdr_target, is_hdr_target);
+        if (!is_ui) {
+            render::NoteSceneCamera(m, depth);
+        }
+        return !is_ui;
     }
+    return false;
 }
 
 // Texto da interface no ultrawide: o VS do texto (kTextVs) recebe as posicoes ja em NDC 16:9, sem matriz - a correcao da
@@ -3225,10 +3275,13 @@ bool CoversWideScreen(const u8* data, u32 bytes, u64 pos, u32 stride, render::Ga
 
 // `keep_16x9`: camada de tela cheia da interface (CoversWideScreen): fica com a projecao 16:9 (a ja alargada por
 // InstallWideCamera volta a 16:9) e e esticada ate as bordas da tela.
-void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy, bool camera, u64 depth, bool keep_16x9) {
+// Returns true if this buffer carries a 3D world perspective camera (excludes 2D UI & HUD overlay cameras).
+bool PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy, bool camera, u64 depth, bool keep_16x9,
+                     bool is_sdr_target, bool is_hdr_target) {
     const u32 count = bytes / 4;
     float* f = reinterpret_cast<float*>(data);
     bool found = false;
+    bool world_camera = false;
     for (u32 i = 0; i + 16 <= count; i += 4) {
         float* m = f + i;
         const float l3 = m[3] * m[3] + m[7] * m[7] + m[11] * m[11];
@@ -3270,15 +3323,19 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
             i += 12;
             continue;
         }
+        const bool is_ui_camera = ClassifyHudCamera(m, is_sdr_target, is_hdr_target);
+        if (!is_ui_camera) {
+            world_camera = true;
+        }
         for (u32 row = 0; !native && row < 4; ++row) {
             m[row * 4] *= sx;
             m[row * 4 + 1] *= sy;
         }
-        if (camera && depth) {
+        if (camera && depth && !is_ui_camera) {
             render::NoteSceneCamera(m, depth);
             camera = false; // so a primeira (vs_viewProj)
         }
-        if (jx != 0.0f || jy != 0.0f) {
+        if (!is_ui_camera && (jx != 0.0f || jy != 0.0f)) {
             for (u32 row = 0; row < 4; ++row) {
                 m[row * 4] += jx * m[row * 4 + 3];
                 m[row * 4 + 1] += jy * m[row * 4 + 3];
@@ -3290,7 +3347,7 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
         i += 12; // a matriz inteira ja foi vista
     }
     if ((sx == 1.0f && sy == 1.0f && jx == 0.0f && jy == 0.0f) || keep_16x9) {
-        return;
+        return world_camera;
     }
     // 2.0: com o deslocamento do TAA / FSR, o float4 (1 / P00, 1 / P11, deslocamento x, deslocamento y) que os passes de luz e
     // sombra usam para reconstruir a posicao a partir da profundidade recebe o mesmo deslocamento da projecao. Sem isso a
@@ -3350,6 +3407,7 @@ void PatchProjection(u8* data, u32 bytes, float sx, float sy, float jx, float jy
             }
         }
     }
+    return world_camera;
 }
 
 // 1.9.1: cada draw com o buffer de camera passa aqui (dados ja copiados para o anel do draw; podem ser alterados).
@@ -4731,6 +4789,20 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
         ++stats.no_target;
         return;
     }
+    if (draw.has_depth && draw.depth.address && draw.depth.width >= 640 && draw.depth.height >= 360 &&
+        render::IsScreenTarget(draw.depth.width, draw.depth.height)) {
+        if (draw.color_count > 0 && !draw.clear_depth) {
+            if (g_frame_hud_depth_addr == 0) {
+                g_frame_hud_depth_addr = draw.depth.address;
+            }
+            if (draw.depth.address == g_frame_hud_depth_addr) {
+                ++g_frame_hud_depth_draws;
+            }
+        } else if (draw.color_count == 0 && draw.clear_depth && draw.depth.address == g_frame_hud_depth_addr &&
+                   g_frame_hud_depth_draws >= 20) {
+            g_frame_hud_cleared = true;
+        }
+    }
     stats.depth_only += draw.color_count == 0;
     // ---- viewport e scissor, em pixels do alvo ----
     float vp[6]; // xscale, xoffset, yscale, yoffset, zscale, zoffset
@@ -5336,11 +5408,28 @@ void SubmitDrawToVulkan(u32 opcode, const u32* body, u32 body_dwords) {
                     const bool keep_16x9 = aspect_sx < 1.0f && CoversWideScreen(cb, static_cast<u32>(bytes), ui_pos_address, ui_pos_stride,
                                                                                  ui_pos_format, ui_first, ui_end, aspect_sx, ui_world) ||
                                            (aspect_sx < 1.0f && CameraAttached(cb, static_cast<u32>(bytes), aspect_sx, ui_world));
-                    PatchProjection(cb, static_cast<u32>(bytes), aspect_sx, aspect_sy, jitter_x, jitter_y,
-                                    &r - info->resources.data() == info->camera_resource && draw.depth.address != 0, draw.depth.address,
-                                    keep_16x9);
+                    const bool draw_is_sdr = draw.color_count == 1 &&
+                                             (draw.colors[0].format == render::GameDraw::kTargetRgba8 ||
+                                              draw.colors[0].format == render::GameDraw::kTargetRgba8Srgb);
+                    const bool draw_is_hdr = draw.color_count > 0 &&
+                                             (draw.colors[0].format == render::GameDraw::kTargetRgba16F ||
+                                              draw.colors[0].format == render::GameDraw::kTargetR11G11B10F);
+                    if (PatchProjection(cb, static_cast<u32>(bytes), aspect_sx, aspect_sy, jitter_x, jitter_y,
+                                        &r - info->resources.data() == info->camera_resource && draw.depth.address != 0, draw.depth.address,
+                                        keep_16x9, draw_is_sdr, draw_is_hdr)) {
+                        draw.world_camera = true;
+                    }
                 } else if (camera_only && &r - info->resources.data() == info->camera_resource) {
-                    NoteCameraOnly(arena.data() + used - ((bytes + 15) & ~15ull), static_cast<u32>(bytes), draw.depth.address);
+                    const bool draw_is_sdr = draw.color_count == 1 &&
+                                             (draw.colors[0].format == render::GameDraw::kTargetRgba8 ||
+                                              draw.colors[0].format == render::GameDraw::kTargetRgba8Srgb);
+                    const bool draw_is_hdr = draw.color_count > 0 &&
+                                             (draw.colors[0].format == render::GameDraw::kTargetRgba16F ||
+                                              draw.colors[0].format == render::GameDraw::kTargetR11G11B10F);
+                    if (NoteCameraOnly(arena.data() + used - ((bytes + 15) & ~15ull), static_cast<u32>(bytes), draw.depth.address,
+                                       draw_is_sdr, draw_is_hdr)) {
+                        draw.world_camera = true;
+                    }
                 }
                 if (g_dbg_cb_record) { // DIAGNOSTICO Fase 60 (LD_DBG_CB=1): o jogo muda as constantes depois da copia?
                     DbgCbRecord(address, static_cast<u32>(bytes), arena.data() + used - ((bytes + 15) & ~15ull), info->vs_hash, info->ps_hash,
@@ -7097,6 +7186,11 @@ void RunFrameEnd(u32 buffer_index) {
         }
         ++g_cache_frame;
         ++g_texture_frame;
+        g_frame_scene_proj_valid = false;
+        g_frame_scene_proj_draws = 0;
+        g_frame_hud_depth_addr = 0;
+        g_frame_hud_depth_draws = 0;
+        g_frame_hud_cleared = false;
         g_tex_frame_ms = 0; // Fase 39: orcamento de texturas na hora, por frame
         g_tex_frame_new = 0;
         g_tex_frame_spike = false;

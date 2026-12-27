@@ -1394,19 +1394,24 @@ int main(int argc, char** argv) {
             render::SetAnisotropy(std::atoi(argv[++i]));
         } else if (!std::strcmp(argv[i], "--avx512") || !std::strcmp(argv[i], "--no-avx512")) {
             simd::SetAvx512Enabled(!std::strcmp(argv[i], "--avx512"));
-        } else if (!std::strcmp(argv[i], "--aa") && i + 1 < argc) { // 1.9.1: taa | off | fsraa3 | fsraa4 | xessaa
+        } else if (!std::strcmp(argv[i], "--aa") && i + 1 < argc) { // 1.9.1: taa | off | fsraa3 | fsraa4 | xessaa | dlaa
             const char* aa = argv[++i];
             render::SetAntiAliasing(!std::strcmp(aa, "taa") ? 1 : !std::strcmp(aa, "spatial") ? 2 : 0);
             int cur_major = 0;
-            bool cur_nat = false, cur_xess = false, cur_xess_nat = false;
+            bool cur_nat = false, cur_xess = false, cur_xess_nat = false, cur_dlss = false, cur_dlss_nat = false;
             render::GetTemporalUpscaler(&cur_major, &cur_nat);
             render::GetXessUpscaler(&cur_xess, &cur_xess_nat);
+            render::GetDlssUpscaler(&cur_dlss, &cur_dlss_nat);
             if (!std::strncmp(aa, "fsraa", 5)) { // 1.9.1: FSR AA = FSR sem ampliar (fsraa = a mais nova, fsraa3 / fsraa4)
                 const int aa_major = aa[5] ? aa[5] - '0' : 3;
-                if (cur_xess) render::SetXessUpscaler(true, true);
+                if (cur_dlss) render::SetDlssUpscaler(true, true);
+                else if (cur_xess) render::SetXessUpscaler(true, true);
                 else render::SetTemporalUpscaler(cur_major ? cur_major : aa_major, true);
+            } else if (!std::strcmp(aa, "dlaa") || !std::strcmp(aa, "dlssaa")) {
+                render::SetDlssUpscaler(true, true);
             } else if (!std::strcmp(aa, "xessaa") || !std::strcmp(aa, "xess")) {
                 if (cur_major) render::SetTemporalUpscaler(cur_major, true);
+                else if (cur_dlss) render::SetDlssUpscaler(true, true);
                 else render::SetXessUpscaler(true, true);
             }
         } else if (!std::strcmp(argv[i], "--no-vsync")) {
@@ -1432,7 +1437,7 @@ int main(int argc, char** argv) {
                     render::VulkanRenderer::Instance().SetRenderResolution(width, height);
                 }
             }
-        } else if (!std::strcmp(argv[i], "--upscaler") && i + 1 < argc) { // 1.9.1: fsr1..4 | xess | off
+        } else if (!std::strcmp(argv[i], "--upscaler") && i + 1 < argc) { // 1.9.1: fsr1..4 | dlss | xess | off
             const char* mode = argv[++i];
             static float sharpness = 0.25f;
             if (const char* env = std::getenv("LD_FSR_SHARPNESS")) {
@@ -1440,11 +1445,14 @@ int main(int argc, char** argv) {
             }
             render::VulkanRenderer::Instance().SetUpscaler(!std::strcmp(mode, "fsr1") ? 1 : 0, sharpness);
             int cur_major = 0;
-            bool cur_nat = false, cur_xess = false, cur_xess_nat = false;
+            bool cur_nat = false, cur_xess = false, cur_xess_nat = false, cur_dlss = false, cur_dlss_nat = false;
             render::GetTemporalUpscaler(&cur_major, &cur_nat);
             render::GetXessUpscaler(&cur_xess, &cur_xess_nat);
-            const bool want_native = cur_nat || cur_xess_nat;
-            if (!std::strcmp(mode, "xess")) {
+            render::GetDlssUpscaler(&cur_dlss, &cur_dlss_nat);
+            const bool want_native = cur_nat || cur_xess_nat || cur_dlss_nat;
+            if (!std::strcmp(mode, "dlss")) {
+                render::SetDlssUpscaler(true, want_native);
+            } else if (!std::strcmp(mode, "xess")) {
                 render::SetXessUpscaler(true, want_native);
             } else {
                 // 1.9.1: fsr2 / fsr3 / fsr4 / fsr (a mais nova) = ampliacao temporal da AMD (FFX API)
