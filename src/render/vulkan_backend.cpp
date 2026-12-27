@@ -3563,6 +3563,12 @@ struct RetiredPipeline {
     u32 serial;
 };
 std::vector<RetiredPipeline> g_retired_pipelines;
+
+struct RetiredTexture {
+    State::Texture texture;
+    u64 serial = 0;
+};
+std::vector<RetiredTexture> g_retired_textures;
 bool g_fast_first = true; // --no-fast-pipelines
 u64 g_fast_built = 0, g_upgraded = 0;
 std::string g_pipeline_state_path;
@@ -4274,6 +4280,10 @@ void DestroyAll() {
             vk.vkDestroyPipelineCache(g.device, g_vk_cache, nullptr);
             g_vk_cache = VK_NULL_HANDLE;
         }
+        for (RetiredTexture& r : g_retired_textures) {
+            DestroyTextureObjects(r.texture);
+        }
+        g_retired_textures.clear();
         for (auto& [key, texture] : g.textures) {
             if (texture.array_view) vk.vkDestroyImageView(g.device, texture.array_view, nullptr);
         if (texture.face_view) vk.vkDestroyImageView(g.device, texture.face_view, nullptr);
@@ -6997,6 +7007,20 @@ bool VulkanRenderer::DrawFrame(u64 display_address) {
         }
         g_retired_pipelines.resize(kept);
     }
+    if (!g_retired_textures.empty()) {
+        size_t kept = 0;
+        for (RetiredTexture& r : g_retired_textures) {
+            if (g.frame_serial - r.serial >= 3) {
+                if (r.texture.set) {
+                    vk.vkFreeDescriptorSets(g.device, g.descriptor_pool, 1, &r.texture.set);
+                }
+                DestroyTextureObjects(r.texture);
+            } else {
+                g_retired_textures[kept++] = r;
+            }
+        }
+        g_retired_textures.resize(kept);
+    }
     static const u32 marker_check = std::getenv("LD_GPU_MARKER_CHECK") ? std::atoi(std::getenv("LD_GPU_MARKER_CHECK")) : 0;
     if (marker_check && g.frame_serial == marker_check && g.markers.mapped) { // Fase 54: so para conferir os marcadores
         u32 started = 0, finished = 0;
@@ -8867,8 +8891,22 @@ bool VulkanRenderer::UpdateTexture(u64 key, const TextureData& data) {
         return false;
     }
     State::Texture& texture = found->second;
+    const u32 new_levels = std::clamp(data.levels, 1u, 16u);
     if (data.width != texture.width || data.height != texture.height || std::max(1u, data.depth) != texture.depth ||
-        data.bytes != texture.bytes || data.bytes > kStagingBytes || std::clamp(data.levels, 1u, 16u) < texture.levels) {
+        data.bytes != texture.bytes || new_levels != texture.levels) {
+        // Streaming mipchain grew or layout changed (issue #30): recreate the VkImage cleanly and retire the old one
+        // after in-flight frames finish instead of rejecting the update permanently.
+        State::Texture old_tex = texture;
+        g.textures.erase(found);
+        if (CreateTexture(key, data)) {
+            g.texture_bytes -= std::min(g.texture_bytes, old_tex.bytes);
+            g_retired_textures.push_back({old_tex, g.frame_serial});
+            return true;
+        }
+        g.textures[key] = old_tex;
+        return false;
+    }
+    if (data.bytes > kStagingBytes) {
         return false;
     }
     {

@@ -343,6 +343,31 @@ void ScanAddcont() {
             continue;
         }
         const std::string label = content_id->substr(20, 16);
+        // Reject corrupt/truncated DLC dumps containing empty (< 8 byte) .HDR/.HDR2/.DAT/.DAT2 archives:
+        // opening a 0-byte .HDR2 causes NuFileDeviceDat to underflow header length and crash with MEM1_out_of_memory.
+        std::string corrupt_file;
+        std::error_code fec;
+        for (std::filesystem::directory_iterator fit(it->path(), fec), fend; !fec && fit != fend; fit.increment(fec)) {
+            if (!fit->is_regular_file(fec)) {
+                continue;
+            }
+            std::string ext = fit->path().extension().string();
+            for (char& ch : ext) {
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            if (ext == ".hdr" || ext == ".hdr2" || ext == ".dat" || ext == ".dat2") {
+                const auto sz = fit->file_size(fec);
+                if (!fec && sz < 8) {
+                    corrupt_file = fs::PathText(fit->path().filename());
+                    break;
+                }
+            }
+        }
+        if (!corrupt_file.empty()) {
+            log::Tagged("DLC", "WARNING: skipping corrupt/empty DLC %s (%s is < 8 bytes; re-extract this DLC PKG) [%s]",
+                        label.c_str(), corrupt_file.c_str(), fs::PathText(it->path()).c_str());
+            continue;
+        }
         g_addcont.push_back({label, it->path()});
         log::Tagged("DLC", "%s installed [%s]", label.c_str(), fs::PathText(it->path()).c_str());
     }

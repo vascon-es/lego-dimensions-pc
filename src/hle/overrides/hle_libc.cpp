@@ -13,6 +13,7 @@
 #include <ctime>
 #include <utility>
 #include <malloc.h>
+#include <mutex>
 #include <vector>
 
 #include <windows.h>
@@ -232,10 +233,12 @@ using AtexitFn = void (HLE_SYSV_ABI*)();
 using CxaDtor = void (HLE_SYSV_ABI*)(void*);
 
 // Handlers ficam so registrados: o processo termina por TerminateProcess, sem roda-los.
+std::mutex g_atexit_mutex;
 std::vector<void*> g_atexit;
 
 HLE_IMPL(int, atexit, AtexitFn fn) {
     HLE_TRACE("%p", reinterpret_cast<void*>(fn));
+    std::lock_guard lock(g_atexit_mutex);
     g_atexit.push_back(reinterpret_cast<void*>(fn));
     return 0;
 }
@@ -243,6 +246,7 @@ HLE_OVERRIDE(atexit);
 
 HLE_IMPL(int, __cxa_atexit, CxaDtor dtor, void* arg, void* dso) {
     HLE_QUIET("%p(%p)", reinterpret_cast<void*>(dtor), arg);
+    std::lock_guard lock(g_atexit_mutex);
     g_atexit.push_back(reinterpret_cast<void*>(dtor));
     return 0;
 }
@@ -454,11 +458,14 @@ std::atomic<u64> g_rand_caller_hits[kRandSlots];
 
 HLE_IMPL(int, rand) {
     HLE_QUIET("");
-    u64 x = g_rand_state.load(std::memory_order_relaxed);
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    g_rand_state.store(x, std::memory_order_relaxed);
+    u64 prev = g_rand_state.load(std::memory_order_relaxed);
+    u64 x = 0;
+    do {
+        x = prev;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+    } while (!g_rand_state.compare_exchange_weak(prev, x, std::memory_order_relaxed, std::memory_order_relaxed));
     if ((g_rand_calls.fetch_add(1, std::memory_order_relaxed) & 0xFFFF) == 0) {
         const u64 caller = HLE_RETURN_ADDRESS();
         for (int i = 0; i < kRandSlots; ++i) {

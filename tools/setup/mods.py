@@ -1390,7 +1390,7 @@ def prepare(root, app0, patch, mods_dir, cache, addcont, loader='anomaly'):
         if not scope and upper in WHOLE_GAME_FILES:
             texts.append((label, data) if not packed else None)
             return
-        if scope and upper in BUILD_INFO:
+        if upper in BUILD_INFO:
             say('AVISO ' + T('%s: %s do mod ignorado (descreve a versao do jogo de quem fez o mod; trocar derruba o jogo)' % (label, name),
                              '%s: the mod\'s %s was skipped (it describes the mod author\'s game version; replacing it crashes the game)' % (label, name)))
             return
@@ -1607,6 +1607,9 @@ def prepare(root, app0, patch, mods_dir, cache, addcont, loader='anomaly'):
                 say('AVISO ' + T('arquivos novos dos mods nao entraram no PATCH (%s)' % e, 'the mods\' new files were not added to PATCH (%s)' % e))
         cache_hdr = os.path.join(cache, pack + '.HDR')
         cache_tail = os.path.join(cache, pack + '.tail')
+        if len(tail) > 512 * 1024 * 1024:
+            say('AVISO ' + T('%s: %d MiB de arquivos de mod (muito grande — confira se o mod corresponde a versao 1.24 / regiao do jogo)' % (pack, len(tail) // (1024 * 1024)),
+                             '%s: %d MiB of mod files (unusually large — check that the mod matches game version 1.24 / region)' % (pack, len(tail) // (1024 * 1024))))
         with open(cache_hdr, 'wb') as f:
             f.write(block)
         with open(cache_tail, 'wb') as f:

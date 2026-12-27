@@ -429,8 +429,8 @@ Resolved Resolve(const char* guest_path) {
             }
         }
         if (m.prefix == "/app0") {
-            // Fase 64 (mods de arquivos soltos) e Fase 58 (atualizacao separada): o primeiro que tiver o arquivo vence
-            if (!g_overlays.empty() || !g_app0_patch.empty()) {
+            // Fase 64 (mods de arquivos soltos), Fase 58 (atualizacao separada), overlay de idioma e backup PATCH:
+            if (!g_overlays.empty() || !g_app0_patch.empty() || !g_locale_overlay.empty() || !lang::Pt()) {
                 if (const auto found = FindApp0File(rel); !found.empty()) {
                     r.host = found;
                 }

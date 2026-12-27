@@ -229,7 +229,14 @@ void Rumble(u8 large_motor, u8 small_motor, int slot) {
 }
 
 const char* Name(int slot) {
-    return slot >= 0 && slot < kSlots ? g_slots[slot].name : "";
+    if (slot < 0 || slot >= kSlots) {
+        return "";
+    }
+    static thread_local char copy[sizeof(Slot::name)] = {};
+    std::lock_guard lock(g_mutex);
+    std::memcpy(copy, g_slots[slot].name, sizeof(copy));
+    copy[sizeof(copy) - 1] = '\0';
+    return copy;
 }
 
 const char* IconPlatform(int slot) {

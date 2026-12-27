@@ -66,8 +66,13 @@ SRWLOCK g_lazy_lock = SRWLOCK_INIT; // protege a criacao preguicosa de mutex/con
 // 4.4.25: leituras de memoria do jogo a partir de um handle. O jogo guarda o ponteiro do mutex dentro de structs
 // dele; se esse ponteiro estiver corrompido/solto (troca de personagem, cutscene, thread do audio) o magic check
 // lia memoria invalida e derrubava o processo - era o crash do Ngs2WatchThread em `cmp dword ptr [rdi], 0x4D545831`.
-// Estas duas funcoes nunca falham: devolvem false em vez de tocar no endereco.
-__declspec(noinline) bool ReadGuestPtr(const void* at, void** out) {
+// Estas funcoes nunca falham: validam faixa canonica + GuardedReadScope (para o VEH liberar o __except) e devolvem false.
+inline bool LooksCanonical(const void* p) {
+    const u64 a = reinterpret_cast<u64>(p);
+    return a >= 0x10000 && a < 0x0000800000000000ULL;
+}
+
+__declspec(noinline) bool ReadGuestPtrInner(const void* at, void** out) {
     __try {
         *out = *static_cast<void* const*>(at);
         return true;
@@ -76,13 +81,29 @@ __declspec(noinline) bool ReadGuestPtr(const void* at, void** out) {
     }
 }
 
-__declspec(noinline) bool ReadGuestU32(const void* at, u32* out) {
+__declspec(noinline) bool ReadGuestU32Inner(const void* at, u32* out) {
     __try {
         *out = *static_cast<const u32*>(at);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+bool ReadGuestPtr(const void* at, void** out) {
+    if (!LooksCanonical(at)) {
+        return false;
+    }
+    const runtime::GuardedReadScope guard;
+    return ReadGuestPtrInner(at, out);
+}
+
+bool ReadGuestU32(const void* at, u32* out) {
+    if (!LooksCanonical(at)) {
+        return false;
+    }
+    const runtime::GuardedReadScope guard;
+    return ReadGuestU32Inner(at, out);
 }
 
 void WarnBadHandle(const char* what, const void* value) {
@@ -121,11 +142,16 @@ HostMutex* GetMutex_(GuestMutex* guest) {
     HostMutex* m = static_cast<HostMutex*>(raw);
     if (IsStatic(m)) {
         AcquireSRWLockExclusive(&g_lazy_lock);
-        m = *guest;
-        if (IsStatic(m)) {
-            m = CreateMutex_(reinterpret_cast<u64>(m) == kStaticAdaptive ? kTypeAdaptive : kTypeErrorCheck,
-                             "static");
-            *guest = m;
+        void* recheck = nullptr;
+        if (ReadGuestPtr(guest, &recheck)) {
+            m = static_cast<HostMutex*>(recheck);
+            if (IsStatic(m)) {
+                m = CreateMutex_(reinterpret_cast<u64>(m) == kStaticAdaptive ? kTypeAdaptive : kTypeErrorCheck,
+                                 "static");
+                *guest = m;
+            }
+        } else {
+            m = nullptr;
         }
         ReleaseSRWLockExclusive(&g_lazy_lock);
     }
@@ -158,11 +184,16 @@ HostCond* GetCond(GuestCond* guest) {
     HostCond* c = static_cast<HostCond*>(raw);
     if (!c) {
         AcquireSRWLockExclusive(&g_lazy_lock);
-        c = *guest;
-        if (!c) {
-            c = new HostCond;
-            InitializeConditionVariable(&c->cv);
-            *guest = c;
+        void* recheck = nullptr;
+        if (ReadGuestPtr(guest, &recheck)) {
+            c = static_cast<HostCond*>(recheck);
+            if (!c) {
+                c = new HostCond;
+                InitializeConditionVariable(&c->cv);
+                *guest = c;
+            }
+        } else {
+            c = nullptr;
         }
         ReleaseSRWLockExclusive(&g_lazy_lock);
     }
@@ -219,20 +250,24 @@ HLE_IMPL(int, scePthreadMutexDestroy, GuestMutex* mutex) {
     if (!mutex) {
         return err::kEINVAL;
     }
-    HostMutex* m = *mutex;
+    void* raw = nullptr;
+    if (!ReadGuestPtr(mutex, &raw)) {
+        WarnBadHandle("mutex_destroy", mutex);
+        return err::kEINVAL;
+    }
+    HostMutex* m = static_cast<HostMutex*>(raw);
     if (IsStatic(m)) {
         return err::OK; // estatico que nunca chegou a ser usado
     }
-    if (m->magic != kMutexMagic) {
+    u32 magic = 0;
+    if (!ReadGuestU32(m, &magic) || magic != kMutexMagic) {
         return err::kEINVAL;
     }
     if (m->count) {
         return err::kEBUSY;
     }
-    // 4.4.25: o bloco NAO e' liberado. O jogo as vezes guarda o ponteiro do mutex em mais de um lugar e chama
-    // lock/unlock depois do destroy: com o bloco vivo o magic check da INVALID_HANDLE (ou cai no mutex interno) em
-    // vez de ler memoria do heap ja devolvida. Sao poucos bytes por mutex, o vazamento e' proposital.
-    DeleteCriticalSection(&m->cs);
+    // 4.4.25: o bloco NAO e' liberado (nem DeleteCriticalSection e' chamado) porque outra thread pode ja ter
+    // passado do magic check e estar entrando na CRITICAL_SECTION. Tombstone via magic = 0 evita UAF/crash.
     m->magic = 0;
     *mutex = nullptr;
     return err::OK;
@@ -338,12 +373,18 @@ HLE_IMPL(int, scePthreadCondDestroy, GuestCond* cond) {
     if (!cond) {
         return err::kEINVAL;
     }
-    if (HostCond* c = *cond) {
-        if (c->magic != kCondMagic) {
+    void* raw = nullptr;
+    if (!ReadGuestPtr(cond, &raw)) {
+        WarnBadHandle("cond_destroy", cond);
+        return err::kEINVAL;
+    }
+    if (HostCond* c = static_cast<HostCond*>(raw)) {
+        u32 magic = 0;
+        if (!ReadGuestU32(c, &magic) || magic != kCondMagic) {
             return err::kEINVAL;
         }
+        // Tombstone like HostMutex instead of delete, avoiding UAF if another thread races in Signal/Wait.
         c->magic = 0;
-        delete c;
         *cond = nullptr;
     }
     return err::OK;

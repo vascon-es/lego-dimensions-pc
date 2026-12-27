@@ -1893,13 +1893,30 @@ void DbgCbRecord(u64 address, u32 bytes, const u8* data, u64 vs, u64 ps, u32 sta
 // montado em tempo de execucao, texturas que chegam do disco depois do primeiro draw).
 __declspec(noinline) u64 TextureSampleRaw(const u8* p, u64 bytes) {
     u64 hash = 0x9E3779B97F4A7C15ull ^ bytes;
-    for (u64 offset = 0; offset + 64 <= bytes; offset += 1024) {
-        for (u32 i = 0; i < 64; i += 8) {
+    auto mix_chunk = [&](const u8* ptr, u64 len) {
+        u64 i = 0;
+        for (; i + 8 <= len; i += 8) {
             u64 word;
-            std::memcpy(&word, p + offset + i, 8);
+            std::memcpy(&word, ptr + i, 8);
             hash = (hash ^ word) * 0x100000001B3ull;
             hash ^= hash >> 31;
         }
+        if (i < len) {
+            u64 tail = 0;
+            std::memcpy(&tail, ptr + i, len - i);
+            hash = (hash ^ tail) * 0x100000001B3ull;
+            hash ^= hash >> 31;
+        }
+    };
+    if (bytes < 64) {
+        mix_chunk(p, bytes);
+        return hash;
+    }
+    for (u64 offset = 0; offset + 64 <= bytes; offset += 1024) {
+        mix_chunk(p + offset, 64);
+    }
+    if (bytes > 64) {
+        mix_chunk(p + bytes - 8, 8);
     }
     return hash;
 }
@@ -2030,7 +2047,41 @@ std::mutex g_tex_mutex;
 std::condition_variable g_tex_cv, g_tex_done_cv;
 std::deque<TextureJob> g_tex_jobs;
 std::deque<TextureJob> g_tex_done;
-std::unordered_set<u64> g_tex_requested, g_tex_failed; // so a thread de render mexe
+struct TexFailState {
+    u64 next_retry_frame = 0;
+    u64 last_sample = 0;
+    u32 attempts = 0;
+};
+std::unordered_set<u64> g_tex_requested; // so a thread de render mexe
+std::unordered_map<u64, TexFailState> g_tex_failed; // bounded exponential backoff retries (issue #30)
+
+void MarkTexFailed(u64 key, u64 sample) {
+    TexFailState& st = g_tex_failed[key];
+    ++st.attempts;
+    const u64 delay = st.attempts == 1 ? 30ull : st.attempts == 2 ? 120ull : 300ull;
+    st.next_retry_frame = g_texture_frame + delay;
+    st.last_sample = sample;
+}
+
+bool TexFailedBlocked(u64 key, u64 address, u64 level0_bytes) {
+    const auto it = g_tex_failed.find(key);
+    if (it == g_tex_failed.end()) {
+        return false;
+    }
+    TexFailState& st = it->second;
+    if (g_texture_frame < st.next_retry_frame) {
+        return true;
+    }
+    if (st.attempts >= 6) {
+        u64 cur = 0;
+        if (!TextureSample(address, level0_bytes, &cur) || cur == st.last_sample) {
+            st.next_retry_frame = g_texture_frame + 300;
+            return true;
+        }
+        st.attempts = 0; // guest memory changed after streaming completed: retry immediately
+    }
+    return false;
+}
 // Fase 61: texturas reescritas pelo jogo sendo lidas de novo pelas threads (a espera do fim do frame espera por elas)
 std::unordered_set<u64> g_tex_replacing;
 u64 g_tex_replaced = 0;
@@ -2221,8 +2272,8 @@ u64 EnsureGuestTexture(const GuestTexture& texture) {
         }
     }
     if (!renderer.HasTexture(key) && g_async_textures.load(std::memory_order_relaxed) && !small_linear) {
-        if (g_tex_failed.count(key)) {
-            return 0; // a leitura falhou: fica o branco, como antes
+        if (TexFailedBlocked(key, texture.address, level0_bytes)) {
+            return 0; // aguarda backoff de nova tentativa
         }
         if (!g_tex_requested.count(key) && ++g_tex_frame_new > g_tex_spike_count && !g_tex_frame_spike) {
             g_tex_frame_spike = true;
@@ -2237,13 +2288,14 @@ u64 EnsureGuestTexture(const GuestTexture& texture) {
             TextureSample(texture.address, level0_bytes, &sample); // Fase 61: antes da leitura (ver RunTextureJob)
             const bool ok = ReadGuestTexture(texture, &pixels, &data) && renderer.UploadTexture(key, data);
             if (ok) {
+                g_tex_failed.erase(key);
                 Tracked& state = tracked[key];
                 state.sample = sample;
                 state.next_frame = g_texture_frame + 20 + (key >> 12) % 20;
                 ++g_vk_stats.textures_uploaded;
             } else {
                 ++g_vk_stats.textures_failed;
-                g_tex_failed.insert(key);
+                MarkTexFailed(key, sample);
             }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
             if (g_tex_frame_ms == 0) {
@@ -2453,17 +2505,21 @@ void DrainTextureResults(double budget_ms) {
             if (job.ok && renderer.UpdateTexture(job.key, job.data)) {
                 ++g_vk_stats.textures_rewritten;
                 ++g_tex_replaced;
+                g_tex_tracked[job.key] = {job.sample, g_texture_frame + 30};
+            } else {
+                // Keep previous sample hash so the texture is retried once streaming/GPU state stabilizes (issue #30).
+                g_tex_tracked[job.key].next_frame = g_texture_frame + 30;
             }
-            g_tex_tracked[job.key] = {job.sample, g_texture_frame + 30};
             continue;
         }
         if (job.worker_upload ? job.ok : job.ok && renderer.UploadTexture(job.key, job.data, job.prepared)) {
+            g_tex_failed.erase(job.key);
             ++g_vk_stats.textures_uploaded;
             ++g_tex_async_uploaded;
             g_tex_tracked[job.key] = {job.sample, g_texture_frame + 20 + (job.key >> 12) % 20};
         } else {
             ++g_vk_stats.textures_failed;
-            g_tex_failed.insert(job.key);
+            MarkTexFailed(job.key, job.sample);
         }
         g_tex_requested.erase(job.key);
         if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() >= budget_ms) {

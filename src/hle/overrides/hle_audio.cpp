@@ -248,15 +248,42 @@ HLE_OVERRIDE(sceNgs2RackCreateWithAllocator);
 
 extern std::mutex g_voice_mutex; // definido mais abaixo (estado das vozes, compartilhado entre threads)
 
+inline bool LooksCanonicalAudioPtr(const void* p) {
+    const u64 a = reinterpret_cast<u64>(p);
+    return a >= 0x10000 && a < 0x0000800000000000ULL;
+}
+
+__declspec(noinline) bool ReadHandleMagicInner(const void* obj, u32* out) {
+    __try {
+        *out = *static_cast<const u32*>(obj);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool HasHandleMagic(const void* obj, u32 expected) {
+    if (!LooksCanonicalAudioPtr(obj)) {
+        return false;
+    }
+    const runtime::GuardedReadScope guard;
+    u32 magic = 0;
+    return ReadHandleMagicInner(obj, &magic) && magic == expected;
+}
+
 HLE_IMPL(int, sceNgs2RackDestroy, Rack* rack, ContextBufferInfo* info) {
     HLE_TRACE("%p", static_cast<void*>(rack));
-    if (!rack || rack->magic != kRackMagic) {
+    if (!HasHandleMagic(rack, kRackMagic)) {
         return kNgs2ErrorInvalidHandle;
     }
     // 4.4.25: NAO apaga nada. As vozes ficam em g_all_voices (mixagem e o relatorio do watchdog rodam em OUTRAS
     // threads) e o rid de cada uma aponta para o rack: liberar a memoria daqui deixava ponteiros soltos no meio de
     // uma cutscene - era o crash do Ngs2WatchThread (cmp dword ptr [rdi], ...) lendo memoria ja devolvida ao heap.
     // O consumo e' minusculo (alguns KB por fase), entao o "vazamento" e' proposital.
+    std::lock_guard rack_lock(rack->mutex);
+    if (rack->magic != kRackMagic) {
+        return kNgs2ErrorInvalidHandle;
+    }
     for (auto& [index, voice] : rack->voices) {
         std::lock_guard lock(g_voice_mutex);
         voice->magic = 0;
@@ -273,13 +300,16 @@ HLE_OVERRIDE(sceNgs2RackDestroy);
 
 HLE_IMPL(int, sceNgs2RackGetVoiceHandle, Rack* rack, u32 voice_index, Voice** out) {
     HLE_QUIET("%p, voice %u", static_cast<void*>(rack), voice_index);
-    if (!rack || rack->magic != kRackMagic) {
+    if (!HasHandleMagic(rack, kRackMagic)) {
         return kNgs2ErrorInvalidHandle;
     }
     if (!out) {
         return kNgs2ErrorInvalidArg;
     }
     std::lock_guard lock(rack->mutex);
+    if (rack->magic != kRackMagic) {
+        return kNgs2ErrorInvalidHandle;
+    }
     Voice*& voice = rack->voices[voice_index];
     if (!voice) {
         voice = new Voice;
@@ -1023,10 +1053,13 @@ HLE_IMPL(int, sceNgs2VoiceControl, Voice* voice, const void* param_list) {
     HLE_QUIET("%p", static_cast<void*>(voice));
     static perf::Counter perf_counter("Ngs2 VoiceControl");
     const perf::Scope perf_scope(perf_counter);
-    if (!voice || voice->magic != kVoiceMagic) {
+    if (!HasHandleMagic(voice, kVoiceMagic)) {
         return kNgs2ErrorInvalidHandle;
     }
     std::lock_guard lock(g_voice_mutex);
+    if (voice->magic != kVoiceMagic) {
+        return kNgs2ErrorInvalidHandle;
+    }
     Advance(*voice);
     const u8* param = static_cast<const u8*>(param_list);
     for (int guard = 0; param && guard < 64; ++guard) {
@@ -1046,7 +1079,7 @@ HLE_IMPL(int, sceNgs2VoiceGetState, Voice* voice, void* state, u64 state_size) {
     HLE_QUIET("%p, %" PRIu64 " bytes", static_cast<void*>(voice), state_size);
     static perf::Counter perf_counter("Ngs2 VoiceGetState (voice clock)");
     const perf::Scope perf_scope(perf_counter);
-    if (!voice || voice->magic != kVoiceMagic) {
+    if (!HasHandleMagic(voice, kVoiceMagic)) {
         return kNgs2ErrorInvalidHandle;
     }
     if (!state || !state_size) {
@@ -1057,6 +1090,9 @@ HLE_IMPL(int, sceNgs2VoiceGetState, Voice* voice, void* state, u64 state_size) {
         return err::OK; // comportamento antigo: tudo zerado
     }
     std::lock_guard lock(g_voice_mutex);
+    if (voice->magic != kVoiceMagic) {
+        return kNgs2ErrorInvalidHandle;
+    }
     ++g_voice_stats.queries;
     ++voice->queries;
     voice->last_query = std::chrono::steady_clock::now();
@@ -1082,7 +1118,7 @@ HLE_IMPL(int, sceNgs2SystemRender, System* system, const RenderBufferInfo* buffe
     HLE_QUIET("%p, %u buffers", static_cast<void*>(system), buffer_count);
     static perf::Counter perf_counter("Ngs2 SystemRender");
     const perf::Scope perf_scope(perf_counter);
-    if (!system || system->magic != kSystemMagic) {
+    if (!HasHandleMagic(system, kSystemMagic)) {
         return kNgs2ErrorInvalidHandle;
     }
     for (u32 i = 0; buffers && i < buffer_count; ++i) {

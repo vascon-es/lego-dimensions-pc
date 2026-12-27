@@ -526,6 +526,11 @@ u32 UnwindHostStackInner(CONTEXT* context, u64* out, u32 max) {
     return count;
 }
 
+u32 UnwindHostStack(CONTEXT* context, u64* out, u32 max) {
+    const GuardedReadScope guard;
+    return UnwindHostStackInner(context, out, max);
+}
+
 } // namespace
 
 void ProfileThreadDeep(const char* thread_name, double seconds, const char* reason) {
@@ -557,7 +562,7 @@ void ProfileThreadDeep(const char* thread_name, double seconds, const char* reas
             u64 frames[64];
             u32 count = 0;
             if (GetThreadContext(target->handle, &context)) {
-                count = UnwindHostStackInner(&context, frames, 64);
+                count = UnwindHostStack(&context, frames, 64);
             }
             ResumeThread(target->handle);
             stacks.emplace_back(frames, frames + count);
@@ -650,7 +655,7 @@ void DumpStallStacks(const char* reason) {
             if (InImage(context.Rip)) {
                 shot.guest_rip = context.Rip;
             } else {
-                shot.count = UnwindHostStackInner(&context, shot.frames, 24);
+                shot.count = UnwindHostStack(&context, shot.frames, 24);
                 if (InImage(context.Rip)) {
                     shot.guest_return = context.Rip; // onde o jogo chamou o HLE
                 }

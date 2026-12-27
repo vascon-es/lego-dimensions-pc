@@ -632,6 +632,7 @@ std::optional<Packet> HandleCommand(const u8* command, u32 length) {
     if (len < 2 || 2u + len >= length) {
         return std::nullopt;
     }
+    const u32 payload_len = static_cast<u32>(len) - 2u;
     const bool checksum_ok = Checksum(command, 2 + len) == command[2 + len];
 
     std::lock_guard lock(g_mutex);
@@ -652,6 +653,10 @@ std::optional<Packet> HandleCommand(const u8* command, u32 length) {
     case 0xB1: { // semente do gerador: [seed LE][confirmacao], cifrado
         name = "SEED";
         ++g_stats.seed;
+        if (payload_len < 8) {
+            reply = Reply(sequence, nullptr, 0);
+            break;
+        }
         const auto plain = Decrypt(payload);
         SeedRandom(Load32(plain.data()));
         const u8 answer[8] = {plain[4], plain[5], plain[6], plain[7], 0, 0, 0, 0};
@@ -661,6 +666,10 @@ std::optional<Packet> HandleCommand(const u8* command, u32 length) {
     case 0xB3: { // desafio: responde [proximo aleatorio LE][confirmacao], cifrado
         name = "CHALLENGE";
         ++g_stats.challenge;
+        if (payload_len < 8) {
+            reply = Reply(sequence, nullptr, 0);
+            break;
+        }
         const auto plain = Decrypt(payload);
         u8 answer[8];
         Store32(answer, NextRandom());
@@ -689,10 +698,12 @@ std::optional<Packet> HandleCommand(const u8* command, u32 length) {
         name = "READ";
         ++g_stats.read;
         u8 body[17] = {};
-        const Figure* figure = FigureAt(payload[0]);
-        const u32 offset = payload[1] * 4u;
-        if (figure && offset + 16 <= figure->data.size()) {
-            std::memcpy(body + 1, figure->data.data() + offset, 16);
+        if (payload_len >= 2) {
+            const Figure* figure = FigureAt(payload[0]);
+            const u32 offset = payload[1] * 4u;
+            if (figure && offset + 16 <= figure->data.size()) {
+                std::memcpy(body + 1, figure->data.data() + offset, 16);
+            }
         }
         reply = Reply(sequence, body, 17);
         break;
@@ -700,13 +711,15 @@ std::optional<Packet> HandleCommand(const u8* command, u32 length) {
     case 0xD3: { // escrita: [indice][pagina][4 bytes]
         name = "WRITE";
         ++g_stats.write;
-        Figure* figure = FigureAt(payload[0]);
-        if (figure && payload[1] < kTagPages) {
-            std::memcpy(figure->data.data() + payload[1] * 4u, payload + 2, 4);
-            if (!figure->path.empty()) { // figura do app: o progresso volta para o arquivo dela
-                std::ofstream out(std::filesystem::u8path(figure->path), std::ios::binary | std::ios::in | std::ios::out);
-                if (out) {
-                    out.write(reinterpret_cast<const char*>(figure->data.data()), static_cast<std::streamsize>(figure->data.size()));
+        if (payload_len >= 6) {
+            Figure* figure = FigureAt(payload[0]);
+            if (figure && payload[1] < kTagPages) {
+                std::memcpy(figure->data.data() + payload[1] * 4u, payload + 2, 4);
+                if (!figure->path.empty()) { // figura do app: o progresso volta para o arquivo dela
+                    std::ofstream out(std::filesystem::u8path(figure->path), std::ios::binary | std::ios::in | std::ios::out);
+                    if (out) {
+                        out.write(reinterpret_cast<const char*>(figure->data.data()), static_cast<std::streamsize>(figure->data.size()));
+                    }
                 }
             }
         }
@@ -717,6 +730,10 @@ std::optional<Packet> HandleCommand(const u8* command, u32 length) {
     case 0xD4: { // modelo: [indice][...][confirmacao] cifrado -> [id LE][confirmacao] cifrado
         name = "MODEL";
         ++g_stats.model;
+        if (payload_len < 8) {
+            reply = Reply(sequence, nullptr, 0);
+            break;
+        }
         const auto plain = Decrypt(payload);
         const Figure* figure = FigureAt(plain[0]);
         u8 answer[8] = {};

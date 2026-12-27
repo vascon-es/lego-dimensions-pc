@@ -65,7 +65,7 @@ bool ElfPieLoader::Load(const std::filesystem::path& path, u64 base) {
         switch (ph.p_type) {
         case PT_LOAD:
         case PT_SCE_RELRO:
-            if (ph.p_offset + ph.p_filesz > file_.size() || ph.p_filesz > ph.p_memsz) {
+            if (ph.p_offset > file_.size() || ph.p_filesz > file_.size() - ph.p_offset || ph.p_filesz > ph.p_memsz) {
                 return Fail("invalid loadable segment");
             }
             segments_.push_back({ph.p_type, ph.p_flags, ph.p_vaddr, ph.p_memsz, ph.p_filesz});
@@ -92,8 +92,8 @@ bool ElfPieLoader::Load(const std::filesystem::path& path, u64 base) {
     if (segments_.empty() || image_size_ > kReserveSize) {
         return Fail("image does not fit in reserved 64 MiB region");
     }
-    if (!dynamic || !dynlib_size_ || dynlib_offset_ + dynlib_size_ > file_.size() ||
-        dynamic->p_offset + dynamic->p_filesz > file_.size()) {
+    if (!dynamic || !dynlib_size_ || dynlib_offset_ > file_.size() || dynlib_size_ > file_.size() - dynlib_offset_ ||
+        dynamic->p_offset > file_.size() || dynamic->p_filesz > file_.size() - dynamic->p_offset) {
         return Fail("PT_DYNAMIC / PT_SCE_DYNLIBDATA missing or invalid");
     }
 
@@ -135,8 +135,10 @@ bool ElfPieLoader::Load(const std::filesystem::path& path, u64 base) {
         default: break;
         }
     }
-    if (strtab_ + strsz_ > dynlib_size_ || symtab_ + symtabsz_ > dynlib_size_ ||
-        rela_ + relasz_ > dynlib_size_ || jmprel_ + pltrelsz_ > dynlib_size_) {
+    if (strtab_ > dynlib_size_ || strsz_ > dynlib_size_ - strtab_ ||
+        symtab_ > dynlib_size_ || symtabsz_ > dynlib_size_ - symtab_ ||
+        rela_ > dynlib_size_ || relasz_ > dynlib_size_ - rela_ ||
+        jmprel_ > dynlib_size_ || pltrelsz_ > dynlib_size_ - jmprel_) {
         return Fail("dynamic tables outside PT_SCE_DYNLIBDATA");
     }
     return true;
@@ -242,6 +244,9 @@ bool ElfPieLoader::Relocate() {
     }
     ApplyRelocations(rela_, relasz_, false);
     ApplyRelocations(jmprel_, pltrelsz_, true);
+    // Release raw ELF file buffer (~50 MiB) now that all segments and relocations are applied.
+    file_.clear();
+    file_.shrink_to_fit();
     return true;
 }
 
